@@ -19,7 +19,8 @@ use pmev_contract::tier::MemoryTier;
 use pmev_scheduler::stealth_canary::{CheckVerdict, EdgeTask, TrustedChecker};
 use pmev_server::app::lane_signer;
 use pmev_server::edge_api::{
-    self, EdgeConfig, EdgeEnvironment, EdgeHooks, EdgeSetup, FinalReview, UploadTimeouts, Vault,
+    self, CanaryDesk, EdgeConfig, EdgeEnvironment, EdgeHooks, EdgeSetup, FinalReview, PackIndex,
+    UploadTimeouts, Vault,
 };
 use pmev_server::http_util::serve;
 use pmev_server::metrics::Metrics;
@@ -86,6 +87,8 @@ struct Rig {
     store: Store,
     metrics: Arc<Metrics>,
     vault: Vault,
+    canaries: Arc<CanaryDesk>,
+    packs: Option<Arc<PackIndex>>,
     wake: Arc<Notify>,
     members: Arc<Members>,
     address: SocketAddr,
@@ -148,6 +151,8 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         max_kproof_bytes: 64 << 20,
         upload_stall: Duration::from_secs(120),
         pack_trust: None,
+        trust_root_base_url: None,
+        min_trust_root_version: None,
     };
     change(&mut edge);
     let lanes = config(&vars(dir.path())).lanes;
@@ -196,6 +201,8 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         store,
         metrics,
         vault: service.vault,
+        canaries: service.canaries,
+        packs: service.packs,
         wake,
         members,
         address,
@@ -1273,6 +1280,78 @@ async fn without_a_checker_there_are_no_canaries_and_the_metrics_say_so() {
 }
 
 #[tokio::test]
+async fn late_attached_canary_checker_forges_dispatches_and_quarantines_false_pass() {
+    let rig = rig_in(with_a_passed_job(), EdgeHooks::default(), |_| {}).await;
+    let before = rig.rendered();
+    assert!(
+        before.contains("pmev_canary_checker_attached{lane=\"L1\"} 0\n"),
+        "{before}"
+    );
+    assert!(
+        before.contains("pmev_canaries_ready{lane=\"L1\"} 0\n"),
+        "{before}"
+    );
+
+    // Dynamically attach the trusted checker after startup, just as `central_setup` does.
+    rig.canaries.attach(ENVIRONMENT, Box::new(Kernel));
+    let attached = rig.rendered();
+    assert!(
+        attached.contains("pmev_canary_checker_attached{lane=\"L1\"} 1\n"),
+        "{attached}"
+    );
+
+    // Poking the stock task immediately forges a canary from the completed job.
+    let ready = "pmev_canaries_ready{lane=\"L1\"} 1\n";
+    rig.eventually("canary forged after late attach", |rig| {
+        rig.rendered().contains(ready)
+    })
+    .await;
+
+    let node = rig.node(1).await;
+    rig.enqueue_as(real_job(1), JobSchedule::default());
+    let claimed = node.claim_for(10, "lean4:l1").await;
+    assert_eq!(claimed.0, 200, "{:?}", code(&claimed));
+    let text = String::from_utf8(claimed.1.clone()).unwrap();
+    assert!(!text.contains("canary"));
+    let assignment = ClaimAssignment::decode(&claimed.1).unwrap();
+    assert!(is_valid_job_handle(&assignment.lease.request_id));
+    assert_eq!((assignment.lease.epoch, assignment.lease.attempt), (1, 1));
+    let lease = lease_of(&assignment);
+    let (canary_id, is_canary) = rig.behind(&lease);
+    assert!(is_canary);
+    assert_eq!(node.start(&lease).await.0, 200);
+
+    // A dishonest worker falsely reports passing on the confirmed-failing canary.
+    let plain = kproof(100);
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    let answer = node.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    let reply = SubmitResultResponse::decode(&answer.1).unwrap();
+    assert_eq!(reply.disposition, SubmitDisposition::VerifyingCentral);
+
+    rig.eventually("false pass quarantined", |rig| {
+        rig.metrics.canaries_false_pass.get() == 1
+    })
+    .await;
+    let worker = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert_eq!(worker.trust_state, TrustState::Quarantined);
+    assert!(
+        HeartbeatResponse::decode(&node.heartbeat(false).await.1)
+            .unwrap()
+            .drain
+    );
+
+    let reports = rig.store.due_quarantine_reports(now_ms(), 10).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].member_id, "member-1");
+    assert_eq!(reports[0].reason, "CANARY_FALSE_PASS");
+    assert_eq!(
+        reports[0].sample_request_id.as_deref(),
+        Some(&canary_id[..])
+    );
+}
+
+#[tokio::test]
 async fn a_running_job_survives_a_restart_of_the_listener() {
     let old = rig().await;
     let node = old.node(1).await;
@@ -2088,4 +2167,162 @@ async fn a_node_must_introduce_itself_first() {
         404,
         "invalid_request",
     );
+}
+
+#[tokio::test]
+async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
+    use axum::extract::Path as UrlPath;
+    use axum::response::IntoResponse;
+    use ed25519_dalek::SigningKey;
+    use pmev_cas::packfile::{
+        sign_trust_root, TrustRoot, TrustRootSpec, TrustStore, BASE_NAMESPACES,
+    };
+
+    let k1 = SigningKey::from_bytes(&[11; 32]);
+    let k2 = SigningKey::from_bytes(&[22; 32]);
+    let make_root = |version: u64, key: &SigningKey| {
+        TrustRoot::new(TrustRootSpec {
+            version,
+            base_keys: vec![key.verifying_key().to_bytes()],
+            base_threshold: 1,
+            extension_keys: Vec::new(),
+            extension_threshold: 1,
+            reserved_namespaces: BASE_NAMESPACES.map(str::to_owned).to_vec(),
+        })
+        .unwrap()
+    };
+    let genesis = TrustStore::new(make_root(1, &k1));
+    let v2_doc = sign_trust_root(&make_root(2, &k2), &[k1, k2]).unwrap();
+
+    // Local HTTP server serving published `v<N>.pmroot` files.
+    type PublishedRoots = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    let published: PublishedRoots = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/roots", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/roots/{name}",
+            get(
+                |State(files): State<PublishedRoots>, UrlPath(name): UrlPath<String>| async move {
+                    match files.lock().unwrap().get(&name).cloned() {
+                        Some(bytes) => (StatusCode::OK, bytes).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(published.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = Arc::new(TempDir::new().unwrap());
+    let configure = |trust: TrustStore, url: String| {
+        move |c: &mut EdgeConfig| {
+            c.pack_trust = Some(trust);
+            c.trust_root_base_url = Some(url);
+            c.min_trust_root_version = Some(1);
+            // Avoid external DNS lookups during pack manifest refresh in isolated tests.
+            for env in c.environments.values_mut() {
+                for pack in &mut env.base_packs {
+                    pack.manifest_url = "https://127.0.0.1:9/base.json".into();
+                }
+            }
+        }
+    };
+
+    let old = rig_in(
+        dir.clone(),
+        EdgeHooks::default(),
+        configure(genesis.clone(), base_url.clone()),
+    )
+    .await;
+    let node = old.stranger(1, "trusted_verifier");
+
+    // First heartbeat without trust_root_version: server announces v1 and base URL,
+    // and marks this node as outdated without leaking trust state or setting drain.
+    let mut hb = heartbeat(&node.worker_id, true);
+    hb.trust_root_version = None;
+    let answer = HeartbeatResponse::decode(&node.json(PATH_HEARTBEAT, &hb).await.1).unwrap();
+    assert!(!answer.drain);
+    assert_eq!(answer.min_trust_root_version, Some(1));
+    assert_eq!(
+        answer.trust_root_base_url.as_deref(),
+        Some(base_url.as_str())
+    );
+    let metrics_text = old.rendered();
+    assert!(
+        metrics_text.contains("pmev_outdated_trust_root_nodes 1\n"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("pmev_outdated_trust_root_heartbeats_total 1\n"),
+        "{metrics_text}"
+    );
+    assert!(!metrics_text.contains(&node.worker_id));
+
+    // Reporting trust_root_version = 1 clears the outdated gauge.
+    hb.profile = None;
+    hb.trust_root_version = Some(1);
+    let answer = HeartbeatResponse::decode(&node.json(PATH_HEARTBEAT, &hb).await.1).unwrap();
+    assert_eq!(answer.min_trust_root_version, Some(1));
+    assert!(old
+        .rendered()
+        .contains("pmev_outdated_trust_root_nodes 0\n"));
+
+    // Publish v2.pmroot and trigger rotation poll on PackIndex (on a blocking thread, as `load_packs` does).
+    published
+        .lock()
+        .unwrap()
+        .insert("v2.pmroot".into(), v2_doc.clone());
+    let packs = old.packs.as_ref().unwrap().clone();
+    let rotated = tokio::task::spawn_blocking(move || packs.poll_trust_root())
+        .await
+        .unwrap();
+    assert_eq!(rotated, 1);
+    assert_eq!(old.packs.as_ref().unwrap().trust_root_version(), 2);
+    assert_eq!(
+        std::fs::read(dir.path().join("trust-roots").join("v2.pmroot")).unwrap(),
+        v2_doc
+    );
+
+    // Heartbeat now announces min_trust_root_version = 2; node still on v1 counts as outdated.
+    let answer = HeartbeatResponse::decode(&node.json(PATH_HEARTBEAT, &hb).await.1).unwrap();
+    assert!(!answer.drain);
+    assert_eq!(answer.min_trust_root_version, Some(2));
+    assert_eq!(
+        answer.trust_root_base_url.as_deref(),
+        Some(base_url.as_str())
+    );
+    let metrics_text = old.rendered();
+    assert!(
+        metrics_text.contains("pmev_trust_root_version 2\n"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("pmev_outdated_trust_root_nodes 1\n"),
+        "{metrics_text}"
+    );
+
+    // Restart server from the SAME genesis v1 trust store, with v2.pmroot removed from HTTP
+    // so only the persisted `<state_dir>/trust-roots/v2.pmroot` file can restore v2.
+    published.lock().unwrap().clear();
+    drop(old);
+    let new = rig_in(
+        dir,
+        EdgeHooks::default(),
+        configure(genesis, base_url.clone()),
+    )
+    .await;
+    assert_eq!(new.packs.as_ref().unwrap().trust_root_version(), 2);
+    let node = new.stranger(1, "trusted_verifier");
+    let mut hb2 = heartbeat(&node.worker_id, false);
+    hb2.trust_root_version = Some(2);
+    let answer = HeartbeatResponse::decode(&node.json(PATH_HEARTBEAT, &hb2).await.1).unwrap();
+    assert_eq!(answer.min_trust_root_version, Some(2));
+    assert_eq!(
+        answer.trust_root_base_url.as_deref(),
+        Some(base_url.as_str())
+    );
+    assert!(new
+        .rendered()
+        .contains("pmev_outdated_trust_root_nodes 0\n"));
 }

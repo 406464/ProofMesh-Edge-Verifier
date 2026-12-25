@@ -5,18 +5,29 @@
 //! root of its pack, so an entry never goes stale and is loaded once per process.
 
 use super::assign::EdgeEnvironment;
+use crate::metrics::Metrics;
 use pmev_cas::packfile::{
     ExpectedPack, TrustRoot, TrustRootSpec, TrustStore, VerifiedManifest, BASE_NAMESPACES,
+    MAX_TRUST_ROOT_LEN,
 };
 use pmev_cas::r2_fetcher::HttpFetcher;
 use pmev_cas::Hash;
-use pmev_contract::edge_v2::PackRef;
+use pmev_contract::edge_v2::{trust_root_rotation_url, PackRef};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 const MAX_TRUST_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum consecutive rotation steps fetched in a single refresh pass.
+const MAX_ROTATIONS_PER_REFRESH: usize = 16;
+const MAX_ROTATION_REDIRECTS: usize = 5;
+const ROTATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ROTATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Same shape as `pack_trust_root` in the configuration of a node. Public keys only.
 #[derive(Deserialize)]
@@ -67,19 +78,72 @@ pub(super) fn read_trust_root(path: &Path) -> Result<TrustStore, &'static str> {
 }
 
 pub struct PackIndex {
-    trust: TrustStore,
+    trust: Mutex<TrustStore>,
     fetcher: HttpFetcher,
+    trust_roots_dir: Option<PathBuf>,
+    trust_root_base_url: Option<String>,
+    rotation_http: Option<reqwest::Client>,
+    metrics: Option<Arc<Metrics>>,
     /// By Bao root.
     known: Mutex<HashMap<String, Arc<VerifiedManifest>>>,
 }
 
 impl PackIndex {
     pub fn new(trust: TrustStore, fetcher: HttpFetcher) -> Self {
+        Self::with_rotation(trust, fetcher, None, None, None)
+    }
+
+    /// Creates a pack index that replays persisted `v<N>.pmroot` files from `trust_roots_dir`
+    /// on startup and optionally polls `trust_root_base_url` for future rotations.
+    pub fn with_rotation(
+        mut trust: TrustStore,
+        fetcher: HttpFetcher,
+        trust_roots_dir: Option<PathBuf>,
+        trust_root_base_url: Option<String>,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Self {
+        if let Some(dir) = &trust_roots_dir {
+            replay_persisted_roots(&mut trust, dir);
+        }
+        if let Some(metrics) = &metrics {
+            metrics.set_trust_root_version(trust.root().version());
+        }
+        let allow_loopback_http = trust_root_base_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("http://"));
+        let rotation_http = trust_root_base_url
+            .as_ref()
+            .and_then(|_| build_rotation_client(allow_loopback_http).ok());
         Self {
-            trust,
+            trust: Mutex::new(trust),
             fetcher,
+            trust_roots_dir,
+            trust_root_base_url,
+            rotation_http,
+            metrics,
             known: Mutex::default(),
         }
+    }
+
+    /// Current active trust root version.
+    pub fn trust_root_version(&self) -> u64 {
+        self.trust
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root()
+            .version()
+    }
+
+    /// Snapshot of the current trust store.
+    pub fn trust_store(&self) -> TrustStore {
+        self.trust
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn polls_trust_root(&self) -> bool {
+        self.trust_root_base_url.is_some()
     }
 
     /// `None` while the manifest is not loaded.
@@ -92,9 +156,82 @@ impl PackIndex {
         &self.fetcher
     }
 
-    /// Load the manifests still missing and return how many could not be loaded.
-    /// Blocks on the network.
+    /// Poll `trust_root_base_url` for consecutive `v<N>.pmroot` rotation documents, verify
+    /// each via [`TrustStore::rotate`], persist it atomically when configured, and advance
+    /// the in-memory trust store. Returns how many rotations were accepted.
+    pub fn poll_trust_root(&self) -> usize {
+        let Some(base_url) = self.trust_root_base_url.as_deref() else {
+            return 0;
+        };
+        let allow_loopback_http = base_url.starts_with("http://");
+        let mut rotated = 0;
+        for _ in 0..MAX_ROTATIONS_PER_REFRESH {
+            let current = self.trust_root_version();
+            let Some(next) = current.checked_add(1) else {
+                break;
+            };
+            let url = trust_root_rotation_url(base_url, next);
+            let bytes = match self.fetch_rotation_document(&url, allow_loopback_http) {
+                RotationFetch::Found(bytes) => bytes,
+                RotationFetch::NotFound => break,
+                RotationFetch::Error => break,
+            };
+            let mut guard = self.trust.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.root().version() != current {
+                continue;
+            }
+            let mut candidate = guard.clone();
+            if let Err(error) = candidate.rotate(&bytes) {
+                tracing::warn!(version = next, %error, "refused pack trust root rotation document");
+                break;
+            }
+            if let Some(dir) = &self.trust_roots_dir {
+                if let Err(error) = persist_trust_root(dir, next, &bytes) {
+                    tracing::error!(version = next, %error, "cannot persist rotated pack trust root");
+                    break;
+                }
+            }
+            *guard = candidate;
+            drop(guard);
+            if let Some(metrics) = &self.metrics {
+                metrics.set_trust_root_version(next);
+            }
+            tracing::info!(version = next, "rotated pack trust root");
+            rotated += 1;
+        }
+        rotated
+    }
+
+    fn fetch_rotation_document(&self, url: &str, allow_loopback_http: bool) -> RotationFetch {
+        let url = url.to_owned();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                let client = self
+                    .rotation_http
+                    .clone()
+                    .or_else(|| build_rotation_client(allow_loopback_http).ok());
+                let Some(client) = client else {
+                    return RotationFetch::Error;
+                };
+                tokio::task::block_in_place(|| {
+                    handle.block_on(fetch_rotation_async(&client, &url, allow_loopback_http))
+                })
+            }
+            Ok(_) => {
+                // Inside a `current_thread` runtime (such as a `#[tokio::test]`): run on a
+                // short helper thread with its own runtime so we never block or nest runtimes.
+                std::thread::spawn(move || fetch_rotation_blocking(&url, allow_loopback_http))
+                    .join()
+                    .unwrap_or(RotationFetch::Error)
+            }
+            Err(_) => fetch_rotation_blocking(&url, allow_loopback_http),
+        }
+    }
+
+    /// Poll trust root rotations (when configured), then load the manifests still missing
+    /// and return how many manifests could not be loaded. Blocks on the network.
     pub fn refresh(&self, environments: &BTreeMap<String, EdgeEnvironment>) -> usize {
+        self.poll_trust_root();
         let mut failed = 0;
         for environment in environments.values() {
             for pack in &environment.base_packs {
@@ -122,9 +259,10 @@ impl PackIndex {
             toolchain,
             modules: &[],
         };
+        let trust = self.trust_store();
         match self
             .fetcher
-            .fetch_manifest(&pack.manifest_url, &self.trust, &expected)
+            .fetch_manifest(&pack.manifest_url, &trust, &expected)
         {
             Ok(manifest) => Some(manifest),
             Err(error) => {
@@ -133,6 +271,216 @@ impl PackIndex {
             }
         }
     }
+}
+
+enum RotationFetch {
+    Found(Vec<u8>),
+    NotFound,
+    Error,
+}
+
+fn build_rotation_client(allow_loopback_http: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(ROTATION_CONNECT_TIMEOUT)
+        .timeout(ROTATION_REQUEST_TIMEOUT);
+    if allow_loopback_http {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn fetch_rotation_blocking(url: &str, allow_loopback_http: bool) -> RotationFetch {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return RotationFetch::Error;
+    };
+    let Ok(client) = build_rotation_client(allow_loopback_http) else {
+        return RotationFetch::Error;
+    };
+    runtime.block_on(fetch_rotation_async(&client, url, allow_loopback_http))
+}
+
+fn check_rotation_url(url: &reqwest::Url, allow_loopback_http: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(_)) | None => false,
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => allow_loopback_http && loopback,
+        _ => false,
+    }
+}
+
+fn redacted_url(url: &reqwest::Url) -> String {
+    let mut clean = url.clone();
+    clean.set_query(None);
+    clean.set_fragment(None);
+    clean.to_string()
+}
+
+async fn fetch_rotation_async(
+    client: &reqwest::Client,
+    initial_url: &str,
+    allow_loopback_http: bool,
+) -> RotationFetch {
+    let Ok(mut url) = reqwest::Url::parse(initial_url) else {
+        tracing::warn!("invalid trust root rotation URL");
+        return RotationFetch::Error;
+    };
+    let mut allow_http = allow_loopback_http && url.scheme() == "http";
+    if !check_rotation_url(&url, allow_http) {
+        tracing::warn!(url = %redacted_url(&url), "refused trust root rotation URL");
+        return RotationFetch::Error;
+    }
+    for _ in 0..=MAX_ROTATION_REDIRECTS {
+        let mut response = match client.get(url.clone()).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(url = %redacted_url(&url), %error, "cannot fetch trust root rotation");
+                return RotationFetch::Error;
+            }
+        };
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(next) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|loc| url.join(loc).ok())
+            else {
+                tracing::warn!(url = %redacted_url(&url), "trust root redirect without valid location");
+                return RotationFetch::Error;
+            };
+            // Never allow downgrading from HTTPS to HTTP across redirects.
+            if url.scheme() == "https" {
+                allow_http = false;
+            }
+            if !check_rotation_url(&next, allow_http) {
+                tracing::warn!(url = %redacted_url(&next), "refused trust root redirect target");
+                return RotationFetch::Error;
+            }
+            url = next;
+            continue;
+        }
+        // Object stores return 401/403/404/410 when the next rotation document does not exist yet.
+        if matches!(status, 401 | 403 | 404 | 410) {
+            return RotationFetch::NotFound;
+        }
+        if status != 200 {
+            tracing::warn!(url = %redacted_url(&url), status, "unexpected status fetching trust root rotation");
+            return RotationFetch::Error;
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_TRUST_ROOT_LEN as u64)
+        {
+            tracing::warn!(url = %redacted_url(&url), "trust root rotation document exceeds size limit");
+            return RotationFetch::Error;
+        }
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_TRUST_ROOT_LEN {
+                        tracing::warn!(
+                            url = %redacted_url(&url),
+                            "trust root rotation document exceeds size limit"
+                        );
+                        return RotationFetch::Error;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => return RotationFetch::Found(bytes),
+                Err(error) => {
+                    tracing::warn!(url = %redacted_url(&url), %error, "cannot read trust root rotation body");
+                    return RotationFetch::Error;
+                }
+            }
+        }
+    }
+    tracing::warn!(url = %redacted_url(&url), "too many redirects fetching trust root rotation");
+    RotationFetch::Error
+}
+
+fn replay_persisted_roots(trust: &mut TrustStore, dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    while let Some(next) = trust.root().version().checked_add(1) {
+        let path = dir.join(format!("v{next}.pmroot"));
+        let bytes = match read_persisted_root(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(version = next, %error, "cannot read persisted pack trust root");
+                break;
+            }
+        };
+        if let Err(error) = trust.rotate(&bytes) {
+            tracing::warn!(version = next, %error, "refused persisted pack trust root");
+            break;
+        }
+        tracing::info!(version = next, "replayed persisted pack trust root");
+    }
+}
+
+/// Reads a persisted `.pmroot` file with `O_NOFOLLOW | O_NONBLOCK` on Unix and a strict
+/// [`MAX_TRUST_ROOT_LEN`] size ceiling. Returns `Ok(None)` when the file does not exist.
+fn read_persisted_root(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(io::Error::other("not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TRUST_ROOT_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_TRUST_ROOT_LEN {
+        return Err(io::Error::other("trust root document exceeds size limit"));
+    }
+    Ok(Some(bytes))
+}
+
+/// Persists a verified rotation document atomically (`temp` + `sync_all` + `rename`).
+fn persist_trust_root(dir: &Path, version: u64, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".pmroot-tmp-")
+        .tempfile_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    let target = dir.join(format!("v{version}.pmroot"));
+    temp.persist(&target).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    if let Ok(parent) = File::open(dir) {
+        let _ = parent.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -311,5 +659,189 @@ mod tests {
         ] {
             assert!(read_text(&text).is_err());
         }
+    }
+
+    fn root_spec(version: u64, signing_key: &SigningKey) -> TrustRoot {
+        TrustRoot::new(TrustRootSpec {
+            version,
+            base_keys: vec![signing_key.verifying_key().to_bytes()],
+            base_threshold: 1,
+            extension_keys: Vec::new(),
+            extension_threshold: 1,
+            reserved_namespaces: BASE_NAMESPACES.map(str::to_owned).to_vec(),
+        })
+        .unwrap()
+    }
+
+    /// Serves a dynamic map of path -> document over local HTTP (404 when absent).
+    fn serve_map(files: Arc<Mutex<HashMap<String, Vec<u8>>>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(n @ 1..) => request.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
+                let line = String::from_utf8_lossy(&request);
+                let path = line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = files.lock().unwrap().get(path).cloned();
+                match body {
+                    Some(doc) => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            doc.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&doc);
+                    }
+                    None => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn trust_root_rotates_persists_and_replays_across_restart() {
+        use pmev_cas::packfile::sign_trust_root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots_dir = dir.path().join("trust-roots");
+        let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let base_url = serve_map(files.clone());
+
+        let k1 = key(1);
+        let k2 = key(2);
+        let k3 = key(3);
+        let v1 = TrustStore::new(root_spec(1, &k1));
+        let v2_doc = sign_trust_root(&root_spec(2, &k2), &[k1.clone(), k2.clone()]).unwrap();
+        let v3_doc = sign_trust_root(&root_spec(3, &k3), &[k2.clone(), k3.clone()]).unwrap();
+
+        let pack = pack();
+        let v2_manifest = sign_manifest(&pack.manifest, std::slice::from_ref(&k2)).unwrap();
+        let (manifest_url, _) = serve(v2_manifest);
+        let envs = environments(&pack, &manifest_url);
+        let root_hex = envs["env-v1"].base_packs[0].bao_root.clone();
+
+        let fetch_cfg = FetchConfig {
+            allow_loopback_http: true,
+            max_attempts: 1,
+            backoff_base: Duration::from_millis(1),
+            ..FetchConfig::default()
+        };
+        let metrics = Arc::new(Metrics::default());
+        let index = PackIndex::with_rotation(
+            v1.clone(),
+            HttpFetcher::new(fetch_cfg.clone()),
+            Some(roots_dir.clone()),
+            Some(base_url.clone()),
+            Some(metrics.clone()),
+        );
+        assert_eq!(index.trust_root_version(), 1);
+        // Before v2 is published, manifest signed by k2 is untrusted and 404 is benign.
+        assert_eq!(index.refresh(&envs), 1);
+        assert_eq!(index.trust_root_version(), 1);
+        assert!(index.manifest(&root_hex).is_none());
+
+        // Publish v2.pmroot: refresh rotates v1 -> v2, persists v2.pmroot, and now accepts k2's manifest.
+        files
+            .lock()
+            .unwrap()
+            .insert("/v2.pmroot".into(), v2_doc.clone());
+        assert_eq!(index.refresh(&envs), 0);
+        assert_eq!(index.trust_root_version(), 2);
+        assert!(index.manifest(&root_hex).is_some());
+        assert_eq!(fs::read(roots_dir.join("v2.pmroot")).unwrap(), v2_doc);
+
+        // Publish v3.pmroot as well and verify consecutive advance + metric update.
+        files
+            .lock()
+            .unwrap()
+            .insert("/v3.pmroot".into(), v3_doc.clone());
+        assert_eq!(index.poll_trust_root(), 1);
+        assert_eq!(index.trust_root_version(), 3);
+        let mut rendered = String::new();
+        metrics.render(&mut rendered);
+        assert!(
+            rendered.contains("pmev_trust_root_version 3\n"),
+            "{rendered}"
+        );
+
+        // Restart from genesis v1 with NO network base URL: persisted v2 and v3 replay cleanly.
+        let restarted =
+            PackIndex::with_rotation(v1, HttpFetcher::new(fetch_cfg), Some(roots_dir), None, None);
+        assert_eq!(restarted.trust_root_version(), 3);
+    }
+
+    #[test]
+    fn invalid_rotation_document_is_rejected_and_not_persisted() {
+        use pmev_cas::packfile::sign_trust_root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots_dir = dir.path().join("trust-roots");
+        let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let base_url = serve_map(files.clone());
+
+        let k1 = key(1);
+        let k2 = key(2);
+        // Signed ONLY by k2 (missing old root k1's signature) -> must fail rotation.
+        let forged = sign_trust_root(&root_spec(2, &k2), &[k2]).unwrap();
+        files.lock().unwrap().insert("/v2.pmroot".into(), forged);
+
+        let fetch_cfg = FetchConfig {
+            allow_loopback_http: true,
+            max_attempts: 1,
+            backoff_base: Duration::from_millis(1),
+            ..FetchConfig::default()
+        };
+        let index = PackIndex::with_rotation(
+            TrustStore::new(root_spec(1, &k1)),
+            HttpFetcher::new(fetch_cfg),
+            Some(roots_dir.clone()),
+            Some(base_url),
+            None,
+        );
+        assert_eq!(index.poll_trust_root(), 0);
+        assert_eq!(index.trust_root_version(), 1);
+        assert!(!roots_dir.join("v2.pmroot").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_persisted_trust_root_is_refused() {
+        use pmev_cas::packfile::sign_trust_root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots_dir = dir.path().join("trust-roots");
+        fs::create_dir_all(&roots_dir).unwrap();
+        let k1 = key(1);
+        let k2 = key(2);
+        let real = dir.path().join("real.pmroot");
+        let v2_doc = sign_trust_root(&root_spec(2, &k2), &[k1.clone(), k2]).unwrap();
+        fs::write(&real, &v2_doc).unwrap();
+        std::os::unix::fs::symlink(&real, roots_dir.join("v2.pmroot")).unwrap();
+
+        let index = PackIndex::with_rotation(
+            TrustStore::new(root_spec(1, &k1)),
+            HttpFetcher::new(FetchConfig::default()),
+            Some(roots_dir),
+            None,
+            None,
+        );
+        assert_eq!(index.trust_root_version(), 1);
     }
 }

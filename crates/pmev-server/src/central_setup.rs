@@ -2,8 +2,9 @@
 //! kernels. Without all of them nothing can be signed as passed, and there is no option to
 //! leave one out.
 
+use crate::canary_checker::{CanaryCheckerLimits, CenterCanaryChecker};
 use crate::central_review::{alert, CentralKernels, CentralReview};
-use crate::edge_api::EdgeConfig;
+use crate::edge_api::{CanaryDesk, EdgeConfig, PackIndex};
 use crate::http_util::stopped;
 use crate::metrics::Metrics;
 use crate::statement_compiler::{
@@ -234,6 +235,11 @@ fn await_pool(
     Ok(())
 }
 
+struct PreparedEnvironment {
+    kernels: CentralKernels,
+    canary: CenterCanaryChecker,
+}
+
 /// Reads the whole base several times and starts the kernels.
 fn prepare(
     id: &str,
@@ -243,7 +249,7 @@ fn prepare(
     directory: &Path,
     metrics: Arc<Metrics>,
     stop: &Arc<AtomicBool>,
-) -> Result<CentralKernels, String> {
+) -> Result<PreparedEnvironment, String> {
     let resources = &environment.resources;
     let mut library = Vec::new();
     let mut base = Vec::new();
@@ -266,14 +272,24 @@ fn prepare(
         exporter_sha256: environment.exporter.sha256.clone(),
         library,
     };
-    let install = LeanInstall::verify(install, stop).map_err(|error| error.to_string())?;
+    let install = Arc::new(LeanInstall::verify(install, stop).map_err(|error| error.to_string())?);
     let compiler = CenterCompiler::start(
-        BTreeMap::from([(id.to_owned(), Arc::new(install))]),
+        BTreeMap::from([(id.to_owned(), install.clone())]),
         &directory.join("compiler"),
         CompilerLimits {
             memory_bytes: resources.compiler_memory_mb << 20,
             parallel: resources.workers,
             ..CompilerLimits::default()
+        },
+        stop.clone(),
+    )?;
+    let canary = CenterCanaryChecker::start(
+        install,
+        &directory.join("canary"),
+        CanaryCheckerLimits {
+            memory_bytes: resources.compiler_memory_mb << 20,
+            wall_timeout: Duration::from_secs(resources.check_secs).min(Duration::from_secs(180)),
+            ..CanaryCheckerLimits::default()
         },
         stop.clone(),
     )?;
@@ -342,11 +358,14 @@ fn prepare(
         staging,
         alert(metrics),
     );
-    Ok(CentralKernels {
-        reviewer: Arc::new(reviewer),
-        sieve,
-        official,
-        threads: resources.workers,
+    Ok(PreparedEnvironment {
+        kernels: CentralKernels {
+            reviewer: Arc::new(reviewer),
+            sieve,
+            official,
+            threads: resources.workers,
+        },
+        canary,
     })
 }
 
@@ -356,6 +375,8 @@ pub struct CentralSetup {
     pub state_dir: PathBuf,
     pub metrics: Arc<Metrics>,
     pub central: Arc<CentralReview>,
+    pub canaries: Arc<CanaryDesk>,
+    pub packs: Option<Arc<PackIndex>>,
 }
 
 /// Attach one environment after the other while the server already listens, then wait for
@@ -379,27 +400,32 @@ fn attach_all(setup: &CentralSetup, stop: &Arc<AtomicBool>) {
             return;
         }
         // Both were checked by `read_config`.
-        let (Some(offered), Some(trust)) =
-            (setup.edge.environments.get(id), &setup.edge.pack_trust)
-        else {
+        let trust = setup
+            .packs
+            .as_ref()
+            .map(|packs| packs.trust_store())
+            .or_else(|| setup.edge.pack_trust.clone());
+        let (Some(offered), Some(trust)) = (setup.edge.environments.get(id), trust) else {
             continue;
         };
         let name = hex::encode(&Sha256::digest(id.as_bytes())[..8]);
         let directory = setup.state_dir.join("central").join(name);
-        let kernels = prepare(
+        let prepared = prepare(
             id,
             environment,
             &offered.toolchain,
-            trust,
+            &trust,
             &directory,
             setup.metrics.clone(),
             stop,
         );
-        let attached = kernels.and_then(|kernels| {
+        let attached = prepared.and_then(|prepared| {
             setup
                 .central
-                .attach(id, kernels)
-                .map_err(|error| error.to_string())
+                .attach(id, prepared.kernels)
+                .map_err(|error| error.to_string())?;
+            setup.canaries.attach(id, Box::new(prepared.canary));
+            Ok(())
         });
         match attached {
             Ok(()) => tracing::info!(environment = %id, "central review is ready"),

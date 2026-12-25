@@ -14,7 +14,7 @@
 //! covers everything the result depends on.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -172,6 +172,23 @@ impl LeanInstall {
             identity: identity.finish(),
         })
     }
+
+    /// Lowercase hex digest of every verified toolchain, exporter and library file.
+    pub fn identity_hex(&self) -> String {
+        hex::encode(self.identity)
+    }
+
+    pub(crate) fn lean(&self) -> &Path {
+        &self.lean
+    }
+
+    pub(crate) fn lean_path(&self) -> &OsStr {
+        &self.lean_path
+    }
+
+    pub(crate) fn compile_reads(&self) -> &[PathBuf] {
+        &self.compile_reads
+    }
 }
 
 /// Follows links once, so that the checked file and the one that runs are the same.
@@ -313,7 +330,7 @@ impl Fields {
 // ------------------------------------------------------------------ sandbox
 
 /// Runs one program in isolation. The tests replace it.
-trait Runner: Send + Sync {
+pub(crate) trait Runner: Send + Sync {
     fn run(
         &self,
         spec: &ExecSpec,
@@ -323,7 +340,7 @@ trait Runner: Send + Sync {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
+pub(crate) mod platform {
     use super::*;
     pub use pmev_sandbox::linux_ns::Sandbox;
 
@@ -339,7 +356,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-mod platform {
+pub(crate) mod platform {
     pub use pmev_sandbox::windows_job::{
         base_environment as environment, grant_read_only as allow_reading, Sandbox,
     };
@@ -349,7 +366,7 @@ mod platform {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-mod platform {
+pub(crate) mod platform {
     use super::*;
 
     fn unsupported<T>() -> Result<T, SandboxError> {
@@ -748,8 +765,8 @@ fn head(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LOGGED_BYTES)]).into_owned()
 }
 
-/// Creates the directory if needed and removes leftovers of this module.
-fn prepare_work(work: &Path) -> io::Result<PathBuf> {
+/// Creates the directory if needed and removes leftovers with `prefix`.
+pub(crate) fn prepare_work_dir(work: &Path, prefix: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(work)?;
     let work = resolved(work).map_err(io::Error::other)?;
     for entry in fs::read_dir(&work)? {
@@ -757,12 +774,17 @@ fn prepare_work(work: &Path) -> io::Result<PathBuf> {
         let ours = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(WORK_PREFIX));
+            .is_some_and(|name| name.starts_with(prefix));
         if ours && entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         }
     }
     Ok(work)
+}
+
+/// Creates the directory if needed and removes leftovers of this module.
+fn prepare_work(work: &Path) -> io::Result<PathBuf> {
+    prepare_work_dir(work, WORK_PREFIX)
 }
 
 /// Reads a file that sandboxed code wrote. Links, special and oversized files are refused.
