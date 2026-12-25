@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use pmev_contract::edge_v2::MAX_CLAIM_TOOLCHAINS;
 use pmev_contract::pm_v1::{is_valid_identifier, is_valid_lean_toolchain};
 use serde::Deserialize;
+use url::{Host, Url};
 
 pub const TOKEN_ENV: &str = "PMEV_WORKER_TOKEN";
 const MAX_TOKEN_BYTES: usize = 512;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_TRUST_ROOT_URL_BYTES: usize = 2_048;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -307,6 +309,9 @@ pub struct Config {
     pub mmap_lock: MmapLockMode,
     #[serde(default)]
     pub pack_trust_root: Option<PackTrustRoot>,
+    /// 信任根轮转文档（`v<N>.pmroot`）的基地址；须为 HTTPS（或本机回环 HTTP）。
+    #[serde(default)]
+    pub trust_root_base_url: Option<String>,
     #[serde(default)]
     pub update_feed_url: Option<String>,
     #[serde(default = "default_update_hours")]
@@ -394,6 +399,12 @@ impl Config {
             "too many toolchains",
         )?;
         require(
+            self.trust_root_base_url
+                .as_deref()
+                .is_none_or(is_valid_trust_root_base_url),
+            "trust_root_base_url must be an https (or loopback http) URL without credentials, query, fragment or control characters",
+        )?;
+        require(
             self.kproof_export.as_ref().is_none_or(|export| {
                 export.program.is_absolute()
                     && export.sha256.len() == 64
@@ -406,6 +417,33 @@ impl Config {
             "kproof_export needs an absolute program path, its SHA-256 and a Lean version",
         )
     }
+}
+
+/// 校验信任根轮转文档的基地址：只接受 HTTPS 或字面回环 HTTP，禁止凭据、查询串、片段和控制字符。
+fn is_valid_trust_root_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_TRUST_ROOT_URL_BYTES
+        || !value.bytes().all(|b| b.is_ascii_graphic())
+        || value.contains('\\')
+    {
+        return false;
+    }
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
 }
 
 #[cfg(test)]
@@ -447,6 +485,37 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!error.contains("pmt_"), "{error}");
+    }
+
+    #[test]
+    fn trust_root_base_url_accepts_only_clean_https_or_loopback_http() {
+        for good in [
+            "https://releases.example.org/trust-roots",
+            "https://releases.example.org/trust-roots/",
+            "http://127.0.0.1:8792/roots",
+            "http://[::1]:8792/roots",
+        ] {
+            let config = parse(&format!(r#","trust_root_base_url":"{good}""#)).unwrap();
+            assert_eq!(config.trust_root_base_url.as_deref(), Some(good));
+        }
+        for bad in [
+            "http://releases.example.org/roots",
+            "http://localhost:8792/roots",
+            "ftp://releases.example.org/roots",
+            "https://user:pmt_secret@releases.example.org/roots",
+            "https://releases.example.org/roots?token=pmt_secret",
+            "https://releases.example.org/roots#frag",
+            "https://releases.example.org/roots\\x",
+            "https://releases.example.org/roots with space",
+            "",
+            "/relative/path",
+        ] {
+            let encoded = serde_json::to_string(bad).unwrap();
+            let err = parse(&format!(r#","trust_root_base_url":{encoded}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("pmt_secret"), "{bad}: {err}");
+        }
     }
 
     #[test]

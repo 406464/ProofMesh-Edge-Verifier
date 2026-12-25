@@ -38,6 +38,8 @@ pub(crate) struct Inner {
     pub cancel: bool,
     pub drain: bool,
     pub custody: Option<CustodyChallenge>,
+    pub min_trust_root_version: Option<u64>,
+    pub trust_root_base_url: Option<String>,
     pub lease_ms: u64,
     pub poll_ms: u64,
     /// 收到的凭证块，以及每次分块请求带的序号。
@@ -245,8 +247,8 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
                 prewarm_packs: Vec::new(),
-                min_trust_root_version: None,
-                trust_root_base_url: None,
+                min_trust_root_version: state.min_trust_root_version,
+                trust_root_base_url: state.trust_root_base_url.clone(),
             }
             .encode()
         }
@@ -697,6 +699,84 @@ fn a_cap_derived_from_the_claim_still_fits_when_the_job_arrives() {
         host.free_mb.store(u64::from(first), Ordering::SeqCst);
         assert!(runner.reserve(first).is_none(), "{case}");
     }
+}
+
+#[test]
+fn cumulative_memory_reservation_enforces_60_percent_available_cap() {
+    // 复现审查发现 O3：32 GiB 总内存、20 GiB 可用时，60% 规则上限为 12 GiB。
+    // 第一个槽预留 12 GiB 后，第二个槽即使主机尚未扣减可用内存，也不能再预留 4.8 GiB。
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let shutdown = AtomicBool::new(false);
+    let host = FakeHost {
+        total_mb: 32_768,
+        free_mb: AtomicU64::new(20_000),
+        ..FakeHost::default()
+    };
+    let settings = Settings {
+        slots: 3,
+        ..quick()
+    };
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        profile(),
+        settings,
+        &shutdown,
+    );
+
+    let first = runner
+        .reserve(12_000)
+        .expect("12_000 MiB fits 60% of 20_000");
+    assert!(
+        runner.reserve(4_800).is_none(),
+        "second slot must not push cumulative reservation past 60% of available memory"
+    );
+    assert!(runner.reserve(256).is_none());
+    drop(first);
+
+    // 部分拆分时，合计仍不得超过 60%（12_000 MiB）。
+    let a = runner.reserve(8_000).expect("8_000 MiB fits");
+    assert!(runner.reserve(4_001).is_none());
+    let b = runner.reserve(4_000).expect("8_000 + 4_000 == 12_000 fits");
+    assert!(runner.reserve(256).is_none());
+    drop((a, b));
+
+    // 可用内存很高时，受限于总内存 50%（16_384 MiB）。
+    host.free_mb.store(30_000, Ordering::SeqCst);
+    let c = runner.reserve(10_000).expect("10_000 MiB fits");
+    assert!(runner.reserve(6_385).is_none());
+    let d = runner
+        .reserve(6_384)
+        .expect("10_000 + 6_384 == 16_384 fits");
+    drop((c, d));
+}
+
+#[test]
+fn missing_trust_root_fails_closed_when_center_requires_minimum_version() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.min_trust_root_version = Some(1);
+        inner.jobs.push_back(job(1));
+    });
+    // FakeEngine 未配置信任根（trust_root_version() == None）。
+    let engine = FakeEngine::new(|_, _| passed());
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        wait_until("two heartbeats while outdated", PATIENCE, || {
+            center.with(|inner| inner.heartbeats.len() >= 2)
+        });
+        center.with(|inner| {
+            assert!(inner.claims.is_empty(), "must not claim without trust root");
+            assert_eq!(inner.heartbeats[0].trust_root_version, None);
+            assert_eq!(inner.heartbeats[1].sandbox_slots_free, 0);
+            // 清除要求后恢复领单。
+            inner.min_trust_root_version = None;
+        });
+        center.wait("submission after requirement cleared", |inner| {
+            !inner.submissions.is_empty()
+        });
+    });
 }
 
 // ---------------------------------------------------------------- 断网

@@ -814,4 +814,46 @@ mod tests {
         fs::copy(p("drafts/base-0000.ltoc.draft"), &renamed).unwrap();
         refused(&["show", &renamed], "contains pack base-0000");
     }
+
+    #[test]
+    fn trust_root_rotation_document_integrates_with_ledger() {
+        let dir = Dir(tempfile::tempdir().unwrap());
+        let p = |name: &str| dir.path(name);
+        let keys = ["a", "b", "c", "d"].map(|name| dir.key(name));
+        let [a, b, c, d] = keys.each_ref().map(|(_, public)| format!("base={public}"));
+
+        // v1.pmroot
+        let draft1 = p("v1.pmroot.draft");
+        call(&["root", &draft1, "1", "2", "2", &a, &b, &c]).unwrap();
+        call(&["sign", "--yes", &keys[0].0, &p("r1a"), &draft1]).unwrap();
+        call(&["sign", "--yes", &keys[1].0, &p("r1b"), &draft1]).unwrap();
+        call(&["merge", &p("roots"), "-", &p("r1a"), &p("r1b")]).unwrap();
+
+        // v2.pmroot rotating key a -> d (signed by b, c which satisfy both v1 and v2)
+        let draft2 = p("v2.pmroot.draft");
+        call(&["root", &draft2, "2", "2", "2", &b, &c, &d]).unwrap();
+        call(&["sign", "--yes", &keys[1].0, &p("r2b"), &draft2]).unwrap();
+        call(&["sign", "--yes", &keys[2].0, &p("r2c"), &draft2]).unwrap();
+        call(&[
+            "merge",
+            &p("rotated"),
+            &p("roots/v1.pmroot"),
+            &p("r2b"),
+            &p("r2c"),
+        ])
+        .unwrap();
+
+        let genesis = load_document(Path::new(&p("roots/v1.pmroot")))
+            .unwrap()
+            .1
+            .open_current_root()
+            .unwrap();
+        let doc2 = fs::read(p("rotated/v2.pmroot")).unwrap();
+        let ledger_dir = Path::new(&p("ledger")).to_path_buf();
+        let mut ledger =
+            pmev_cas::packfile::TrustRootLedger::open(genesis.clone(), &ledger_dir).unwrap();
+        assert_eq!(ledger.apply_rotation(&doc2).unwrap(), 2);
+        let reopened = pmev_cas::packfile::TrustRootLedger::open(genesis, &ledger_dir).unwrap();
+        assert_eq!(reopened.version(), 2);
+    }
 }

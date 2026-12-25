@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::outcome::{KillReason, SandboxError};
@@ -32,6 +33,82 @@ impl HostMemory {
         let available = self.available_bytes.min(self.total_bytes);
         let sixty_percent = available / 5 * 3 + available % 5 * 3 / 5;
         sixty_percent.min(self.total_bytes / 2)
+    }
+}
+
+/// Computes the memory ceiling (in bytes) that may be granted to a new sandbox
+/// given `host` memory, `already_reserved_bytes` held by concurrent sandboxes,
+/// and `requested_bytes`.
+///
+/// Enforces BOTH cumulative invariants (audit finding O3):
+/// - `already_reserved_bytes + granted <= host.total_bytes / 2`
+/// - `already_reserved_bytes + granted <= floor(host.available_bytes.min(host.total_bytes) * 3 / 5)`
+///
+/// Returns `None` if either the remaining budget or `requested_bytes` is below
+/// [`MIN_MEMORY_BYTES`].
+pub fn reserve_memory_cap(
+    host: HostMemory,
+    already_reserved_bytes: u64,
+    requested_bytes: u64,
+) -> Option<u64> {
+    let remaining = host.sandbox_cap().saturating_sub(already_reserved_bytes);
+    let granted = requested_bytes.min(remaining);
+    (granted >= MIN_MEMORY_BYTES).then_some(granted)
+}
+
+/// In-process cumulative memory budget shared across concurrent `Sandbox::run`
+/// invocations so direct callers cannot overcommit [`HostMemory::sandbox_cap`].
+#[derive(Debug, Default)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) struct MemoryBudget {
+    reserved: Mutex<u64>,
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) struct MemoryLease<'a> {
+    budget: &'a MemoryBudget,
+    bytes: u64,
+}
+
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+impl MemoryBudget {
+    pub(crate) fn try_reserve(
+        &self,
+        host: HostMemory,
+        requested_bytes: u64,
+    ) -> Result<MemoryLease<'_>, SandboxError> {
+        let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(granted) = reserve_memory_cap(host, *reserved, requested_bytes) else {
+            let allowed_bytes = requested_bytes.min(host.sandbox_cap().saturating_sub(*reserved));
+            return Err(SandboxError::InsufficientMemory {
+                allowed_bytes,
+                required_bytes: MIN_MEMORY_BYTES,
+            });
+        };
+        *reserved = reserved.saturating_add(granted);
+        Ok(MemoryLease {
+            budget: self,
+            bytes: granted,
+        })
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+impl MemoryLease<'_> {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for MemoryLease<'_> {
+    fn drop(&mut self) {
+        let mut reserved = self
+            .budget
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *reserved = reserved.saturating_sub(self.bytes);
     }
 }
 
@@ -285,6 +362,60 @@ mod tests {
             limits.effective_memory(host(16 * GIB, 100 * MIB)),
             Err(SandboxError::InsufficientMemory { .. })
         ));
+    }
+
+    #[test]
+    fn cumulative_reserve_memory_cap_enforces_60_percent_available_and_50_percent_total() {
+        // Exact O3 scenario: 32 GiB total, 20 GiB available -> 60% cap is 12 GiB.
+        let h = host(32 * GIB, 20 * GIB);
+        assert_eq!(reserve_memory_cap(h, 0, 16 * GIB), Some(12 * GIB));
+        assert_eq!(reserve_memory_cap(h, 0, 12 * GIB), Some(12 * GIB));
+        // Once 12 GiB is reserved (even before pages are faulted), slot 2 gets nothing.
+        assert_eq!(reserve_memory_cap(h, 12 * GIB, 5 * GIB), None);
+        assert_eq!(reserve_memory_cap(h, 12 * GIB, MIN_MEMORY_BYTES), None);
+        // Partial split respects the cumulative 12 GiB ceiling.
+        assert_eq!(reserve_memory_cap(h, 8 * GIB, 5 * GIB), Some(4 * GIB));
+        // Remaining below MIN_MEMORY_BYTES is refused.
+        assert_eq!(
+            reserve_memory_cap(h, 12 * GIB - (MIN_MEMORY_BYTES - 1), GIB),
+            None
+        );
+        // Requests below MIN_MEMORY_BYTES are refused.
+        assert_eq!(reserve_memory_cap(h, 0, MIN_MEMORY_BYTES - 1), None);
+
+        // When available is high, 50% of total RAM is the binding cumulative cap.
+        let high = host(32 * GIB, 30 * GIB);
+        assert_eq!(reserve_memory_cap(high, 10 * GIB, 8 * GIB), Some(6 * GIB));
+        assert_eq!(reserve_memory_cap(high, 16 * GIB, GIB), None);
+
+        // Extreme / bogus inputs never overflow or exceed total / 2.
+        assert_eq!(reserve_memory_cap(h, u64::MAX, GIB), None);
+        assert_eq!(
+            reserve_memory_cap(host(16 * GIB, u64::MAX), 0, 16 * GIB),
+            Some(8 * GIB)
+        );
+    }
+
+    #[test]
+    fn memory_budget_tracks_concurrent_leases_and_releases_on_drop() {
+        let budget = MemoryBudget::default();
+        let h = host(32 * GIB, 20 * GIB);
+        let first = budget.try_reserve(h, 8 * GIB).unwrap();
+        assert_eq!(first.bytes(), 8 * GIB);
+        let second = budget.try_reserve(h, 8 * GIB).unwrap();
+        assert_eq!(second.bytes(), 4 * GIB);
+        assert!(matches!(
+            budget.try_reserve(h, GIB),
+            Err(SandboxError::InsufficientMemory {
+                allowed_bytes: 0,
+                ..
+            })
+        ));
+        drop(first);
+        let third = budget.try_reserve(h, 8 * GIB).unwrap();
+        assert_eq!(third.bytes(), 8 * GIB);
+        drop((second, third));
+        assert_eq!(budget.try_reserve(h, 12 * GIB).unwrap().bytes(), 12 * GIB);
     }
 
     #[test]

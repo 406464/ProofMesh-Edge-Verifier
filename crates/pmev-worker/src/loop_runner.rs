@@ -26,7 +26,7 @@ use pmev_contract::cache_digest::{
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::{sanitize_detail, FailureClass};
 use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
-use pmev_sandbox::limits::{HostMemory, MIB};
+use pmev_sandbox::limits::{reserve_memory_cap, HostMemory, MIB};
 
 use crate::client::{system_now_ms, Assigned, Backoff, CallError, EdgeClient, EncodedSubmission};
 use crate::self_updater::{ActivityGate, TaskGuard};
@@ -260,6 +260,18 @@ pub trait JobEngine: Sync {
     fn capabilities(&self) -> BTreeSet<String>;
     /// 已装好并在沙箱里跑通过的工具链，中心只派用得上它们的任务。
     fn toolchains(&self) -> BTreeSet<String>;
+    /// 当前持有的包签名信任根版本号（若未配置则为 `None`）。
+    fn trust_root_version(&self) -> Option<u64> {
+        None
+    }
+    /// 将本地持久化信任根轮转到至少 `min_version`，返回同步后的当前版本。
+    fn sync_trust_root(
+        &self,
+        _min_version: u64,
+        _announced_base_url: Option<&str>,
+    ) -> Result<u64, String> {
+        Err("no pack_trust_root configured".to_owned())
+    }
     /// `start` 之前的工作：取依赖、校验、拼装工作区。不得运行沙箱。
     fn prepare(
         &self,
@@ -328,6 +340,8 @@ pub struct Runner<'a, E> {
     paused: AtomicBool,
     online: AtomicBool,
     draining: AtomicBool,
+    /// 中心要求更高的信任根版本且本地尚未同步到该版本时置位，故障关闭，停止领单（O1 / D42）。
+    trust_root_outdated: AtomicBool,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
     running: Mutex<Running>,
@@ -383,6 +397,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             paused: AtomicBool::new(false),
             online: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            trust_root_outdated: AtomicBool::new(false),
             leave_by: OnceLock::new(),
             running: Mutex::default(),
         }
@@ -468,7 +483,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 cache: cache.next(self.engine.store()),
                 profile: send_profile.then(|| self.profile.clone()),
                 custody_response: custody.clone(),
-                trust_root_version: None,
+                trust_root_version: self.engine.trust_root_version(),
             };
             let wait = match self.client.heartbeat(&request) {
                 Ok(reply) => {
@@ -476,6 +491,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
                     self.draining.store(reply.drain, Ordering::SeqCst);
+                    // 在置位 `online` 之前先核对/轮转信任根，避免槽位线程抢先领单。
+                    self.apply_trust_root_requirement(
+                        reply.min_trust_root_version,
+                        reply.trust_root_base_url.as_deref(),
+                    );
                     if !self.online.swap(true, Ordering::SeqCst) {
                         log!("online as {}", self.client.worker_id());
                     }
@@ -510,6 +530,48 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
     }
 
+    /// 按中心心跳告知的最低信任根版本同步本地账本；未达到时故障关闭并暂停领单。
+    fn apply_trust_root_requirement(
+        &self,
+        min_version: Option<u64>,
+        announced_base_url: Option<&str>,
+    ) {
+        let Some(min_ver) = min_version else {
+            if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
+                log!("trust root minimum requirement cleared; resuming claims");
+            }
+            return;
+        };
+        if let Some(current) = self.engine.trust_root_version() {
+            if current >= min_ver {
+                if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
+                    log!("trust root at v{current} satisfies v{min_ver}; resuming claims");
+                }
+                return;
+            }
+        }
+        // 在拉取与验签期间先停领新单，防止并发槽位使用旧信任根抢先领单。
+        let was_outdated = self.trust_root_outdated.swap(true, Ordering::SeqCst);
+        match self.engine.sync_trust_root(min_ver, announced_base_url) {
+            Ok(version) if version >= min_ver => {
+                self.trust_root_outdated.store(false, Ordering::SeqCst);
+                log!("rotated trust root to v{version} (center requires >= v{min_ver})");
+            }
+            Ok(version) => {
+                if !was_outdated {
+                    log!("trust root at v{version} is below required v{min_ver}; pausing claims");
+                }
+            }
+            Err(error) => {
+                if !was_outdated {
+                    log!(
+                        "trust root sync to v{min_ver} failed ({error}); pausing claims until updated"
+                    );
+                }
+            }
+        }
+    }
+
     fn free_memory_mb(&self) -> u32 {
         self.host
             .memory()
@@ -526,9 +588,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let total = to_mb(host.total_bytes);
         // 商不超过原值，转换不会失败。
         let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
-        let steady = steady.saturating_sub(reserved);
         let limit = (total / 2).min(self.settings.max_memory_mb.unwrap_or(u32::MAX));
-        let room = home_sandbox_cap_mb(total, steady).min(limit.saturating_sub(reserved));
+        // 对累计预留总和应用 min(空闲的 60%, 总内存 50%, max_memory_mb)（O3）。
+        let room = home_sandbox_cap_mb(total, steady)
+            .min(limit)
+            .saturating_sub(reserved);
         if self.profile.memory_tier == MemoryTier::T4_128G {
             // 中心对这一档直接用上报值作上限，不再乘 60%。
             return room;
@@ -537,7 +601,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     }
 
     fn free_slots(&self) -> u16 {
-        if self.engine.capabilities().is_empty() || self.paused.load(Ordering::SeqCst) {
+        if self.engine.capabilities().is_empty()
+            || self.paused.load(Ordering::SeqCst)
+            || self.trust_root_outdated.load(Ordering::SeqCst)
+        {
             return 0;
         }
         self.settings.slots.saturating_sub(lock(&self.running).jobs)
@@ -556,6 +623,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             "running_jobs": lock(&self.running).jobs,
             "slots": self.settings.slots,
             "capabilities": self.engine.capabilities(),
+            "trust_root_version": self.engine.trust_root_version(),
+            "min_trust_root_version": reply.min_trust_root_version,
+            "trust_root_outdated": self.trust_root_outdated.load(Ordering::SeqCst),
             "cache_used_bytes": usage.map(|usage| usage.used),
             "cache_capacity_bytes": usage.map(|usage| usage.capacity),
         });
@@ -570,6 +640,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         self.online.load(Ordering::SeqCst)
             && !self.paused.load(Ordering::SeqCst)
             && !self.draining.load(Ordering::SeqCst)
+            && !self.trust_root_outdated.load(Ordering::SeqCst)
             && self.host_hold().is_none()
     }
 
@@ -669,17 +740,19 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     /// 按任务要求的上限预留内存。给不出时拒绝，不会悄悄降低上限再跑：
     /// 那样触顶会被误当成任务需要更大的机器。
+    ///
+    /// 对累计预留总和同时应用空闲内存 60% 与总内存 50% 上限（审查发现 O3）。
     fn reserve(&self, memory_mb: u32) -> Option<Slot<'_>> {
         let host = self.host.memory()?;
         let mut running = lock(&self.running);
-        let total = to_mb(host.total_bytes);
-        // 已预留但尚未用掉的部分仍显示为空闲，所以先扣除。
-        let free = to_mb(host.available_bytes).saturating_sub(running.memory_mb);
         let after = running.memory_mb.checked_add(memory_mb)?;
-        let fits = memory_mb <= home_sandbox_cap_mb(total, free)
-            && after <= total / 2
-            && self.settings.max_memory_mb.is_none_or(|max| after <= max);
-        if !fits {
+        if self.settings.max_memory_mb.is_some_and(|max| after > max) {
+            return None;
+        }
+        let requested = u64::from(memory_mb).checked_mul(MIB)?;
+        let reserved = u64::from(running.memory_mb).checked_mul(MIB)?;
+        let granted = reserve_memory_cap(host, reserved, requested)?;
+        if granted < requested {
             return None;
         }
         running.memory_mb = after;
@@ -758,6 +831,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         job: &ClaimAssignment,
         control: &JobControl,
     ) -> Result<(E::Prepared, Slot<'_>), DeclineReason> {
+        if self.trust_root_outdated.load(Ordering::SeqCst) {
+            return Err(DeclineReason::DependencyUnavailable);
+        }
         if !self
             .engine
             .capabilities()

@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pmev_cas::local_store::{LocalStore, StoreError};
+use pmev_cas::packfile::TrustRootLedger;
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::NodeProfile;
 use pmev_contract::tier::MemoryTier;
@@ -200,12 +201,19 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
             jobs_root: jobs_root(dirs),
             fetcher: HttpFetcher::new(fetch_config(&client)),
             trust: match &config.pack_trust_root {
-                Some(root) => Some(lean_engine::trust_store(root).map_err(|e| e.to_string())?),
+                Some(root) => {
+                    let genesis = lean_engine::trust_root(root).map_err(|e| e.to_string())?;
+                    let ledger = TrustRootLedger::open(genesis, dirs.state.join("trust-roots"))
+                        .map_err(|error| format!("trust root ledger: {error}"))?;
+                    log!("trust root ledger ready at v{}", ledger.version());
+                    Some(ledger)
+                }
                 None => {
                     log!("no pack_trust_root: jobs that need dependency packs will be declined");
                     None
                 }
             },
+            trust_root_base_url: config.trust_root_base_url.clone(),
             threads: lean_threads(config),
             home: dirs.config.ancestors().nth(2).map(Path::to_owned),
         },
