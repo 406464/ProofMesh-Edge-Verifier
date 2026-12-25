@@ -830,6 +830,15 @@ impl Scheduler {
         self.state().central_can_run(environment_id, tier)
     }
 
+    /// Whether `worker_id`'s latest accepted cache digest claims to hold `key`
+    /// (a pack `bao_root` key or a file BLAKE3 key produced by [`module_key64`]).
+    pub fn worker_has_key(&self, worker_id: &str, key: u64) -> bool {
+        self.state()
+            .router
+            .digest(worker_id)
+            .is_some_and(|digest| digest.contains(key))
+    }
+
     // ---------------------------------------------------------- escalation
 
     /// Decide what follows a report of too little memory. Nothing is kept here: the store

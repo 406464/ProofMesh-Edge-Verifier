@@ -2,8 +2,10 @@
 //! Repository checks: `cargo run -p xtask -- check-layers [Cargo.toml]`.
 //! Release signing: `cargo run -p xtask -- release <command>`, see `deploy/release/README.md`.
 //! Operator configs: `cargo run -p xtask -- gen-config <environments|central> ...`.
+//! Strategy-B module index: `cargo run -p xtask -- index-modules ...`.
 
 mod gen_config;
+mod index_modules;
 mod layers;
 mod release;
 
@@ -16,6 +18,9 @@ fn main() -> ExitCode {
     }
     if args.next_if(|command| command == "gen-config").is_some() {
         return gen_config::main(args.collect());
+    }
+    if args.next_if(|command| command == "index-modules").is_some() {
+        return index_modules::main(args.collect());
     }
     match (args.next().as_deref(), args.next(), args.next()) {
         (Some("check-layers"), manifest, None) => {
@@ -42,7 +47,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo run -p xtask -- <check-layers [path/to/Cargo.toml] | release <cmd> | gen-config <environments|central> ...>"
+                "usage: cargo run -p xtask -- <check-layers [path/to/Cargo.toml] | release <cmd> | gen-config <environments|central> ... | index-modules ...>"
             );
             ExitCode::from(2)
         }
