@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# 可选的 P2P 分块传输（D37）。默认关闭，开启后会带入 iroh 并提高最低 Rust 版本要求。
+p2p = ["pmev-cas/p2p"]
+
 [dependencies]
 pmev-contract.workspace = true
 pmev-cas.workspace = true
