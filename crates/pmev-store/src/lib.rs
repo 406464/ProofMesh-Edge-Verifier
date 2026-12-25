@@ -78,5 +78,6 @@ pub use module_repo::{
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
 pub use worker_repo::{
-    HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord, WorkerTrust,
+    HostStats, HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord,
+    WorkerTrust,
 };

@@ -25,7 +25,7 @@ use pmev_contract::pm_v1::{
     DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES, MAX_RESPONSE_BYTES,
 };
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
-use pmev_store::{HostWorker, JobSchedule, LaneStats, NewJob, Store, StoreError, WorkerRecord};
+use pmev_store::{HostStats, JobSchedule, NewJob, Store, StoreError, WorkerRecord};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -413,11 +413,11 @@ struct WorkerRow {
 
 #[derive(Serialize)]
 struct StatsAnswer {
-    online_workers: usize,
-    total_workers: usize,
-    trusted_workers: usize,
-    draft_workers: usize,
-    quarantined_workers: usize,
+    online_workers: u64,
+    total_workers: u64,
+    trusted_workers: u64,
+    draft_workers: u64,
+    quarantined_workers: u64,
     busy_slots: u64,
     total_slots: u64,
     queued_jobs: u64,
@@ -434,53 +434,45 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
         .reads
         .run(move || {
             let now = now_ms();
-            let (stats, workers) = reader
+            let stats = reader
                 .store
                 .host_stats(
                     &reader.id,
                     &reader.idle_lane,
                     now,
                     now.saturating_sub(LISTED_WINDOW_MS),
+                    now.saturating_sub(ONLINE_WINDOW_MS),
                     MAX_LISTED_WORKERS,
                 )
                 .map_err(store_error)?;
-            encode_stats(stats_answer(&reader, stats, workers, now))
+            encode_stats(stats_answer(&reader, stats, now))
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
 }
 
-/// The Host deduplicates worker rows by id and sums max(leased_jobs, busy_slots)
-/// per source. Report each worker once with its global load, but count each busy
-/// slot in the lane of its job. Only the owner contributes idle slots.
-fn stats_answer(
-    lane: &LaneState,
-    stats: LaneStats,
-    workers: Vec<HostWorker>,
-    now: u64,
-) -> StatsAnswer {
-    let mut rows = Vec::with_capacity(workers.len());
-    let mut busy_slots = 0;
-    for worker in workers {
-        let row = worker_row(lane, worker.record, worker.active_jobs, now);
-        if row.ready {
-            busy_slots += worker.active_here;
-        }
-        if worker.owned {
-            rows.push(row);
-        }
-    }
+/// Only the detail list is sampled. Keep full-window counts through both
+/// the SQL row limit and the response byte limit.
+fn stats_answer(lane: &LaneState, stats: HostStats, now: u64) -> StatsAnswer {
+    let mut rows: Vec<_> = stats
+        .workers
+        .into_iter()
+        .map(|worker| worker_row(lane, worker.record, worker.active_jobs, now))
+        .collect();
     // Stable: the most recently seen stay first within each group.
     rows.sort_by_key(|row| !row.ready);
-    let ready = || rows.iter().filter(|row| row.ready);
     StatsAnswer {
-        online_workers: ready().count(),
-        total_workers: rows.len(),
-        trusted_workers: ready().filter(|row| row.trusted).count(),
-        draft_workers: ready().filter(|row| row.participant_shared_drafts).count(),
-        quarantined_workers: rows.iter().filter(|row| row.quarantined).count(),
-        busy_slots,
-        total_slots: busy_slots + ready().map(|row| row.available_slots).sum::<u64>(),
+        online_workers: stats.online_workers,
+        total_workers: stats.total_workers,
+        trusted_workers: stats.online_workers,
+        draft_workers: if lane.pool_accepts_drafts {
+            stats.online_workers
+        } else {
+            0
+        },
+        quarantined_workers: stats.quarantined_workers,
+        busy_slots: stats.busy_slots,
+        total_slots: stats.total_slots,
         queued_jobs: stats.formal.queued + stats.draft.queued,
         queued_trusted_jobs: stats.formal.queued,
         queued_draft_jobs: stats.draft.queued,

@@ -1,5 +1,6 @@
 use crate::common::*;
 use pmev_contract::{
+    edge_v2::TrustState,
     pm_v1::{EnqueueStatus, FailureClass, InternalJobState, JobState, LeanPayload, Outcome},
     tier::MemoryTier,
 };
@@ -693,6 +694,50 @@ fn stats_and_capacity_follow_unfinished_jobs() {
     assert_eq!(full(), Err(StoreError::CapacityExceeded));
     f.settle(&lease, Outcome::Passed, None, T0).unwrap();
     full().unwrap();
+}
+
+#[test]
+fn host_stats_limits_owned_details_after_counting_the_whole_window() {
+    let f = Fixture::new();
+    let since = T0 - 86_400_000;
+    let online = T0 - 120_000;
+    for (id, seen) in [("a", T0), ("b", online), ("c", since), ("d", since - 1)] {
+        f.store.touch_worker(id, seen).unwrap();
+        f.store
+            .update_trust(id, |trust| trust.state = TrustState::Active)
+            .unwrap();
+    }
+    f.enqueue("local");
+    f.claim("a", T0);
+    let mut other = job("other", FORMAL);
+    other.lane_id = "ax".into();
+    f.store.enqueue(other, T0).unwrap();
+    let mut claim = filter("a");
+    claim.lane_id = "ax".into();
+    f.store.claim(claim, T0).unwrap().unwrap();
+
+    // The newest worker, a, is busy in both lanes but belongs to ax. It
+    // contributes load to l1 without taking its only detail slot from b.
+    let snapshot = |lane, limit| {
+        f.store
+            .host_stats(lane, LANE, T0, since, online, limit)
+            .unwrap()
+    };
+    let local = snapshot(LANE, 1);
+    assert_eq!(local.workers.len(), 1);
+    assert_eq!(local.workers[0].record.profile.worker_id, "b");
+    assert_eq!(local.total_workers, 2);
+    assert_eq!(local.online_workers, 1);
+    assert_eq!((local.busy_slots, local.total_slots), (1, 2));
+    let other = snapshot("ax", 1);
+    assert_eq!(other.workers[0].record.profile.worker_id, "a");
+    assert_eq!(other.workers[0].active_jobs, 2);
+    assert_eq!((other.busy_slots, other.total_slots), (1, 1));
+    for (lane, mut full) in [(LANE, local), ("ax", other)] {
+        assert_eq!(full.formal.leased, 1);
+        full.workers.clear();
+        assert_eq!(snapshot(lane, 0), full);
+    }
 }
 
 /// Decision D36: more time for a large certificate, granted once by its size.

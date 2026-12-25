@@ -4,7 +4,7 @@ use crate::{
     dag_repo::DAG_MODULE_CAPABILITY,
     db::{Durability, Store},
     error::{Result, StoreError},
-    job_repo::{revoke_worker_leases, LaneStats},
+    job_repo::{revoke_worker_leases, LaneStats, QueueCounts},
 };
 use pmev_contract::{
     edge_v2::{NatType, TrustState},
@@ -47,15 +47,24 @@ pub struct WorkerRecord {
     pub last_seen_at_ms: u64,
 }
 
-/// Contribution of a shared worker to one Host stats response.
+/// Full-window totals for one lane, with a bounded sample of its workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStats {
+    pub formal: QueueCounts,
+    pub draft: QueueCounts,
+    pub total_workers: u64,
+    pub online_workers: u64,
+    pub quarantined_workers: u64,
+    pub busy_slots: u64,
+    pub total_slots: u64,
+    pub workers: Vec<HostWorker>,
+}
+
+/// Only the owner lane reports the worker's identity and global load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorker {
     pub record: WorkerRecord,
-    /// Only the owner lane reports the worker's identity and idle capacity.
-    pub owned: bool,
-    /// Host-visible work running across the pool and in this lane, respectively.
     pub active_jobs: u64,
-    pub active_here: u64,
 }
 
 /// Reputation of a worker, as the scheduler sees and changes it.
@@ -147,6 +156,22 @@ const WORKER_COLUMNS: &str = "worker_id, member_id, display_name, memory_tier, t
     iroh_node_id, trust_state, canary_passed, canary_failed, custody_passed, custody_failed,
     spot_audit_passed, spot_audit_failed, unstarted_leases, last_seen_at_ms, canary_due,
     quarantined_by";
+
+// Group in idx_workers_last_seen order, including rowid to separate ties.
+// Both queries can stream the same indexed joins without materializing a
+// pool-wide table. Only jobs visible to the Host count towards load/ownership.
+const HOST_WORKER_LOAD: &str = "
+    SELECT w.rowid AS worker_rowid, w.last_seen_at_ms AS seen_at,
+           COALESCE(MIN(j.lane_id), ?4) = ?1 AS owned,
+           w.last_seen_at_ms >= ?6 AND w.trust_state IN ('active', 'high_trust') AS ready,
+           w.trust_state = 'quarantined' AS quarantined,
+           COUNT(j.job_id) AS active_jobs, COUNT(*) FILTER (WHERE j.lane_id = ?1) AS active_here
+    FROM workers w
+    LEFT JOIN job_leases l ON l.worker_id = w.worker_id AND l.released_at_ms IS NULL
+         AND l.lease_state <> 'submitted' AND l.expires_at_ms > ?2
+    LEFT JOIN jobs j ON j.job_id = l.job_id AND j.canary_kind IS NULL AND j.capability <> ?3
+    WHERE w.last_seen_at_ms >= ?5
+    GROUP BY w.last_seen_at_ms, w.rowid";
 
 fn worker_record(r: &Row<'_>) -> Result<WorkerRecord> {
     let count = |index| -> Result<u32> { Ok(small(r.get(index)?)) };
@@ -329,46 +354,81 @@ impl Store {
 
     /// Queue and shared worker load from one read snapshot. The first active
     /// lane by id owns the worker row, falling back to `idle_lane` when idle.
+    /// The limit applies only to owned details, never to the totals.
     pub fn host_stats(
         &self,
         lane_id: &str,
         idle_lane: &str,
         now_ms: u64,
         seen_since_ms: u64,
+        online_since_ms: u64,
         limit: u32,
-    ) -> Result<(LaneStats, Vec<HostWorker>)> {
+    ) -> Result<HostStats> {
         let now = int(now_ms)?;
         let since = int(seen_since_ms)?;
+        let online = int(online_since_ms)?;
         self.read(|conn| {
-            let stats = LaneStats::load(conn, lane_id, now)?;
+            let queues = LaneStats::load(conn, lane_id, now, false)?;
+            // The Host sums max(leased_jobs, busy_slots) per lane. Busy slots
+            // follow their job even if another lane owns the worker row. A
+            // ready worker with no visible jobs adds one idle slot to its owner.
+            let mut totals = conn.prepare_cached(&format!(
+                "WITH pool AS ({HOST_WORKER_LOAD})
+                 SELECT COUNT(*) FILTER (WHERE owned),
+                        COUNT(*) FILTER (WHERE owned AND ready),
+                        COUNT(*) FILTER (WHERE owned AND quarantined),
+                        COALESCE(SUM(active_here) FILTER (WHERE ready), 0),
+                        COUNT(*) FILTER (WHERE owned AND ready AND active_jobs = 0)
+                 FROM pool"
+            ))?;
+            let mut stats = totals.query_row(
+                params![
+                    lane_id,
+                    now,
+                    DAG_MODULE_CAPABILITY,
+                    idle_lane,
+                    since,
+                    online
+                ],
+                |r| {
+                    let busy_slots = uint(r.get(3)?);
+                    Ok(HostStats {
+                        formal: queues.formal,
+                        draft: queues.draft,
+                        total_workers: uint(r.get(0)?),
+                        online_workers: uint(r.get(1)?),
+                        quarantined_workers: uint(r.get(2)?),
+                        busy_slots,
+                        total_slots: busy_slots + uint(r.get(4)?),
+                        workers: Vec::new(),
+                    })
+                },
+            )?;
             let mut stmt = conn.prepare_cached(&format!(
-                "WITH running AS (
-                     SELECT l.worker_id, MIN(j.lane_id) AS owner_lane, COUNT(*) AS active_jobs,
-                            SUM(j.lane_id = ?1) AS active_here
-                     FROM job_leases l JOIN jobs j USING (job_id)
-                     WHERE l.released_at_ms IS NULL AND l.lease_state <> 'submitted'
-                       AND l.expires_at_ms > ?2 AND j.canary_kind IS NULL AND j.capability <> ?3
-                     GROUP BY l.worker_id
+                "WITH recent AS (
+                     {HOST_WORKER_LOAD}
+                     HAVING owned ORDER BY seen_at DESC, worker_rowid DESC LIMIT ?7
                  )
-                 SELECT {WORKER_COLUMNS}, COALESCE(owner_lane, ?4) = ?1 AS owned,
-                        COALESCE(active_jobs, 0) AS active_jobs, COALESCE(active_here, 0) AS active_here
-                 FROM workers LEFT JOIN running USING (worker_id)
-                 WHERE last_seen_at_ms >= ?5 AND (COALESCE(owner_lane, ?4) = ?1 OR active_here > 0)
-                 ORDER BY last_seen_at_ms DESC LIMIT ?6"
+                 SELECT {WORKER_COLUMNS}, active_jobs
+                 FROM recent JOIN workers ON workers.rowid = recent.worker_rowid
+                 ORDER BY seen_at DESC, worker_rowid DESC"
             ))?;
             let mut rows = stmt.query(params![
-                lane_id, now, DAG_MODULE_CAPABILITY, idle_lane, since, limit
+                lane_id,
+                now,
+                DAG_MODULE_CAPABILITY,
+                idle_lane,
+                since,
+                online,
+                limit
             ])?;
-            let mut workers = Vec::new();
             while let Some(r) = rows.next()? {
-                workers.push(HostWorker {
+                stats.workers.push(HostWorker {
                     record: worker_record(r)?,
-                    owned: r.get("owned")?,
                     active_jobs: uint(r.get("active_jobs")?),
-                    active_here: uint(r.get("active_here")?),
                 });
             }
-            Ok((stats, workers))
+            Ok(stats)
         })
     }
 
@@ -462,5 +522,29 @@ impl Store {
                 [report_id, next],
             )? == 1)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_worker_load_streams_the_window_without_a_group_sort() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::configure(&conn).unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {HOST_WORKER_LOAD}"))
+            .unwrap();
+        let mut plan = String::new();
+        let mut rows = stmt.raw_query();
+        while let Some(row) = rows.next().unwrap() {
+            plan += &row.get::<_, String>(3).unwrap();
+            plan.push('\n');
+        }
+        assert!(plan.contains("idx_workers_last_seen"), "{plan}");
+        assert!(plan.contains("idx_leases_worker_active"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 }
