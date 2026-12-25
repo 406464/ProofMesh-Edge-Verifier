@@ -237,6 +237,7 @@ fn waiting_jobs_page_in_dispatch_order_without_canaries() {
         let mut after = None;
         loop {
             let jobs = f.store.waiting_jobs(LANE, after, page, T0 + 9).unwrap();
+            assert_eq!(jobs.len(), (page as usize).min(expected.len() - seen.len()));
             let Some(last) = jobs.last() else { break };
             after = Some(last.cursor);
             seen.extend(jobs.into_iter().map(|j| j.request_id));
@@ -269,4 +270,75 @@ fn waiting_jobs_say_who_may_not_run_them() {
     let job = &waiting(&f, T0 + 10 * TTL)[0];
     assert_eq!(job.spent_members, ["member-a"]);
     assert!(job.backing_off.is_empty());
+}
+
+#[test]
+fn waiting_history_stays_with_each_job_across_cursor_ranges() {
+    let f = Fixture::with(StoreOptions {
+        retry_backoff_ms: 10,
+        member_backoff_ms: 10,
+        max_transient_failures: 1,
+        ..StoreOptions::default()
+    });
+    // Deliberately put the lowest priority first in job_id order.
+    for (id, priority, at) in [
+        ("low", 0, 0),
+        ("head", 255, 1),
+        ("isolated", 255, 1),
+        ("tied", 255, 1),
+        ("later", 255, 2),
+    ] {
+        let mut new = job(id, FORMAL);
+        new.schedule.priority = priority;
+        f.store.enqueue(new, T0 + at).unwrap();
+    }
+    let now = T0 + 2;
+    let first = f.store.waiting_jobs(LANE, None, 1, now).unwrap();
+    assert_eq!(first[0].request_id, "head");
+    let after = Some(first[0].cursor);
+    assert_eq!(f.store.waiting_jobs(LANE, after, 0, now), Ok(vec![]));
+
+    // The cursor remains valid even if another worker takes that job.
+    assert_eq!(f.claim("d", now).request_id, "head");
+    let isolated = f.claim("b", now);
+    assert_eq!(isolated.request_id, "isolated");
+    assert_eq!(
+        f.store.postpone(&isolated.lease_ref(), "b", 1, now),
+        Ok(Postponed::Isolated)
+    );
+    let submit = |worker: &str, id: &str, report| {
+        let mut wants = filter(worker);
+        wants.request_id = Some(id.into());
+        let lease = f.store.claim(wants, now).unwrap().unwrap().lease;
+        f.store.start(&lease.lease_ref(), worker, TTL, now).unwrap();
+        f.submit(&lease, report, now).unwrap();
+    };
+    for id in ["low", "tied"] {
+        submit("a", id, report(T1, false, true, "s"));
+    }
+    submit("b", "later", fault());
+    submit("c", "tied", failed());
+
+    for elapsed in [9, 10] {
+        let page = f.store.waiting_jobs(LANE, after, 3, now + elapsed).unwrap();
+        let ids: Vec<_> = page.iter().map(|j| j.request_id.as_str()).collect();
+        assert_eq!(ids, ["tied", "later", "low"]);
+        for job in [&page[0], &page[2]] {
+            assert_eq!(job.excluded_members, ["member-a"]);
+            if elapsed < 10 {
+                assert_eq!(job.backing_off, ["a"]);
+            } else {
+                assert!(job.backing_off.is_empty());
+            }
+        }
+        assert_eq!(page[0].spent_members, ["member-c"]);
+        assert!(page[2].spent_members.is_empty());
+        assert!(page[1].excluded_members.is_empty());
+        assert!(page[1].backing_off.is_empty());
+        if elapsed < 10 {
+            assert_eq!(page[1].spent_members, ["member-b"]);
+        } else {
+            assert!(page[1].spent_members.is_empty());
+        }
+    }
 }

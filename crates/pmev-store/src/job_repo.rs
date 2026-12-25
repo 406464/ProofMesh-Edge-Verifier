@@ -1519,53 +1519,38 @@ impl Store {
         now_ms: u64,
     ) -> Result<Vec<WaitingJob>> {
         let now = int(now_ms)?;
-        let after = after.unwrap_or(WaitingCursor {
-            priority: u8::MAX,
-            created_at_ms: -1,
-            job_id: -1,
-        });
+        let limit = limit.min(1_024) as usize;
         self.read(|conn| {
-            let mut stmt = conn.prepare_cached(WAITING_SQL)?;
-            let mut rows = stmt.query(params![
-                lane_id,
-                after.priority,
-                after.created_at_ms,
-                after.job_id,
-                limit.min(1_024),
-                now
-            ])?;
             let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                let hash = |index| -> Result<u64> { Ok(r.get::<_, i64>(index)? as u64) };
-                let job_id: i64 = r.get(0)?;
-                let cursor = WaitingCursor {
-                    priority: r.get(1)?,
-                    created_at_ms: r.get(2)?,
-                    job_id,
-                };
-                out.push(WaitingJob {
-                    cursor,
-                    request_id: r.get(3)?,
-                    capability: r.get(4)?,
-                    environment_id: r.get(5)?,
-                    required_closure_id: r.get(6)?,
-                    minhash: [hash(7)?, hash(8)?, hash(9)?],
-                    est_peak_ram_mb: small(r.get(10)?),
-                    priority: cursor.priority,
-                    created_at_ms: uint(cursor.created_at_ms),
-                    deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
-                    min_tier: tier(r.get(12)?)?,
-                    preferred_tier: tier(r.get(18)?)?,
-                    oom_escalations: small(r.get(13)?),
-                    escalation_allowed: r.get(14)?,
-                    trusted_only: r.get(15)?,
-                    submitter_member_id: r.get(16)?,
-                    first_started_at_ms: r.get::<_, Option<i64>>(17)?.map(uint),
-                    excluded_members: texts(conn, EXCLUDED_MEMBERS, [job_id])?,
-                    spent_members: texts(conn, SPENT_MEMBERS, [job_id, now])?,
-                    backing_off: texts(conn, BACKING_OFF, [job_id, now])?,
-                });
+            // Seek on one more index column at each tie. A tuple comparison alone
+            // would still walk the prefix of jobs created in the same millisecond.
+            if let Some(c) = after {
+                append_waiting(
+                    conn,
+                    WAITING_SAME_TIME,
+                    params![lane_id, now, limit, c.priority, c.created_at_ms, c.job_id],
+                    &mut out,
+                )?;
+                if out.len() < limit {
+                    append_waiting(
+                        conn,
+                        WAITING_LATER,
+                        params![lane_id, now, limit - out.len(), c.priority, c.created_at_ms],
+                        &mut out,
+                    )?;
+                }
             }
+            // A bound above the highest priority reads the first page in one seek.
+            let below = after.map_or(256, |c| u16::from(c.priority));
+            if below > 0 && out.len() < limit {
+                append_waiting(
+                    conn,
+                    WAITING_LOWER,
+                    params![lane_id, now, limit - out.len(), below],
+                    &mut out,
+                )?;
+            }
+            waiting_history(conn, &mut out, now)?;
             Ok(out)
         })
     }
@@ -1729,24 +1714,103 @@ fn candidate_sql(named: bool) -> String {
     )
 }
 
-const WAITING_SQL: &str =
-    "SELECT job_id, priority, created_at_ms, request_id, capability, environment_id,
-            required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
-            min_memory_tier, infra_oom_escalations, escalation_allowed,
-            trusted_only OR center_only OR authoritative_attempts >= max_attempts,
-            submitter_member_id, first_started_at_ms, preferred_tier
-     FROM jobs INDEXED BY idx_jobs_waiting
-     WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
-       AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
-       AND priority <= ?2 AND (priority < ?2 OR (created_at_ms, job_id) > (?3, ?4))
-       AND isolated = 0 AND hold_until_ms <= ?6
-     ORDER BY priority DESC, created_at_ms, job_id LIMIT ?5";
+const WAITING_SAME_TIME: &str = "priority = ?4 AND created_at_ms = ?5 AND job_id > ?6";
+const WAITING_LATER: &str = "priority = ?4 AND created_at_ms > ?5";
+const WAITING_LOWER: &str = "priority < ?4";
+
+fn waiting_sql(range: &str) -> String {
+    format!(
+        "SELECT job_id, priority, created_at_ms, request_id, capability, environment_id,
+                required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
+                min_memory_tier, infra_oom_escalations, escalation_allowed,
+                trusted_only OR center_only OR authoritative_attempts >= max_attempts,
+                submitter_member_id, first_started_at_ms, preferred_tier
+         FROM jobs INDEXED BY idx_jobs_waiting
+         WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
+           AND isolated = 0 AND hold_until_ms <= ?2 AND {range}
+         ORDER BY priority DESC, created_at_ms, job_id LIMIT ?3"
+    )
+}
+
+fn append_waiting(
+    conn: &Connection,
+    range: &str,
+    values: impl rusqlite::Params,
+    out: &mut Vec<WaitingJob>,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(&waiting_sql(range))?;
+    let mut rows = stmt.query(values)?;
+    while let Some(r) = rows.next()? {
+        let hash = |index| -> Result<u64> { Ok(r.get::<_, i64>(index)? as u64) };
+        let job_id: i64 = r.get(0)?;
+        let cursor = WaitingCursor {
+            priority: r.get(1)?,
+            created_at_ms: r.get(2)?,
+            job_id,
+        };
+        out.push(WaitingJob {
+            cursor,
+            request_id: r.get(3)?,
+            capability: r.get(4)?,
+            environment_id: r.get(5)?,
+            required_closure_id: r.get(6)?,
+            minhash: [hash(7)?, hash(8)?, hash(9)?],
+            est_peak_ram_mb: small(r.get(10)?),
+            priority: cursor.priority,
+            created_at_ms: uint(cursor.created_at_ms),
+            deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
+            min_tier: tier(r.get(12)?)?,
+            preferred_tier: tier(r.get(18)?)?,
+            oom_escalations: small(r.get(13)?),
+            escalation_allowed: r.get(14)?,
+            trusted_only: r.get(15)?,
+            submitter_member_id: r.get(16)?,
+            first_started_at_ms: r.get::<_, Option<i64>>(17)?.map(uint),
+            excluded_members: Vec::new(),
+            spent_members: Vec::new(),
+            backing_off: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
 const EXCLUDED_MEMBERS: &str =
     "SELECT DISTINCT member_id FROM job_leases WHERE job_id = ?1 AND member_excluded";
-const SPENT_MEMBERS: &str = "SELECT DISTINCT member_id FROM job_leases
-     WHERE job_id = ?1 AND (reported_outcome = 'failed' OR member_retry_at_ms > ?2)";
-const BACKING_OFF: &str =
-    "SELECT DISTINCT worker_id FROM job_leases WHERE job_id = ?1 AND retry_at_ms > ?2";
+
+// json_each.key is the job's position in this page. Keep it in each DISTINCT so
+// that two jobs can exclude the same member. Drive each lookup from the short page.
+const WAITING_HISTORY: &str = "WITH page AS (SELECT key, value FROM json_each(?1))
+     SELECT DISTINCT page.key, member_id, NULL, NULL
+     FROM page CROSS JOIN job_leases ON job_id = page.value
+     WHERE member_excluded
+     UNION ALL
+     SELECT DISTINCT page.key, NULL, member_id, NULL
+     FROM page CROSS JOIN job_leases ON job_id = page.value
+     WHERE reported_outcome = 'failed' OR member_retry_at_ms > ?2
+     UNION ALL
+     SELECT DISTINCT page.key, NULL, NULL, worker_id
+     FROM page CROSS JOIN job_leases ON job_id = page.value
+     WHERE retry_at_ms > ?2";
+
+fn waiting_history(conn: &Connection, jobs: &mut [WaitingJob], now: i64) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = jobs.iter().map(|job| job.cursor.job_id).collect();
+    let ids =
+        serde_json::to_string(&ids).map_err(|_| StoreError::Invalid("invalid waiting job IDs"))?;
+    let mut stmt = conn.prepare_cached(WAITING_HISTORY)?;
+    let mut rows = stmt.query(params![ids, now])?;
+    while let Some(row) = rows.next()? {
+        let job = &mut jobs[row.get::<_, usize>(0)?];
+        job.excluded_members
+            .extend(row.get::<_, Option<String>>(1)?);
+        job.spent_members.extend(row.get::<_, Option<String>>(2)?);
+        job.backing_off.extend(row.get::<_, Option<String>>(3)?);
+    }
+    Ok(())
+}
 
 /// First column of all rows.
 fn texts<const N: usize>(conn: &Connection, sql: &str, values: [i64; N]) -> Result<Vec<String>> {
@@ -3243,12 +3307,24 @@ mod tests {
     fn waiting_jobs_are_read_in_index_order() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
-        let plan = plan(&conn, WAITING_SQL);
-        assert!(
-            plan.contains("idx_jobs_waiting (lane_id=? AND priority<?)"),
-            "{plan}"
-        );
-        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        for (range, seek) in [
+            (
+                WAITING_SAME_TIME,
+                "priority=? AND created_at_ms=? AND rowid>?",
+            ),
+            (WAITING_LATER, "priority=? AND created_at_ms>?"),
+            (WAITING_LOWER, "priority<?"),
+        ] {
+            let query = plan(&conn, &waiting_sql(range));
+            assert!(
+                query.contains(&format!("idx_jobs_waiting (lane_id=? AND {seek})")),
+                "{query}"
+            );
+            assert!(!query.contains("TEMP B-TREE"), "{query}");
+        }
+        let history = plan(&conn, WAITING_HISTORY);
+        assert_eq!(history.matches("SEARCH job_leases").count(), 3, "{history}");
+        assert!(!history.contains("SCAN job_leases"), "{history}");
     }
 
     /// Partial indexes make SQLite compile a statement again for new parameters,
