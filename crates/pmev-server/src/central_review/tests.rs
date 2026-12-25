@@ -380,8 +380,18 @@ impl Center {
     }
 
     fn wait_ready(&self) {
+        // pass() only reports certificates waiting on a starting pool. These
+        // tests wait before enqueueing, when even a cold pool has no work.
         let start = Instant::now();
-        while self.review.pass().unwrap() {
+        loop {
+            let ready = lock(&self.review.attached)
+                .as_ref()
+                .and_then(|attached| attached.get("env-v1"))
+                .expect("attach the test environment before waiting")
+                .ready();
+            if ready {
+                return;
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(30),
                 "kernels never ready"
@@ -887,7 +897,10 @@ fn slow_member_does_not_starve_other_member_with_multiple_threads() {
 
     center.enqueue("a1");
     assert!(center.deliver("a", "a1", PROOF));
-    center.review.pass().unwrap();
+    assert!(
+        !center.review.pass().unwrap(),
+        "the first certificate must not be waiting for kernel startup"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while center.sieve.checks() < 1 {
