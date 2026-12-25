@@ -456,11 +456,20 @@ impl Swarm {
     pub fn status(&self) -> P2pStatus {
         let policy = *lock(&self.shared.policy);
         let limit = policy.limit();
+        let listen_port = (limit > 0)
+            .then(|| {
+                let addrs = self.local_addrs();
+                let preferred = match policy.nat_type {
+                    NatType::PublicV6 => addrs.iter().find(|a| a.is_ipv6()),
+                    NatType::PublicV4 | NatType::Cone => addrs.iter().find(|a| a.is_ipv4()),
+                    NatType::Symmetric => None,
+                };
+                preferred.or_else(|| addrs.first()).map(|a| a.port())
+            })
+            .flatten();
         P2pStatus {
             iroh_node_id: (limit > 0).then(|| self.node_id()),
-            listen_port: (limit > 0)
-                .then(|| self.local_addrs().into_iter().next().map(|a| a.port()))
-                .flatten(),
+            listen_port,
             nat_type: policy.nat_type,
             uplink_kbps: policy.uplink_kbps,
             // 上限 2 MB/s，窄化不会截断。

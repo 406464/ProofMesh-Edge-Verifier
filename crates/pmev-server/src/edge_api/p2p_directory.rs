@@ -15,10 +15,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use pmev_contract::edge_v2::{module_key64, DependencyPlan, P2pPeer, P2pStatus, PackRef};
+use pmev_contract::edge_v2::{module_key64, DependencyPlan, NatType, P2pPeer, P2pStatus, PackRef};
+use sha2::{Digest, Sha256};
 
 use crate::edge_api::limits::is_public_unicast;
 #[cfg(test)]
@@ -72,10 +72,13 @@ struct DirectoryState {
     peers: HashMap<String, PeerEntry>,
 }
 
+/// Time-bucket duration (5 minutes) for deterministic per-requester peer selection,
+/// preventing a single node from scraping the whole seeder pool via repeated calls.
+const PEER_ROTATION_BUCKET_MS: u64 = 5 * 60 * 1_000;
+
 /// Ephemeral in-memory registry of active, opted-in P2P workers.
 pub struct P2pDirectory {
     state: Mutex<DirectoryState>,
-    cursor: AtomicUsize,
     stale_ttl_ms: u64,
     #[cfg(test)]
     allow_loopback: bool,
@@ -116,7 +119,6 @@ impl P2pDirectory {
     pub fn with_stale_ttl_ms(stale_ttl_ms: u64) -> Self {
         Self {
             state: Mutex::default(),
-            cursor: AtomicUsize::new(0),
             stale_ttl_ms,
             #[cfg(test)]
             allow_loopback: false,
@@ -180,8 +182,17 @@ impl P2pDirectory {
             (Some(port), limit, Some(ip))
                 if port != 0 && limit > 0 && self.is_admissible_ip(ip) =>
             {
-                Some(Seeder {
-                    addr: SocketAddr::new(ip.to_canonical(), port),
+                let canonical = ip.to_canonical();
+                // Audit MEDIUM #8: ensure reported NAT family matches the connection's IP family
+                // so dual-stack ephemeral ports from the wrong family are never advertised.
+                let family_matches = match status.nat_type {
+                    NatType::PublicV4 => canonical.is_ipv4(),
+                    NatType::PublicV6 => canonical.is_ipv6(),
+                    NatType::Cone => true,
+                    NatType::Symmetric => false,
+                };
+                family_matches.then_some(Seeder {
+                    addr: SocketAddr::new(canonical, port),
                     upload_limit_kbps: limit,
                 })
             }
@@ -327,9 +338,21 @@ impl P2pDirectory {
             return Vec::new();
         }
 
-        // Deterministic sort + rotating offset distributes load evenly across seeders.
+        // Deterministic per-(requester, pack, 5-minute bucket) offset distributes load
+        // across different requesters and time windows without letting one caller scrape
+        // the entire seeder pool via repeated rapid requests (Audit HIGH #2).
         eligible.sort_by(|a, b| a.0.cmp(&b.0));
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % eligible.len();
+        let bucket = now_ms / PEER_ROTATION_BUCKET_MS;
+        let mut h = Sha256::new();
+        h.update(b"pmev-p2p-pick-v1\n");
+        h.update(requester_worker_id.as_bytes());
+        h.update(b"\n");
+        h.update(pack_bao_root.as_bytes());
+        h.update(b"\n");
+        h.update(bucket.to_le_bytes());
+        let digest = h.finalize();
+        let seed = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        let start = (seed as usize) % eligible.len();
         eligible.rotate_left(start);
 
         let mut seen_nodes = HashSet::with_capacity(MAX_PEERS_PER_PACK);
@@ -429,6 +452,16 @@ mod tests {
         }
     }
 
+    fn seeder_status_v6(node_byte: u8, port: u16, upload_limit_kbps: u32) -> P2pStatus {
+        P2pStatus {
+            iroh_node_id: Some(hex64(node_byte)),
+            listen_port: Some(port),
+            nat_type: NatType::PublicV6,
+            uplink_kbps: 100_000,
+            upload_limit_kbps,
+        }
+    }
+
     fn download_only_status(node_byte: u8) -> P2pStatus {
         P2pStatus {
             iroh_node_id: Some(hex64(node_byte)),
@@ -484,7 +517,7 @@ mod tests {
         dir.record_heartbeat(
             &worker_id(2),
             ip(secret_v6),
-            &seeder_status(2, 41235, 8_000),
+            &seeder_status_v6(2, 41235, 8_000),
             &[pack_key],
             1_000,
         );
@@ -718,16 +751,29 @@ mod tests {
             1_000,
         );
 
+        // Repeated calls within the same time bucket return the exact same 4 peers
+        // (anti-scraping), while distinct requesters cover the full seeder pool.
+        let first = dir.peers_for_pack(&worker_id(99), &pack_root, 1_000, |_, _| false);
+        assert_eq!(first.len(), MAX_PEERS_PER_PACK);
+        let second = dir.peers_for_pack(&worker_id(99), &pack_root, 1_000, |_, _| false);
+        assert_eq!(first, second);
+
         let mut seen = HashSet::new();
-        for _ in 0..10 {
-            let peers = dir.peers_for_pack(&worker_id(99), &pack_root, 1_000, |_, _| false);
+        for req_id in 100..130u32 {
+            dir.record_heartbeat(
+                &worker_id(req_id),
+                ip("1.1.1.1"),
+                &download_only_status(req_id as u8),
+                &[],
+                1_000,
+            );
+            let peers = dir.peers_for_pack(&worker_id(req_id), &pack_root, 1_000, |_, _| false);
             assert_eq!(peers.len(), MAX_PEERS_PER_PACK);
             for peer in peers {
                 assert!(peer.validate().is_ok());
                 seen.insert(peer.node_id);
             }
         }
-        // Rotating selection covers all 10 seeders across calls.
         assert_eq!(seen.len(), 10);
     }
 
@@ -750,7 +796,7 @@ mod tests {
         dir.record_heartbeat(
             &worker_id(2),
             ip("2606:4700:4700::1111"),
-            &seeder_status(2, 41235, 8_000),
+            &seeder_status_v6(2, 41235, 8_000),
             &[],
             1_000,
         );
@@ -785,6 +831,29 @@ mod tests {
         dir.record_pack_holder(&worker_id(2), key_b);
         let for_1_b2 = dir.peers_for_pack(&worker_id(1), &pack_b, 1_000, |_, _| false);
         assert_eq!(for_1_b2.len(), 1);
+
+        // Audit MEDIUM #8: mismatched NAT IP family or Symmetric NAT is never advertised as seeder.
+        let mut sym = seeder_status(4, 41237, 8_000);
+        sym.nat_type = NatType::Symmetric;
+        dir.record_heartbeat(&worker_id(4), ip("93.184.216.4"), &sym, &[key_b], 1_000);
+        // PublicV4 over IPv6 and PublicV6 over IPv4 are also rejected as seeders.
+        dir.record_heartbeat(
+            &worker_id(5),
+            ip("2606:4700:4700::2222"),
+            &seeder_status(5, 41238, 8_000),
+            &[key_b],
+            1_000,
+        );
+        dir.record_heartbeat(
+            &worker_id(6),
+            ip("93.184.216.6"),
+            &seeder_status_v6(6, 41239, 8_000),
+            &[key_b],
+            1_000,
+        );
+        let for_1_b3 = dir.peers_for_pack(&worker_id(1), &pack_b, 1_000, |_, _| false);
+        assert_eq!(for_1_b3.len(), 1);
+        assert_eq!(for_1_b3[0].node_id, hex64(2));
     }
 
     #[test]

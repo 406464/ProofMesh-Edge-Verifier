@@ -441,7 +441,11 @@ impl LeanEngine {
                 files.extend(module.files);
             }
             if self.p2p.is_enabled() {
-                self.p2p.refresh_shared(trust.clone());
+                // Re-read the latest trust root snapshot so a concurrent O1 key revocation
+                // cannot be overwritten by the pre-download snapshot (Audit HIGH #3).
+                if let Some(latest) = self.trust_store_snapshot() {
+                    self.p2p.refresh_shared(latest);
+                }
             }
         }
         // 两个包给出同一路径而内容不同时，无法判断该信哪个。

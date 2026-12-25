@@ -5,6 +5,7 @@
 //! handed out; results are judged after they were recorded. Without a trusted checker
 //! for an environment none of this happens there, and the metrics say so.
 
+use super::p2p_directory::P2pDirectory;
 use super::EdgeLane;
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::metrics::{CanaryLane, Metrics};
@@ -224,6 +225,7 @@ pub struct CanaryDesk {
     /// By environment: checker slot and cached fingerprint kept under one lock so
     /// concurrent `attach` and `restock_all` cannot overwrite a newer fingerprint with an older one.
     entries: Mutex<BTreeMap<String, CheckerEntry>>,
+    p2p: Option<Arc<P2pDirectory>>,
     metrics: Arc<Metrics>,
     stock_poke: Arc<Notify>,
     judge_poke: Arc<Notify>,
@@ -273,10 +275,16 @@ impl CanaryDesk {
             store,
             lanes,
             entries: Mutex::new(entries),
+            p2p: None,
             metrics,
             stock_poke: Arc::new(Notify::new()),
             judge_poke,
         }
+    }
+
+    pub(super) fn with_p2p(mut self, p2p: Arc<P2pDirectory>) -> Self {
+        self.p2p = Some(p2p);
+        self
     }
 
     /// Attach or replace the trusted checker for an environment after startup.
@@ -432,6 +440,7 @@ impl CanaryDesk {
                 return Ok(());
             }
         };
+        let is_false_pass = matches!(&judgement, CanaryJudgement::FalsePass(_));
         let settled = self
             .store
             .settle_canary(&canary_id, now_ms(), move |trust| {
@@ -448,6 +457,12 @@ impl CanaryDesk {
             })?;
         if settled {
             counter.add(1);
+        }
+        if is_false_pass {
+            // Immediately remove quarantined worker from P2P seeder pool (D37 / Audit MEDIUM #7).
+            if let Some(p2p) = &self.p2p {
+                p2p.remove(&worker_id);
+            }
         }
         Ok(())
     }

@@ -208,14 +208,37 @@ impl Store {
     /// Request IDs of the DAGs not settled yet, oldest first. Resume these after a
     /// restart.
     pub fn open_dags(&self, lane_id: &str, limit: u32) -> Result<Vec<String>> {
+        self.open_dags_after(lane_id, None, limit)
+    }
+
+    /// Paginated cursor listing of unsettled DAG request IDs, ordered by `job_id`.
+    /// Prevents head-of-line starvation when more than `limit` DAGs are open (Audit MEDIUM #11).
+    pub fn open_dags_after(
+        &self,
+        lane_id: &str,
+        after_request_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>> {
         self.read(|conn| {
+            let after_job_id: i64 = match after_request_id {
+                Some(req_id) => conn
+                    .prepare_cached(
+                        "SELECT job_id FROM jobs WHERE lane_id = ?1 AND request_id = ?2",
+                    )?
+                    .query_row(params![lane_id, req_id], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0),
+                None => 0,
+            };
             Ok(conn
                 .prepare_cached(
                     "SELECT request_id FROM dags JOIN jobs USING (job_id)
-                     WHERE lane_id = ?1 AND state NOT IN ('completed', 'exhausted')
-                     ORDER BY job_id LIMIT ?2",
+                     WHERE lane_id = ?1
+                       AND job_id > ?2
+                       AND state NOT IN ('completed', 'exhausted')
+                     ORDER BY job_id LIMIT ?3",
                 )?
-                .query_map(params![lane_id, limit], |r| r.get(0))?
+                .query_map(params![lane_id, after_job_id, limit], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?)
         })
     }

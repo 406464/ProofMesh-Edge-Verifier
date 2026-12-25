@@ -115,6 +115,8 @@ const UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
 /// Before a job is offered again after the store failed on it.
 const TROUBLE_PAUSE_MS: u64 = 5_000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Frequent eviction of stale in-memory P2P peer IPs (Audit MEDIUM #7).
+const P2P_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 const PACK_RETRY: Duration = Duration::from_secs(300);
 const MAX_ENVIRONMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRACKED_KEYS: usize = 65_536;
@@ -646,13 +648,17 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         }
     }
     let judge = Arc::new(Notify::new());
-    let desk = Arc::new(CanaryDesk::new(
-        store.clone(),
-        &served,
-        hooks.checkers,
-        metrics.clone(),
-        judge.clone(),
-    ));
+    let p2p = Arc::new(P2pDirectory::new());
+    let desk = Arc::new(
+        CanaryDesk::new(
+            store.clone(),
+            &served,
+            hooks.checkers,
+            metrics.clone(),
+            judge.clone(),
+        )
+        .with_p2p(p2p.clone()),
+    );
     let packs = config
         .pack_trust
         .clone()
@@ -690,7 +696,6 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         wake.clone(),
     ));
     let settle = Arc::new(Notify::new());
-    let p2p = Arc::new(P2pDirectory::new());
     let edge = Arc::new(Edge {
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
@@ -741,6 +746,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             p2p.clone(),
             shutdown.clone(),
         )),
+        Box::pin(evict_p2p_peers(p2p.clone(), shutdown.clone())),
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
         Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
@@ -849,6 +855,18 @@ async fn sweep_files(
             () = stopped(&mut shutdown) => return,
             () = tokio::time::sleep(SWEEP_INTERVAL) => {}
         }
+    }
+}
+
+/// Periodically evict stale P2P peer IP entries from memory so disconnected volunteers'
+/// addresses are not retained for up to an hour (D37 §4 / Audit MEDIUM #7).
+async fn evict_p2p_peers(p2p: Arc<P2pDirectory>, mut shutdown: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            () = tokio::time::sleep(P2P_EVICT_INTERVAL) => {}
+        }
+        p2p.evict_stale(now_ms());
     }
 }
 
@@ -1172,17 +1190,15 @@ async fn heartbeat(
         edge.p2p
             .record_heartbeat(&worker_id_p2p, p2p_src_ip, &p2p_status, &[], now);
     }
-    let mut prewarm = edge.prewarm.clone();
-    edge.p2p
-        .enrich_packs(&worker_id_p2p, &mut prewarm, now, |worker, key| {
-            edge.scheduler.worker_has_key(worker, key)
-        });
+    // D37 §4 / Audit HIGH #2: P2P peer lists are handed out ONLY with dispatched
+    // ClaimAssignments, never on heartbeat prewarm_packs (prevents IP harvesting
+    // and avoids blocking Tokio async threads on Scheduler mutex lookups).
     message(&heartbeat_answer(
         // The only thing a node learns about its standing.
         state == Some(TrustState::Quarantined),
         state.is_none(),
         advice,
-        &prewarm,
+        &edge.prewarm,
         min_trust_root_version,
         trust_root_base_url,
     ))
@@ -1220,6 +1236,7 @@ async fn claim(
     })
     .await?;
     if record.trust_state == TrustState::Quarantined {
+        edge.p2p.remove(&caller.identity.worker_id);
         return Err(EdgeError::QUARANTINED);
     }
     let limits = [
@@ -1349,6 +1366,10 @@ impl Edge {
                             pack_index: edge.packs.as_deref(),
                             catalog: edge.module_catalog.as_deref(),
                             policy: ArtifactFetchPolicy::default(),
+                            // D20 / D38 §2-3 / Audit HIGH #4: keep source-compile disabled
+                            // on live relocated packs until worker-side relocation + full D7
+                            // triad verification and fallback-to-pack download are wired.
+                            allow_source_compile: false,
                         };
                         match strategy_b::plan_dependencies(&req, |key| {
                             edge.scheduler.worker_has_key(&lease.worker_id, key)
@@ -1358,6 +1379,13 @@ impl Edge {
                                 return Ok(Prepared::Refused(Refusal::Fault(
                                     "dependency_unavailable".into(),
                                 )));
+                            }
+                            Err(strategy_b::StrategyBError::ManifestsPending(_)) => {
+                                tracing::warn!(
+                                    environment = %env_id,
+                                    "base pack manifests not yet loaded; postponing job with required_modules"
+                                );
+                                return Ok(Prepared::Trouble);
                             }
                             Err(strategy_b::StrategyBError::Store(_)) => {
                                 tracing::error!("strategy-b module lookup failed");

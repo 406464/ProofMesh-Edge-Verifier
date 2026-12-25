@@ -260,7 +260,14 @@ impl PackIndex {
     /// Poll trust root rotations (when configured), then load the manifests still missing
     /// and return how many manifests could not be loaded. Blocks on the network.
     pub fn refresh(&self, environments: &BTreeMap<String, EdgeEnvironment>) -> usize {
-        self.poll_trust_root();
+        if self.poll_trust_root() > 0 {
+            // Audit MEDIUM #13: after O1 trust-root rotation (possible key revocation),
+            // drop previously cached manifests so every pack is re-verified under the new root.
+            self.known
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         let mut failed = 0;
         for environment in environments.values() {
             for pack in environment

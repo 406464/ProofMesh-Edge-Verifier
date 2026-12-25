@@ -1297,6 +1297,42 @@ fn is_valid_artifact_url(value: &str) -> bool {
     parsed.username().is_empty() && parsed.password().is_none() && parsed.host_str().is_some()
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )
+))]
+const UNIX_SAFE_OPEN_FLAGS: Option<i32> = Some(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_SAFE_OPEN_FLAGS: Option<i32> = Some(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+
+#[cfg(target_os = "macos")]
+const UNIX_SAFE_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ))
+))]
+const UNIX_SAFE_OPEN_FLAGS: Option<i32> = None;
+
 fn read_regular_no_symlink(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let sym = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if sym.file_type().is_symlink() {
@@ -1305,7 +1341,16 @@ fn read_regular_no_symlink(path: &Path, limit: u64) -> Result<Vec<u8>> {
     if !sym.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flags) = UNIX_SAFE_OPEN_FLAGS {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1346,7 +1391,13 @@ fn write_atomic_no_symlink(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+            if let Some(flags) = UNIX_SAFE_OPEN_FLAGS {
+                options.custom_flags(flags);
+            }
+        }
         let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -1359,6 +1410,10 @@ fn write_atomic_no_symlink(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {err}", path.display()));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_file) = File::open(parent) {
+        let _ = dir_file.sync_all();
     }
     Ok(())
 }

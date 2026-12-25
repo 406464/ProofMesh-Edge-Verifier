@@ -42,6 +42,7 @@ use pmev_contract::pm_v1::{
     is_valid_identifier, is_valid_sha256_hex, is_valid_worker_id, sanitize_detail, FailureClass,
     InternalJobState, LeanPayload, Outcome, Receipt, Request,
 };
+use pmev_contract::tier::MemoryTier;
 use pmev_sandbox::limits::{ExecSpec, Limits, MIB};
 use pmev_sandbox::outcome::{ExecReport, KillReason, SandboxError, Termination};
 use pmev_scheduler::dag_l2::{
@@ -49,8 +50,8 @@ use pmev_scheduler::dag_l2::{
     ProgressError, Role, DAG_CAPABILITY, MODULE_CAPABILITY,
 };
 use pmev_store::{
-    CompletionStatus, JobRecord, JobSchedule, LeaseRecord, LeaseState, NewJob, Store, StoreError,
-    Verdict,
+    CentralAttempt, CompletionStatus, JobRecord, JobSchedule, LeaseRecord, LeaseState, NewJob,
+    Store, StoreError, SubmitOutcome, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -85,6 +86,7 @@ const MAX_SAVED_SAMPLES: usize = 32;
 const MAX_DIR_DEPTH: usize = 32;
 const MAX_META_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EDGE_SOURCE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REJECTIONS: usize = 1_024;
 const ZSTD_LEVEL: i32 = 3;
 const CLOSURE_LIMIT_DETAIL: &str = "closure exceeds 256 MiB center review limit";
 
@@ -102,8 +104,10 @@ pub enum CompileError {
     /// Sandbox or Lean hit memory, output-size, scratch, heartbeat, recursion, or time limit.
     ResourceLimit(String),
     /// No deterministic answer was obtained (missing install, sandbox error, import failure,
-    /// exporter failure, seal digest mismatch, crash, or shutdown).
+    /// exporter failure, seal digest mismatch, or crash).
     Inconclusive(String),
+    /// The server is shutting down; callers must stop cleanly without mutating durable state.
+    Shutdown,
 }
 
 impl fmt::Display for CompileError {
@@ -112,6 +116,7 @@ impl fmt::Display for CompileError {
             Self::SourceRejected(detail) => write!(f, "source rejected: {detail}"),
             Self::ResourceLimit(detail) => write!(f, "resource limit: {detail}"),
             Self::Inconclusive(detail) => write!(f, "inconclusive compilation: {detail}"),
+            Self::Shutdown => write!(f, "server is shutting down"),
         }
     }
 }
@@ -309,18 +314,34 @@ impl SandboxDagCompiler {
         })
     }
 
-    fn lean_args(&self) -> Vec<OsString> {
+    fn lean_args(&self, named_source: Option<(&Path, &Path)>) -> Vec<OsString> {
         let mut args: Vec<OsString> = LEAN_OPTIONS.iter().map(Into::into).collect();
         args.extend([
             "-M".into(),
             (self.limits.memory_bytes / MIB).to_string().into(),
             "-j".into(),
             self.limits.threads.to_string().into(),
-            "--stdin".into(),
-            "--json".into(),
-            "-o".into(),
-            OLEAN_OUT.into(),
         ]);
+        if let Some((src_root, src_file)) = named_source {
+            // Audit MEDIUM #12: compile named DAG modules from `<src_root>/<rel_base>.lean`
+            // with `-R <src_root>` so private helper names are scoped to the module name
+            // (`_private.<Module>.0.*`) instead of colliding under `_private._stdin.0.*`.
+            args.extend([
+                "-R".into(),
+                src_root.as_os_str().to_os_string(),
+                "--json".into(),
+                "-o".into(),
+                OLEAN_OUT.into(),
+                src_file.as_os_str().to_os_string(),
+            ]);
+        } else {
+            args.extend([
+                "--stdin".into(),
+                "--json".into(),
+                "-o".into(),
+                OLEAN_OUT.into(),
+            ]);
+        }
         args
     }
 
@@ -329,9 +350,7 @@ impl SandboxDagCompiler {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         while *running >= self.limits.parallel {
             if self.stop.load(Ordering::Relaxed) {
-                return Err(CompileError::Inconclusive(
-                    "the server is shutting down".into(),
-                ));
+                return Err(CompileError::Shutdown);
             }
             let left = ends.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -352,10 +371,14 @@ impl SandboxDagCompiler {
 
     /// Compiles `source` in the sandbox with `upstream_olean_dirs` staged read-only in
     /// `LEAN_PATH`, then runs `kproof-export` in a second sandbox.
+    ///
+    /// When `named_module` is `Some((module_name, rel_base))`, Lean compiles from a read-only
+    /// `<src>/<rel_base>.lean` with `-R <src>` and exports under `module_name` so private
+    /// helpers across distinct `definitions` modules never collide under `_stdin`.
     fn compile_and_export(
         &self,
         environment_id: &str,
-        module_rel_base: Option<&str>,
+        named_module: Option<(&str, &str)>,
         source: &str,
         upstream_olean_dirs: &[PathBuf],
         forbid_sorry: bool,
@@ -366,9 +389,7 @@ impl SandboxDagCompiler {
             ));
         };
         if self.stop.load(Ordering::Relaxed) {
-            return Err(CompileError::Inconclusive(
-                "the server is shutting down".into(),
-            ));
+            return Err(CompileError::Shutdown);
         }
         let _turn = self.wait_for_turn()?;
         let io_err = |what: &str, err: io::Error| {
@@ -405,15 +426,38 @@ impl SandboxDagCompiler {
             join_lean_path(&upstream_view, install.lean_path())?
         };
 
+        let (named_source, stdin) = if let Some((_, rel_base)) = named_module {
+            let src_dir = mk("src").map_err(|err| io_err("source directory", err))?;
+            let rel_lean = format!("{rel_base}.lean");
+            validate_rel_path(&rel_lean)
+                .map_err(|err| CompileError::Inconclusive(format!("invalid source path: {err}")))?;
+            let src_file = src_dir.join(&rel_lean);
+            write_atomic_nested(&src_dir, &src_file, source.as_bytes())
+                .map_err(|err| io_err("module source file", err))?;
+            platform::allow_reading(&src_dir).map_err(|err| {
+                tracing::warn!(%err, "cannot grant read-only access to module source dir");
+                CompileError::Inconclusive("cannot mount module source read-only".into())
+            })?;
+            read_only.push(src_dir.clone());
+            (Some((src_dir, src_file)), Vec::new())
+        } else {
+            (None, source.as_bytes().to_vec())
+        };
+
         let mut compile_env = platform::environment(&compile_dir).map_err(|err| {
             tracing::warn!(%err, "sandbox environment setup failed");
             CompileError::Inconclusive("cannot build sandbox environment for Lean".into())
         })?;
         compile_env.insert("LEAN_PATH".into(), lean_path);
 
+        let lean_args = self.lean_args(
+            named_source
+                .as_ref()
+                .map(|(root, file)| (root.as_path(), file.as_path())),
+        );
         let compile_spec = ExecSpec {
             program: install.lean().to_path_buf(),
-            args: self.lean_args(),
+            args: lean_args,
             env: compile_env,
             read_only,
             scratch: compile_dir.clone(),
@@ -422,7 +466,7 @@ impl SandboxDagCompiler {
                 OLEAN_SERVER_OUT.into(),
                 OLEAN_PRIVATE_OUT.into(),
             ],
-            stdin: source.as_bytes().to_vec(),
+            stdin,
         };
         let compile_report =
             self.run_sandbox("compiler", &compile_spec, self.limits.compile_timeout)?;
@@ -440,7 +484,7 @@ impl SandboxDagCompiler {
         let public_olean_blake3 = blake3::hash(&primary_olean).to_hex().to_string();
 
         let mut olean_files = BTreeMap::new();
-        let base_key = module_rel_base.unwrap_or("module");
+        let base_key = named_module.map_or("module", |(_, rel_base)| rel_base);
         olean_files.insert(format!("{base_key}.olean"), primary_olean.clone());
 
         platform::allow_reading(&handover).map_err(|err| {
@@ -468,10 +512,11 @@ impl SandboxDagCompiler {
             CompileError::Inconclusive("cannot build sandbox environment for exporter".into())
         })?;
         export_env.insert("LEAN_ABORT_ON_PANIC".into(), "1".into());
+        let export_module_name = named_module.map_or(SUBMISSION_MODULE, |(name, _)| name);
         let export_spec = ExecSpec {
             program: install.exporter().to_path_buf(),
             args: vec![
-                SUBMISSION_MODULE.into(),
+                export_module_name.into(),
                 handover_olean.into(),
                 KPROOF_OUT.into(),
             ],
@@ -549,7 +594,7 @@ impl DagCompiler for SandboxDagCompiler {
         let rel_base = module_relative_base(&req.module_name)?;
         let built = self.compile_and_export(
             &req.environment_id,
-            Some(&rel_base),
+            Some((&req.module_name, &rel_base)),
             &req.assembled_source,
             &req.upstream_olean_dirs,
             true,
@@ -569,7 +614,7 @@ impl DagCompiler for SandboxDagCompiler {
         let seal_source = generate_seal_source(&req.imports, &req.deps, &req.signatures)?;
         let built = self.compile_and_export(
             &req.environment_id,
-            Some(&rel_base),
+            Some((&req.module_name, &rel_base)),
             &seal_source,
             &req.upstream_olean_dirs,
             true,
@@ -858,9 +903,7 @@ fn classify_lean_report(report: &ExecReport, forbid_sorry: bool) -> Result<(), C
         report.termination,
         Termination::Killed(KillReason::Cancelled)
     ) {
-        return Err(CompileError::Inconclusive(
-            "the server is shutting down".into(),
-        ));
+        return Err(CompileError::Shutdown);
     }
     if matches!(
         report.termination,
@@ -962,9 +1005,7 @@ fn classify_exporter_report(report: &ExecReport) -> Result<(), CompileError> {
         "kproof-export did not succeed"
     );
     match report.termination {
-        Termination::Killed(KillReason::Cancelled) => Err(CompileError::Inconclusive(
-            "the server is shutting down".into(),
-        )),
+        Termination::Killed(KillReason::Cancelled) => Err(CompileError::Shutdown),
         Termination::Killed(KillReason::WallTimeout) => Err(CompileError::ResourceLimit(
             "kproof-export exceeded wall time limit".into(),
         )),
@@ -1169,7 +1210,20 @@ pub enum ClosureVerdict {
         theorem_type_digests: BTreeMap<String, String>,
         raw_module_kproof_sha256: String,
     },
+    /// Center text guard deterministically rejected the authoritative module source
+    /// (independent of any worker `.kproof`; requires no second member).
+    SourceGuardRejected {
+        detail: String,
+    },
+    /// Both kernels refused the submitted closure with matching rejection kind.
+    /// Untrusted edge submissions require confirmation by a second distinct member or center
+    /// (decisions D33 / D41).
     Rejected {
+        detail: String,
+    },
+    /// Submitted `.kproof` failed integrity, closure synthesis, or statement-lock checks
+    /// (bars the submitting member via `reject_evidence` and retries another member).
+    InvalidCertificate {
         detail: String,
     },
     ResourceLimit {
@@ -1178,6 +1232,8 @@ pub enum ClosureVerdict {
     Inconclusive {
         detail: String,
     },
+    /// Server is shutting down; leave lease pending without consuming attempts.
+    Shutdown,
 }
 
 /// D39 full-closure verifier for DAG proof modules.
@@ -1423,11 +1479,13 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
         }
 
         // 1. Run text guard on the center's authoritative module payload to obtain the
-        //    frozen statement and target constants.
+        //    frozen statement and target constants. Because this depends strictly on the
+        //    center's stored source (never on the worker's `.kproof`), a `ProofRejected`
+        //    result is deterministic for all workers.
         let guarded = match guard(&GuardInput::from_payload(&req.module_payload)) {
             Ok(guarded) => guarded,
             Err(rejection) if rejection.class == FailureClass::ProofRejected => {
-                return ClosureVerdict::Rejected {
+                return ClosureVerdict::SourceGuardRejected {
                     detail: rejection.detail,
                 };
             }
@@ -1456,6 +1514,19 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
             {
                 return ClosureVerdict::ResourceLimit {
                     detail: CLOSURE_LIMIT_DETAIL.into(),
+                };
+            }
+            Err(KProofError::Malformed(why)) => {
+                return ClosureVerdict::InvalidCertificate {
+                    detail: sanitize_detail(&format!(
+                        "submitted module .kproof is malformed: {why}"
+                    ))
+                    .unwrap_or_else(|| "submitted module .kproof is malformed".into()),
+                };
+            }
+            Err(KProofError::WrongDigest) => {
+                return ClosureVerdict::InvalidCertificate {
+                    detail: "submitted module .kproof differs from announced digest".into(),
                 };
             }
             Err(err) => {
@@ -1495,7 +1566,7 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
                     %err,
                     "DAG closure synthesis failed"
                 );
-                return ClosureVerdict::Inconclusive {
+                return ClosureVerdict::InvalidCertificate {
                     detail: sanitize_detail(&format!("closure synthesis failed: {err}"))
                         .unwrap_or_else(|| "closure synthesis failed".into()),
                 };
@@ -1515,6 +1586,7 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
             upstream_olean_dirs: req.upstream_olean_dirs.clone(),
         }) {
             Ok(bytes) => bytes,
+            Err(CompileError::Shutdown) => return ClosureVerdict::Shutdown,
             Err(CompileError::ResourceLimit(detail)) => {
                 return ClosureVerdict::ResourceLimit { detail };
             }
@@ -1548,7 +1620,7 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
         let locked = match frozen_lock.lock(&merged) {
             Ok(locked) => locked,
             Err(LockError::Refused(why)) => {
-                return ClosureVerdict::Inconclusive {
+                return ClosureVerdict::InvalidCertificate {
                     detail: sanitize_detail(&format!("closure failed statement lock: {why}"))
                         .unwrap_or_else(|| "closure failed statement lock".into()),
                 };
@@ -1922,6 +1994,10 @@ pub struct DagDriverConfig {
     pub deadline_ms: u64,
     pub max_open_dags_per_pass: u32,
     pub poll_interval: Duration,
+    /// Lowercase IDs of members running center-owned workers (decisions D33 / D41).
+    /// Dual-kernel rejections / resource limits on certificates from these members settle
+    /// directly without waiting for a second member.
+    pub central_members: BTreeSet<String>,
 }
 
 impl DagDriverConfig {
@@ -1933,6 +2009,7 @@ impl DagDriverConfig {
             deadline_ms: DEFAULT_DAG_DEADLINE_MS,
             max_open_dags_per_pass: DEFAULT_MAX_OPEN_DAGS_PER_PASS,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            central_members: BTreeSet::new(),
         }
     }
 
@@ -1955,6 +2032,40 @@ impl DagDriverConfig {
     }
 }
 
+/// Bounded in-memory confirmation tracker for untrusted edge submissions on `lean4:dag-module`
+/// jobs (mirrors `CentralReview::rejections` per decisions D33 / D40 / D41).
+#[derive(Default)]
+struct ConfirmationState {
+    /// By `mod_req_id`: first non-central member (lowercase) whose `.kproof` both kernels
+    /// refused with matching rejection kind.
+    rejections: HashMap<String, String>,
+    /// By `mod_req_id`: first non-central member (lowercase) whose `.kproof` hit
+    /// `ResourceLimit` (>256 MiB / kernel OOM), preventing single-worker DoS.
+    resource_limits: HashMap<String, String>,
+    /// By `mod_req_id`: first non-central member (lowercase) whose `.kproof` failed
+    /// integrity / synthesis / statement-lock validation (`InvalidCertificate`).
+    invalid_certificates: HashMap<String, String>,
+}
+
+impl ConfirmationState {
+    fn clear(&mut self, mod_req_id: &str) {
+        self.rejections.remove(mod_req_id);
+        self.resource_limits.remove(mod_req_id);
+        self.invalid_certificates.remove(mod_req_id);
+    }
+
+    fn record_bounded(map: &mut HashMap<String, String>, mod_req_id: &str, member_lower: String) {
+        if map.len() >= MAX_REJECTIONS && !map.contains_key(mod_req_id) {
+            if let Some(old) = map.keys().next().cloned() {
+                map.remove(&old);
+            }
+        }
+        map.insert(mod_req_id.to_owned(), member_lower);
+    }
+}
+
+type CenterCanRunFn = Arc<dyn Fn(&str, MemoryTier) -> bool + Send + Sync>;
+
 pub struct DagDriver {
     config: DagDriverConfig,
     store: Store,
@@ -1965,6 +2076,9 @@ pub struct DagDriver {
     metrics: Arc<Metrics>,
     wake: Arc<Notify>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    center_can_run: Option<CenterCanRunFn>,
+    open_cursor: Mutex<Option<String>>,
+    confirmations: Mutex<ConfirmationState>,
 }
 
 impl DagDriver {
@@ -1983,6 +2097,12 @@ impl DagDriver {
         let base = state_dir.join("dag").join(safe_segment(&config.lane_id));
         ensure_dir_no_symlink(&state_dir.join("dag"))?;
         ensure_dir_no_symlink(&base)?;
+        let mut config = config;
+        config.central_members = config
+            .central_members
+            .into_iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect();
         Ok(Self {
             config,
             store,
@@ -1993,12 +2113,24 @@ impl DagDriver {
             metrics,
             wake,
             clock: Arc::new(now_ms),
+            center_can_run: None,
+            open_cursor: Mutex::new(None),
+            confirmations: Mutex::default(),
         })
     }
 
     /// Overrides the wall clock (useful in deterministic deadline and recovery tests).
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Registers a callback answering whether a center machine can currently run jobs for
+    /// `(environment_id, min_memory_tier)` (decision D41). When `true`, two independent
+    /// untrusted member rejections route the module to `center_only` instead of immediately
+    /// failing the DAG.
+    pub fn with_center_can_run(mut self, can_run: CenterCanRunFn) -> Self {
+        self.center_can_run = Some(can_run);
         self
     }
 
@@ -2032,12 +2164,35 @@ impl DagDriver {
         Ok(Some(bundle))
     }
 
-    /// Drives up to `config.max_open_dags_per_pass` open DAGs for the configured lane.
+    /// Drives up to `config.max_open_dags_per_pass` open DAGs for the configured lane using
+    /// a rotating pagination cursor so more than `max_open_dags_per_pass` open DAGs never
+    /// suffer head-of-line starvation (Audit MEDIUM #11).
     /// Returns the number of open DAGs inspected during this pass.
     pub fn pass(&self) -> Result<usize, DagDriverError> {
-        let open = self
+        let limit = self.config.max_open_dags_per_pass;
+        let after = self
+            .open_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut open = self
             .store
-            .open_dags(&self.config.lane_id, self.config.max_open_dags_per_pass)?;
+            .open_dags_after(&self.config.lane_id, after.as_deref(), limit)?;
+        if open.is_empty() && after.is_some() {
+            open = self
+                .store
+                .open_dags_after(&self.config.lane_id, None, limit)?;
+        }
+        let next_cursor = if open.len() == limit as usize {
+            open.last().cloned()
+        } else {
+            None
+        };
+        *self
+            .open_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = next_cursor;
+
         let count = open.len();
         for request_id in open {
             match self.drive_one(&request_id) {
@@ -2156,9 +2311,9 @@ impl DagDriver {
         }
 
         // 3. Process ready & previously interrupted `definitions` modules at the center.
-        self.process_definitions(request_id, &plan, &mut progress, &mut record.revision, now)?;
+        self.process_definitions(request_id, &plan, &mut progress, &mut record.revision)?;
         if progress.outcome(&plan).is_some() {
-            return self.finish_dag(request_id, &record.payload, &plan, &progress, now);
+            return self.finish_dag(request_id, &record.payload, &plan, &progress, self.now());
         }
 
         // 4. Inspect running `proof` module jobs in `Store`.
@@ -2168,13 +2323,13 @@ impl DagDriver {
             &plan,
             &mut progress,
             &mut record.revision,
-            now,
         )?;
         if progress.outcome(&plan).is_some() {
-            return self.finish_dag(request_id, &record.payload, &plan, &progress, now);
+            return self.finish_dag(request_id, &record.payload, &plan, &progress, self.now());
         }
 
         // Re-check deadline if a running proof module just started the D29 clock.
+        let now = self.now();
         if self.check_and_expire_deadline(
             request_id,
             &plan,
@@ -2192,12 +2347,12 @@ impl DagDriver {
             &plan,
             &mut progress,
             &mut record.revision,
-            now,
+            self.now(),
         )?;
 
         // 6. Final settlement check.
         if progress.outcome(&plan).is_some() {
-            self.finish_dag(request_id, &record.payload, &plan, &progress, now)?;
+            self.finish_dag(request_id, &record.payload, &plan, &progress, self.now())?;
         }
         Ok(())
     }
@@ -2227,13 +2382,13 @@ impl DagDriver {
         plan: &Plan,
         progress: &mut Progress,
         revision: &mut u64,
-        now: u64,
     ) -> Result<(), DagDriverError> {
         let max_steps = plan.modules().count();
         for _ in 0..max_steps {
             if progress.outcome(plan).is_some() {
                 return Ok(());
             }
+            let now = self.now();
             // Pick interrupted (Building) definitions first, then newly ready ones.
             let next_def: Option<String> = progress
                 .running(plan)
@@ -2326,6 +2481,7 @@ impl DagDriver {
                 assembled_source,
                 upstream_olean_dirs,
             });
+            let after_compile = self.now();
             match compile_result {
                 Ok(compiled) => {
                     let artifact_sha256 = sha256_hex(&compiled.raw_kproof_bytes);
@@ -2336,7 +2492,8 @@ impl DagDriver {
                             FailureClass::Environment,
                             "compiler returned invalid public_olean_blake3",
                         );
-                        *revision = self.save_progress(request_id, *revision, progress, now)?;
+                        *revision =
+                            self.save_progress(request_id, *revision, progress, after_compile)?;
                         continue;
                     }
                     self.persist_definition_artifact(
@@ -2361,19 +2518,35 @@ impl DagDriver {
                             &format!("failed to seal definitions module: {err}"),
                         );
                     }
-                    *revision = self.save_progress(request_id, *revision, progress, now)?;
+                    *revision =
+                        self.save_progress(request_id, *revision, progress, after_compile)?;
                 }
                 Err(CompileError::SourceRejected(detail)) => {
                     let _ = progress.fail(plan, &module_name, FailureClass::ProofRejected, &detail);
-                    *revision = self.save_progress(request_id, *revision, progress, now)?;
+                    *revision =
+                        self.save_progress(request_id, *revision, progress, after_compile)?;
                 }
                 Err(CompileError::ResourceLimit(detail)) => {
                     let _ = progress.fail(plan, &module_name, FailureClass::ResourceLimit, &detail);
-                    *revision = self.save_progress(request_id, *revision, progress, now)?;
+                    *revision =
+                        self.save_progress(request_id, *revision, progress, after_compile)?;
+                }
+                Err(CompileError::Shutdown) => {
+                    // Audit HIGH #6: stop cleanly without failing the DAG on graceful shutdown.
+                    return Ok(());
                 }
                 Err(CompileError::Inconclusive(detail)) => {
-                    let _ = progress.fail(plan, &module_name, FailureClass::Environment, &detail);
-                    *revision = self.save_progress(request_id, *revision, progress, now)?;
+                    // Audit HIGH #6: leave the module `Building` with the attempt already
+                    // recorded by `begin_compile` so subsequent passes retry up to
+                    // `MAX_CENTRAL_ATTEMPTS` before exhausting.
+                    tracing::warn!(
+                        lane = %self.config.lane_id,
+                        request_id,
+                        module = %module_name,
+                        %detail,
+                        "inconclusive definitions compilation; will retry on next pass"
+                    );
+                    return Ok(());
                 }
             }
         }
@@ -2387,7 +2560,6 @@ impl DagDriver {
         plan: &Plan,
         progress: &mut Progress,
         revision: &mut u64,
-        now: u64,
     ) -> Result<(), DagDriverError> {
         let running: Vec<String> = progress
             .running(plan)
@@ -2400,6 +2572,7 @@ impl DagDriver {
             if progress.outcome(plan).is_some() {
                 break;
             }
+            let now = self.now();
             let Some(module) = plan.module(&module_name) else {
                 continue;
             };
@@ -2483,12 +2656,77 @@ impl DagDriver {
                         submitted_lease,
                         progress,
                         revision,
-                        now,
                     )?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn center_decides(&self, mod_job: &JobRecord, refused: [&str; 2]) -> bool {
+        let Some(can_run) = &self.center_can_run else {
+            return false;
+        };
+        if refused.into_iter().any(|m| {
+            self.config
+                .central_members
+                .contains(&m.to_ascii_lowercase())
+        }) {
+            return false;
+        }
+        can_run(
+            &mod_job.request.environment_id,
+            mod_job.schedule.min_memory_tier,
+        )
+    }
+
+    fn clear_module_confirmations(&self, mod_req_id: &str) {
+        self.confirmations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear(mod_req_id);
+    }
+
+    /// Requeues a disputed module certificate to another member per D40; settles the module
+    /// failure in `Progress` only once `Store::dispute_evidence` returns `NeedsReceipt`
+    /// (second distinct member disputed or attempts exhausted).
+    #[allow(clippy::too_many_arguments)]
+    fn dispute_module_or_fail(
+        &self,
+        request_id: &str,
+        plan: &Plan,
+        module_name: &str,
+        mod_req_id: &str,
+        lease_ref: &pmev_contract::edge_v2::LeaseRef,
+        worker_id: &str,
+        fault_class: FailureClass,
+        detail: &str,
+        progress: &mut Progress,
+        revision: &mut u64,
+    ) -> Result<(), DagDriverError> {
+        let now = self.now();
+        match self
+            .store
+            .dispute_evidence(lease_ref, worker_id, detail, now)
+        {
+            Ok(SubmitOutcome::NeedsReceipt { .. }) => {
+                self.clear_module_confirmations(mod_req_id);
+                let _ = progress.fail(plan, module_name, fault_class, detail);
+                *revision = self.save_progress(request_id, *revision, progress, now)?;
+                let _ = self
+                    .store
+                    .conclude_dag_module(&self.config.lane_id, mod_req_id, now)?;
+                self.metrics.reviewed("unfinished");
+                Ok(())
+            }
+            Ok(_) => {
+                self.metrics.reviewed("unfinished");
+                self.wake.notify_waiters();
+                Ok(())
+            }
+            Err(StoreError::StaleLease(_)) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2500,19 +2738,24 @@ impl DagDriver {
         module: &Module,
         order: &Order,
         mod_req_id: &str,
-        _mod_job: &JobRecord,
+        mod_job: &JobRecord,
         lease: &LeaseRecord,
         progress: &mut Progress,
         revision: &mut u64,
-        now: u64,
     ) -> Result<(), DagDriverError> {
+        let now = self.now();
         let module_name = &module.module_name;
+        let lease_ref = lease.lease.lease_ref();
+        let worker_id = &lease.lease.worker_id;
         match lease.reported_outcome {
             Some(Outcome::Failed) => {
+                // `Store::submit` only moves `WorkerReport::Failed` into `VerifyingCentral`
+                // once confirmation thresholds (D33 / D41) are satisfied.
                 let detail = lease
                     .reported_detail
                     .as_deref()
                     .unwrap_or("edge proof rejected");
+                self.clear_module_confirmations(mod_req_id);
                 let _ = progress.fail(plan, module_name, FailureClass::ProofRejected, detail);
                 *revision = self.save_progress(request_id, *revision, progress, now)?;
                 let _ = self
@@ -2527,6 +2770,7 @@ impl DagDriver {
                     .reported_detail
                     .as_deref()
                     .unwrap_or("module execution failed");
+                self.clear_module_confirmations(mod_req_id);
                 let _ = progress.fail(plan, module_name, class, detail);
                 *revision = self.save_progress(request_id, *revision, progress, now)?;
                 let _ = self
@@ -2561,6 +2805,28 @@ impl DagDriver {
                     return Ok(());
                 }
 
+                // Count the central review attempt BEFORE invoking kernels so a crashing
+                // certificate cannot trigger an infinite crash loop (mirrors `CentralReview`).
+                match self.store.begin_verification(&lease_ref, worker_id, now) {
+                    Ok(CentralAttempt::Begun { .. }) => {}
+                    Ok(CentralAttempt::GaveUp) => {
+                        return self.dispute_module_or_fail(
+                            request_id,
+                            plan,
+                            module_name,
+                            mod_req_id,
+                            &lease_ref,
+                            worker_id,
+                            FailureClass::Environment,
+                            "the center could not review the DAG module certificate",
+                            progress,
+                            revision,
+                        );
+                    }
+                    Err(StoreError::StaleLease(_)) => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                }
+
                 let review_req = match self.build_closure_review_request(
                     request_id,
                     parent,
@@ -2568,7 +2834,7 @@ impl DagDriver {
                     module,
                     order,
                     progress,
-                    &lease.lease.worker_id,
+                    worker_id,
                     kproof_sha256,
                 ) {
                     Ok(req) => req,
@@ -2590,8 +2856,21 @@ impl DagDriver {
                 };
                 let submitted_path = review_req.submitted_kproof_path.clone();
                 let upstream_olean_dirs = review_req.upstream_olean_dirs.clone();
+                let member_lower = lease.member_id.to_ascii_lowercase();
+                let is_central = self.config.central_members.contains(&member_lower);
 
-                match self.reviewer.review_closure(review_req) {
+                let verdict = self.reviewer.review_closure(review_req);
+                let now = self.now();
+                match verdict {
+                    ClosureVerdict::Shutdown => {
+                        let _ = self.store.postpone_verification(
+                            &lease_ref,
+                            worker_id,
+                            "server is shutting down",
+                            now,
+                        );
+                        return Ok(());
+                    }
                     ClosureVerdict::Passed {
                         closure_sha256,
                         theorem_type_digests,
@@ -2650,7 +2929,7 @@ impl DagDriver {
                         } else {
                             // 2. Non-root proof: compile axiom-only seal module at the center
                             //    and persist its artifacts atomically before `save_dag`.
-                            let seal = match self.compiler.compile_seal(SealCompileRequest {
+                            let seal_res = self.compiler.compile_seal(SealCompileRequest {
                                 environment_id: self.config.environment_id.clone(),
                                 module_name: module_name.clone(),
                                 imports: module.imports.clone(),
@@ -2658,42 +2937,68 @@ impl DagDriver {
                                 signatures: module.signatures.clone(),
                                 expected_theorem_type_digests: theorem_type_digests.clone(),
                                 upstream_olean_dirs,
-                            }) {
+                            });
+                            let after_seal = self.now();
+                            let seal = match seal_res {
                                 Ok(seal) => seal,
+                                Err(CompileError::Shutdown) => {
+                                    // Audit HIGH #6: stop cleanly without mutating Progress or
+                                    // consuming a verification attempt.
+                                    let _ = self.store.postpone_verification(
+                                        &lease_ref,
+                                        worker_id,
+                                        "server is shutting down",
+                                        after_seal,
+                                    );
+                                    return Ok(());
+                                }
+                                Err(CompileError::Inconclusive(detail)) => {
+                                    // Leave in `VerifyingCentral` so subsequent passes retry
+                                    // until `begin_verification` returns `GaveUp`.
+                                    tracing::warn!(
+                                        lane = %self.config.lane_id,
+                                        request_id,
+                                        module = %module_name,
+                                        %detail,
+                                        "inconclusive seal compilation; will retry on next pass"
+                                    );
+                                    return Ok(());
+                                }
                                 Err(CompileError::ResourceLimit(detail)) => {
+                                    self.clear_module_confirmations(mod_req_id);
                                     let _ = progress.fail(
                                         plan,
                                         module_name,
                                         FailureClass::ResourceLimit,
                                         &detail,
                                     );
-                                    *revision =
-                                        self.save_progress(request_id, *revision, progress, now)?;
+                                    *revision = self.save_progress(
+                                        request_id, *revision, progress, after_seal,
+                                    )?;
                                     let _ = self.store.conclude_dag_module(
                                         &self.config.lane_id,
                                         mod_req_id,
-                                        now,
+                                        after_seal,
                                     )?;
                                     return Ok(());
                                 }
-                                Err(
-                                    CompileError::SourceRejected(detail)
-                                    | CompileError::Inconclusive(detail),
-                                ) => {
+                                Err(CompileError::SourceRejected(detail)) => {
                                     // A seal is center-generated for a verified proof; never blame
                                     // the submitter if center sealing fails.
+                                    self.clear_module_confirmations(mod_req_id);
                                     let _ = progress.fail(
                                         plan,
                                         module_name,
                                         FailureClass::Environment,
                                         &format!("center seal compilation failed: {detail}"),
                                     );
-                                    *revision =
-                                        self.save_progress(request_id, *revision, progress, now)?;
+                                    *revision = self.save_progress(
+                                        request_id, *revision, progress, after_seal,
+                                    )?;
                                     let _ = self.store.conclude_dag_module(
                                         &self.config.lane_id,
                                         mod_req_id,
-                                        now,
+                                        after_seal,
                                     )?;
                                     return Ok(());
                                 }
@@ -2701,18 +3006,19 @@ impl DagDriver {
                             if seal.theorem_type_digests != theorem_type_digests
                                 || !is_valid_sha256_hex(&seal.public_olean_blake3)
                             {
+                                self.clear_module_confirmations(mod_req_id);
                                 let _ = progress.fail(
                                     plan,
                                     module_name,
                                     FailureClass::Environment,
                                     "compiled seal theorem digests do not match verified proof",
                                 );
-                                *revision =
-                                    self.save_progress(request_id, *revision, progress, now)?;
+                                *revision = self
+                                    .save_progress(request_id, *revision, progress, after_seal)?;
                                 let _ = self.store.conclude_dag_module(
                                     &self.config.lane_id,
                                     mod_req_id,
-                                    now,
+                                    after_seal,
                                 )?;
                                 return Ok(());
                             }
@@ -2730,6 +3036,7 @@ impl DagDriver {
 
                         // 3. Record sealed proof in `Progress` (`assumed` strictly empty per D39)
                         //    and commit `store.save_dag` BEFORE retiring the module job!
+                        let done_at = self.now();
                         let cert = Certificate {
                             module_name: module_name.clone(),
                             artifact_sha256,
@@ -2755,15 +3062,17 @@ impl DagDriver {
                                 );
                             }
                         }
-                        *revision = self.save_progress(request_id, *revision, progress, now)?;
+                        self.clear_module_confirmations(mod_req_id);
+                        *revision = self.save_progress(request_id, *revision, progress, done_at)?;
                         // 4. Retire the internal `lean4:dag-module` job only AFTER `save_dag`.
                         let _ = self.store.conclude_dag_module(
                             &self.config.lane_id,
                             mod_req_id,
-                            now,
+                            done_at,
                         )?;
                     }
-                    ClosureVerdict::Rejected { detail } => {
+                    ClosureVerdict::SourceGuardRejected { detail } => {
+                        self.clear_module_confirmations(mod_req_id);
                         let _ =
                             progress.fail(plan, module_name, FailureClass::ProofRejected, &detail);
                         *revision = self.save_progress(request_id, *revision, progress, now)?;
@@ -2774,27 +3083,245 @@ impl DagDriver {
                         )?;
                         self.metrics.reviewed("rejected");
                     }
+                    ClosureVerdict::Rejected { detail } => {
+                        // Audit CRITICAL #1 (D33 / D41): a single untrusted worker submitting a
+                        // forged or invalid `.kproof` MUST NEVER fail the DAG! Require either a
+                        // central member or two distinct members (and hand off to `center_only`
+                        // when a center machine can run the job).
+                        let second_member = if is_central {
+                            None
+                        } else {
+                            let conf = self
+                                .confirmations
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            conf.rejections
+                                .get(mod_req_id)
+                                .filter(|first| !first.eq_ignore_ascii_case(&member_lower))
+                                .cloned()
+                        };
+                        if is_central {
+                            self.clear_module_confirmations(mod_req_id);
+                            let _ = progress.fail(
+                                plan,
+                                module_name,
+                                FailureClass::ProofRejected,
+                                &detail,
+                            );
+                            *revision = self.save_progress(request_id, *revision, progress, now)?;
+                            let _ = self.store.conclude_dag_module(
+                                &self.config.lane_id,
+                                mod_req_id,
+                                now,
+                            )?;
+                            self.metrics.reviewed("rejected");
+                        } else if let Some(first_member) = second_member {
+                            if self.center_decides(mod_job, [&first_member, &member_lower]) {
+                                match self
+                                    .store
+                                    .reject_evidence_for_center(&lease_ref, worker_id, &detail, now)
+                                {
+                                    Ok(()) => {
+                                        self.metrics.reviewed("invalid");
+                                        self.wake.notify_waiters();
+                                    }
+                                    Err(StoreError::StaleLease(_)) => {}
+                                    Err(err) => return Err(err.into()),
+                                }
+                            } else {
+                                self.clear_module_confirmations(mod_req_id);
+                                let _ = progress.fail(
+                                    plan,
+                                    module_name,
+                                    FailureClass::ProofRejected,
+                                    &detail,
+                                );
+                                *revision =
+                                    self.save_progress(request_id, *revision, progress, now)?;
+                                let _ = self.store.conclude_dag_module(
+                                    &self.config.lane_id,
+                                    mod_req_id,
+                                    now,
+                                )?;
+                                self.metrics.reviewed("rejected");
+                            }
+                        } else {
+                            match self
+                                .store
+                                .reject_evidence(&lease_ref, worker_id, &detail, now)
+                            {
+                                Ok(()) => {
+                                    let mut conf = self
+                                        .confirmations
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    ConfirmationState::record_bounded(
+                                        &mut conf.rejections,
+                                        mod_req_id,
+                                        member_lower,
+                                    );
+                                    self.metrics.reviewed("invalid");
+                                    self.wake.notify_waiters();
+                                }
+                                Err(StoreError::StaleLease(_)) => {}
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    }
+                    ClosureVerdict::InvalidCertificate { detail } => {
+                        // Audit CRITICAL #1: malformed / wrong-statement / sorry `.kproof` from
+                        // an untrusted worker bars that member and requeues the module. Two
+                        // distinct members (or a central member) settle as Environment fault
+                        // (or route to `center_only` if center can run).
+                        let second_member = if is_central {
+                            None
+                        } else {
+                            let conf = self
+                                .confirmations
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            conf.invalid_certificates
+                                .get(mod_req_id)
+                                .filter(|first| !first.eq_ignore_ascii_case(&member_lower))
+                                .cloned()
+                        };
+                        if is_central {
+                            self.clear_module_confirmations(mod_req_id);
+                            let _ = progress.fail(
+                                plan,
+                                module_name,
+                                FailureClass::Environment,
+                                &detail,
+                            );
+                            *revision = self.save_progress(request_id, *revision, progress, now)?;
+                            let _ = self.store.conclude_dag_module(
+                                &self.config.lane_id,
+                                mod_req_id,
+                                now,
+                            )?;
+                            self.metrics.reviewed("invalid");
+                        } else if let Some(first_member) = second_member {
+                            if self.center_decides(mod_job, [&first_member, &member_lower]) {
+                                match self
+                                    .store
+                                    .reject_evidence_for_center(&lease_ref, worker_id, &detail, now)
+                                {
+                                    Ok(()) => {
+                                        self.metrics.reviewed("invalid");
+                                        self.wake.notify_waiters();
+                                    }
+                                    Err(StoreError::StaleLease(_)) => {}
+                                    Err(err) => return Err(err.into()),
+                                }
+                            } else {
+                                self.clear_module_confirmations(mod_req_id);
+                                let _ = progress.fail(
+                                    plan,
+                                    module_name,
+                                    FailureClass::Environment,
+                                    &detail,
+                                );
+                                *revision =
+                                    self.save_progress(request_id, *revision, progress, now)?;
+                                let _ = self.store.conclude_dag_module(
+                                    &self.config.lane_id,
+                                    mod_req_id,
+                                    now,
+                                )?;
+                                self.metrics.reviewed("invalid");
+                            }
+                        } else {
+                            match self
+                                .store
+                                .reject_evidence(&lease_ref, worker_id, &detail, now)
+                            {
+                                Ok(()) => {
+                                    let mut conf = self
+                                        .confirmations
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    ConfirmationState::record_bounded(
+                                        &mut conf.invalid_certificates,
+                                        mod_req_id,
+                                        member_lower,
+                                    );
+                                    self.metrics.reviewed("invalid");
+                                    self.wake.notify_waiters();
+                                }
+                                Err(StoreError::StaleLease(_)) => {}
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    }
                     ClosureVerdict::ResourceLimit { detail } => {
-                        let _ =
-                            progress.fail(plan, module_name, FailureClass::ResourceLimit, &detail);
-                        *revision = self.save_progress(request_id, *revision, progress, now)?;
-                        let _ = self.store.conclude_dag_module(
-                            &self.config.lane_id,
-                            mod_req_id,
-                            now,
-                        )?;
-                        self.metrics.reviewed("unfinished");
+                        // Audit CRITICAL #1 anti-DoS: a single untrusted worker inflating a
+                        // `.kproof` past 256 MiB / kernel OOM cannot kill the DAG alone.
+                        let confirmed = is_central || {
+                            let conf = self
+                                .confirmations
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            conf.resource_limits
+                                .get(mod_req_id)
+                                .is_some_and(|first| !first.eq_ignore_ascii_case(&member_lower))
+                        };
+                        if confirmed {
+                            self.clear_module_confirmations(mod_req_id);
+                            let _ = progress.fail(
+                                plan,
+                                module_name,
+                                FailureClass::ResourceLimit,
+                                &detail,
+                            );
+                            *revision = self.save_progress(request_id, *revision, progress, now)?;
+                            let _ = self.store.conclude_dag_module(
+                                &self.config.lane_id,
+                                mod_req_id,
+                                now,
+                            )?;
+                            self.metrics.reviewed("unfinished");
+                        } else {
+                            {
+                                let mut conf = self
+                                    .confirmations
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                ConfirmationState::record_bounded(
+                                    &mut conf.resource_limits,
+                                    mod_req_id,
+                                    member_lower,
+                                );
+                            }
+                            self.dispute_module_or_fail(
+                                request_id,
+                                plan,
+                                module_name,
+                                mod_req_id,
+                                &lease_ref,
+                                worker_id,
+                                FailureClass::ResourceLimit,
+                                &detail,
+                                progress,
+                                revision,
+                            )?;
+                        }
                     }
                     ClosureVerdict::Inconclusive { detail } => {
-                        let _ =
-                            progress.fail(plan, module_name, FailureClass::Environment, &detail);
-                        *revision = self.save_progress(request_id, *revision, progress, now)?;
-                        let _ = self.store.conclude_dag_module(
-                            &self.config.lane_id,
+                        // Audit CRITICAL #1 (D40): dispute & requeue to another member on first
+                        // occurrence; only fail the DAG once `dispute_evidence` settles
+                        // (second distinct member disputed or attempts exhausted).
+                        self.dispute_module_or_fail(
+                            request_id,
+                            plan,
+                            module_name,
                             mod_req_id,
-                            now,
+                            &lease_ref,
+                            worker_id,
+                            FailureClass::Environment,
+                            &detail,
+                            progress,
+                            revision,
                         )?;
-                        self.metrics.reviewed("unfinished");
                     }
                 }
             }
@@ -2929,6 +3456,7 @@ impl DagDriver {
                         None,
                     );
                     let signed = self.signer.issue(&receipt)?;
+                    self.signer.persist(&signed)?;
                     match self.store.complete_dag_passed(
                         &lease.lease_ref(),
                         &lease.worker_id,
@@ -2950,6 +3478,7 @@ impl DagDriver {
                         Some("missing verified full-closure certificate digest".into()),
                     );
                     let signed = self.signer.issue(&receipt)?;
+                    self.signer.persist(&signed)?;
                     complete_non_passed(&self.store, &lease, signed, now)?;
                 }
             }
@@ -2967,6 +3496,7 @@ impl DagDriver {
                     detail,
                 );
                 let signed = self.signer.issue(&receipt)?;
+                self.signer.persist(&signed)?;
                 complete_non_passed(&self.store, &lease, signed, now)?;
             }
             DagOutcome::Fault { module, class } => {
@@ -2989,6 +3519,7 @@ impl DagDriver {
                     sanitize_detail(&raw_detail),
                 );
                 let signed = self.signer.issue(&receipt)?;
+                self.signer.persist(&signed)?;
                 complete_non_passed(&self.store, &lease, signed, now)?;
             }
         }
@@ -3031,6 +3562,7 @@ impl DagDriver {
             sanitize_detail(detail),
         );
         let signed = self.signer.issue(&receipt)?;
+        self.signer.persist(&signed)?;
         complete_non_passed(&self.store, &lease, signed, now)?;
         Ok(())
     }
@@ -3465,12 +3997,6 @@ fn find_submitted_lease(leases: &[LeaseRecord]) -> Option<&LeaseRecord> {
         .iter()
         .rev()
         .find(|l| l.active && l.state == LeaseState::Submitted && l.reported_outcome.is_some())
-        .or_else(|| {
-            leases
-                .iter()
-                .rev()
-                .find(|l| l.state == LeaseState::Submitted && l.reported_outcome.is_some())
-        })
 }
 
 fn classify_exhausted_module(leases: &[LeaseRecord]) -> (FailureClass, String) {
@@ -4080,14 +4606,14 @@ mod tests {
             "{verdict:?}"
         );
 
-        // 5. Upstream sorry (`a_sorry`) is caught by the statement lock -> Inconclusive.
+        // 5. Upstream sorry (`a_sorry`) is caught by the statement lock -> InvalidCertificate.
         let verdict = reviewer.review_closure(root_closure_request(
             dir.path(),
             SAMPLE_A_SORRY,
             SAMPLE_ROOT,
         ));
         assert!(
-            matches!(verdict, ClosureVerdict::Inconclusive { .. }),
+            matches!(verdict, ClosureVerdict::InvalidCertificate { .. }),
             "{verdict:?}"
         );
 
@@ -4264,28 +4790,41 @@ mod tests {
         // 1. Definition compile + export success, then Seal compile + export success.
         let olean_1 = fake_olean.clone();
         let olean_2 = fake_olean.clone();
-        let runner = ScriptedRunner::new(vec![
-            Box::new(move |spec| {
-                fs::write(spec.scratch.join(OLEAN_OUT), &olean_1).unwrap();
-                Ok(report_ok(vec![OLEAN_OUT.into()]))
-            }),
-            Box::new(|spec| {
-                fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_DEFS).unwrap();
-                Ok(report_ok(vec![KPROOF_OUT.into()]))
-            }),
-            Box::new(move |spec| {
-                // Verify upstream `.olean` was staged read-only and added to `LEAN_PATH`.
-                let lean_path = spec.env.get(std::ffi::OsStr::new("LEAN_PATH")).unwrap();
-                let first_dir = std::env::split_paths(lean_path).next().unwrap();
-                assert!(first_dir.join("Big/Defs.olean").is_file());
-                fs::write(spec.scratch.join(OLEAN_OUT), &olean_2).unwrap();
-                Ok(report_ok(vec![OLEAN_OUT.into()]))
-            }),
-            Box::new(|spec| {
-                fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_SEAL_A).unwrap();
-                Ok(report_ok(vec![KPROOF_OUT.into()]))
-            }),
-        ]);
+        let runner =
+            ScriptedRunner::new(vec![
+                Box::new(move |spec| {
+                    // Audit MEDIUM #12: named definitions compile from `-R <src>` `<src>/Big/Defs.lean`.
+                    assert!(spec.args.iter().any(|a| a == "-R"));
+                    assert!(spec.args.iter().all(|a| a != "--stdin"));
+                    assert!(spec.stdin.is_empty());
+                    assert!(spec.args.last().and_then(|a| a.to_str()).is_some_and(|p| p
+                        .ends_with("Big/Defs.lean")
+                        || p.ends_with("Big\\Defs.lean")));
+                    fs::write(spec.scratch.join(OLEAN_OUT), &olean_1).unwrap();
+                    Ok(report_ok(vec![OLEAN_OUT.into()]))
+                }),
+                Box::new(|spec| {
+                    // Named definitions export under `Big.Defs`, never `_stdin`.
+                    assert_eq!(spec.args[0], "Big.Defs");
+                    fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_DEFS).unwrap();
+                    Ok(report_ok(vec![KPROOF_OUT.into()]))
+                }),
+                Box::new(move |spec| {
+                    // Verify upstream `.olean` was staged read-only and added to `LEAN_PATH`.
+                    let lean_path = spec.env.get(std::ffi::OsStr::new("LEAN_PATH")).unwrap();
+                    let first_dir = std::env::split_paths(lean_path).next().unwrap();
+                    assert!(first_dir.join("Big/Defs.olean").is_file());
+                    assert!(spec.args.iter().any(|a| a == "-R"));
+                    assert!(spec.args.iter().all(|a| a != "--stdin"));
+                    fs::write(spec.scratch.join(OLEAN_OUT), &olean_2).unwrap();
+                    Ok(report_ok(vec![OLEAN_OUT.into()]))
+                }),
+                Box::new(|spec| {
+                    assert_eq!(spec.args[0], "Big.A");
+                    fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_SEAL_A).unwrap();
+                    Ok(report_ok(vec![KPROOF_OUT.into()]))
+                }),
+            ]);
         let compiler = SandboxDagCompiler::with_runner(
             BTreeMap::from([("env-dag".into(), install.clone())]),
             work.path(),

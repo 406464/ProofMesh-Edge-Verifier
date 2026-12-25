@@ -31,6 +31,7 @@ pub fn disabled_p2p_status() -> P2pStatus {
 mod imp {
     use super::*;
     use pmev_cas::p2p_swarm::{Peer, Swarm, SwarmConfig, UploadPolicy};
+    use pmev_contract::edge_v2::is_public_unicast_ip;
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::thread;
     use std::time::Duration;
@@ -45,6 +46,9 @@ mod imp {
     struct RefreshState {
         running: bool,
         pending: Option<TrustStore>,
+        /// Monotonic high-water mark so stale pre-download trust snapshots can never
+        /// resurrect revoked keys in `Swarm::offered` (Audit HIGH #3).
+        max_seen_version: u64,
         stopped: bool,
         completed_passes: u64,
     }
@@ -53,6 +57,7 @@ mod imp {
         swarm: Mutex<Option<Arc<Swarm>>>,
         refresh: Mutex<RefreshState>,
         refresh_done: Condvar,
+        allow_loopback: bool,
     }
 
     pub struct WorkerP2p {
@@ -133,6 +138,7 @@ mod imp {
                     swarm: Mutex::new(Some(Arc::new(swarm))),
                     refresh: Mutex::default(),
                     refresh_done: Condvar::new(),
+                    allow_loopback,
                 })),
             })
         }
@@ -145,8 +151,9 @@ mod imp {
             self.swarm().is_some()
         }
 
+        /// Only retain raw `.lcas` archives on disk when this node actively seeds uploads.
         pub fn keep_packs(&self) -> bool {
-            self.is_enabled()
+            self.status().upload_limit_kbps > 0
         }
 
         pub fn status(&self) -> P2pStatus {
@@ -173,15 +180,18 @@ mod imp {
         }
 
         /// 非阻塞触发后台可分享列表刷新；并发调用合并为单条后台线程，始终以最新信任根收尾。
+        /// 拒绝旧版本信任根快照覆盖更高版本（防 O1 吊销竞态）。
         pub fn refresh_shared(&self, trust: TrustStore) {
             let Some(active) = &self.active else {
                 return;
             };
+            let version = trust.root().version();
             let should_spawn = {
                 let mut state = lock(&active.refresh);
-                if state.stopped {
+                if state.stopped || version < state.max_seen_version {
                     return;
                 }
+                state.max_seen_version = version;
                 state.pending = Some(trust);
                 if state.running {
                     false
@@ -210,14 +220,26 @@ mod imp {
             if pack.p2p_peers.is_empty() {
                 return None;
             }
-            let swarm = self.swarm()?;
+            let active = self.active.as_ref()?;
+            let swarm = lock(&active.swarm).clone()?;
             let own_id = swarm.node_id();
+            let allow_loopback = active.allow_loopback;
             let peers: Vec<Peer> = pack
                 .p2p_peers
                 .iter()
                 .filter(|peer| peer.node_id != own_id)
                 .filter_map(|peer| {
-                    let addrs = peer.socket_addrs();
+                    // Defense in depth (D37 §3 / Audit MEDIUM #9): only dial globally
+                    // routable public unicast addresses (never private LAN, CGNAT, or
+                    // IPv6 link-local/ULA) unless loopback is explicitly allowed in tests.
+                    let addrs: Vec<std::net::SocketAddr> = peer
+                        .socket_addrs()
+                        .into_iter()
+                        .filter(|addr| {
+                            let ip = addr.ip().to_canonical();
+                            is_public_unicast_ip(ip) || (allow_loopback && ip.is_loopback())
+                        })
+                        .collect();
                     if addrs.is_empty() {
                         return None;
                     }
@@ -772,7 +794,7 @@ mod tests {
             let dl =
                 WorkerP2p::start_for_test(&loopback_cfg(false), env1.store.clone(), true).unwrap();
             assert!(dl.is_enabled());
-            assert!(dl.keep_packs());
+            assert!(!dl.keep_packs());
             let dl_status = dl.status();
             assert!(dl_status.iroh_node_id.is_some());
             assert!(dl_status.listen_port.is_none());

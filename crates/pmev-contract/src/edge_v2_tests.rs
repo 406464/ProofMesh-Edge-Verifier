@@ -913,11 +913,19 @@ fn p2p_d37_fields_are_validated() {
         Err(EdgeCodecError::Invalid(_))
     ));
     // Download-only opted-in node (iroh_node_id present, listen_port absent) is valid.
-    let mut dl_only = req;
+    let mut dl_only = req.clone();
     dl_only["p2p"]["listen_port"] = Value::Null;
     dl_only["p2p"]["upload_limit_kbps"] = json!(0);
     let bytes = serde_json::to_vec(&dl_only).unwrap();
     assert!(HeartbeatRequest::decode(&bytes).is_ok());
+    // Download-only node must not advertise a listen_port (D37).
+    let mut dl_with_port = req;
+    dl_with_port["p2p"]["upload_limit_kbps"] = json!(0);
+    let bytes = serde_json::to_vec(&dl_with_port).unwrap();
+    assert!(matches!(
+        HeartbeatRequest::decode(&bytes),
+        Err(EdgeCodecError::Invalid(_))
+    ));
 
     // Duplicate peer node_ids and duplicate addresses in PackRef.p2p_peers are rejected.
     let assign = round_trip(&assignment());

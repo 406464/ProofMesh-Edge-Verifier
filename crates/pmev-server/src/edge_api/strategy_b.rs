@@ -72,6 +72,10 @@ const ZSTD_LEVEL: i32 = 3;
 pub enum StrategyBError {
     /// Required or transitive community dependency cannot be safely supplied.
     DependencyUnavailable(String),
+    /// One or more configured `base_packs` manifests have not yet been loaded into
+    /// `PackIndex` (e.g. startup race or transient CDN fetch delay). Callers MUST
+    /// postpone/retry the job instead of permanently abandoning it (Audit HIGH #5).
+    ManifestsPending(String),
     /// Store read or write failed.
     Store(String),
 }
@@ -80,6 +84,7 @@ impl fmt::Display for StrategyBError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DependencyUnavailable(reason) => write!(f, "dependency_unavailable: {reason}"),
+            Self::ManifestsPending(reason) => write!(f, "manifests_pending: {reason}"),
             Self::Store(reason) => write!(f, "store error: {reason}"),
         }
     }
@@ -495,6 +500,11 @@ pub struct PlanRequest<'a> {
     pub pack_index: Option<&'a PackIndex>,
     pub catalog: Option<&'a ModuleIndexCatalog>,
     pub policy: ArtifactFetchPolicy,
+    /// Explicitly enables emitting `compile_from_source_modules` (D38).
+    /// Must remain `false` for D20 relocated `.ltoc` packs until worker-side relocation,
+    /// full D7 triad verification (D38 §3), and mismatch fallback-to-pack download (D38 §2)
+    /// are wired (Audit HIGH #4).
+    pub allow_source_compile: bool,
 }
 
 /// Resolve `req.required_modules` into `precompiled_modules` and topologically ordered
@@ -570,13 +580,17 @@ pub fn plan_dependencies(
         let mut fell_back_to_precompiled = false;
         match decision.delivery {
             Delivery::CompileFromSource => {
-                let built = try_build_source_module(
-                    req,
-                    &module_name,
-                    expected_public_olean_blake3,
-                    compile_from_source_modules.len(),
-                    total_source_b64_bytes,
-                );
+                let built = if req.allow_source_compile {
+                    try_build_source_module(
+                        req,
+                        &module_name,
+                        expected_public_olean_blake3,
+                        compile_from_source_modules.len(),
+                        total_source_b64_bytes,
+                    )
+                } else {
+                    None
+                };
                 match built {
                     Some((source_mod, b64_len)) => {
                         total_source_b64_bytes = total_source_b64_bytes.saturating_add(b64_len);
@@ -711,6 +725,17 @@ fn collect_allowed_packs<'a>(
     Ok(packs)
 }
 
+/// Lean toolchain root namespaces shipped inside every Lean installation (`lib/lean`).
+/// `xtask index-modules` extracts `import Init` / `Std` / `Lean` / `Lake` into `depends_on`;
+/// skipping them when not indexed as community `module_artifacts` avoids false
+/// `dependency_unavailable` failures (Audit HIGH #5).
+const TOOLCHAIN_NAMESPACES: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
+
+fn is_toolchain_module(module_name: &str) -> bool {
+    let root = module_name.split('.').next().unwrap_or(module_name);
+    TOOLCHAIN_NAMESPACES.contains(&root)
+}
+
 fn collect_base_pack_modules(
     environment: &EdgeEnvironment,
     pack_index: Option<&PackIndex>,
@@ -721,7 +746,13 @@ fn collect_base_pack_modules(
     };
     for pack in &environment.base_packs {
         let Some(manifest) = index.manifest(&pack.bao_root) else {
-            continue;
+            // Audit HIGH #5: do NOT silently skip unloaded base pack manifests; return
+            // `ManifestsPending` so the caller postpones/retries rather than permanently
+            // abandoning the job as `dependency_unavailable`.
+            return Err(StrategyBError::ManifestsPending(format!(
+                "base pack manifest `{}` is not loaded yet",
+                pack.pack_id
+            )));
         };
         if manifest.pack_id != pack.pack_id
             || manifest.lcas_len != pack.size
@@ -793,7 +824,7 @@ fn discover_community_closure(
                             "invalid dependency `{dep}` of module `{name}`"
                         )));
                     }
-                    if base_pack_modules.contains(dep) {
+                    if base_pack_modules.contains(dep) || is_toolchain_module(dep) {
                         continue;
                     }
                     deps.insert(dep.clone());
@@ -1542,6 +1573,7 @@ mod tests {
             pack_index: Some(&pack_index),
             catalog: Some(&catalog),
             policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: true,
         };
         let resolved =
             plan_dependencies(&req, |key| scheduler.worker_has_key(WORKER_ID, key)).unwrap();
@@ -1763,6 +1795,7 @@ mod tests {
             pack_index: Some(&pack_index),
             catalog: Some(&catalog),
             policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: true,
         };
         assert!(matches!(
             plan_dependencies(&missing_req, |_| false),
@@ -1892,6 +1925,7 @@ mod tests {
             pack_index: Some(&pack_index),
             catalog: None,
             policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: true,
         };
         let resolved = plan_dependencies(&req, |_| false).unwrap();
         assert!(resolved.compile_from_source_modules.is_empty());
@@ -1968,6 +2002,7 @@ mod tests {
             pack_index: Some(&pack_index),
             catalog: None,
             policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: true,
         };
         assert!(matches!(
             plan_dependencies(&req, |_| false),
@@ -2145,6 +2180,7 @@ mod tests {
             pack_index: Some(&pack_index),
             catalog: Some(&catalog),
             policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: true,
         };
         // Worker only reported the whole pack's bao_root key (not individual file keys).
         let resolved = plan_dependencies(&req, |k| k == pack_key).unwrap();
@@ -2205,6 +2241,7 @@ mod tests {
             pack_index: Some(&pack_index),
             catalog: None,
             policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: true,
         };
         let resolved = plan_dependencies(&req, |_| false).unwrap();
         assert!(resolved.precompiled_modules.is_empty());

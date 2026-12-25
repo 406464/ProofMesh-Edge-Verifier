@@ -424,9 +424,51 @@ impl P2pStatus {
             "listen_port requires iroh_node_id",
         )?;
         check(
+            self.upload_limit_kbps > 0 || self.listen_port.is_none(),
+            "listen_port requires upload_limit_kbps > 0",
+        )?;
+        check(
             self.upload_limit_kbps <= self.uplink_kbps / 5,
             "upload limit exceeds 20% of the uplink",
         )
+    }
+}
+
+/// Whether `address` is a globally routable public unicast IP (RFC 6890 / D37 §3).
+///
+/// Rejects unspecified, loopback, private, link-local, CGNAT (`100.64.0.0/10`),
+/// multicast, broadcast, documentation, benchmarking, reserved IPv4 blocks, and
+/// non-global IPv6 ranges (ULA `fc00::/7`, link-local `fe80::/10`, multicast, etc.).
+pub fn is_public_unicast_ip(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let this_network = a == 0;
+            let cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            let ietf_protocol = a == 192 && b == 0 && c == 0;
+            let benchmarking = a == 198 && (b == 18 || b == 19);
+            let reserved_or_broadcast = a >= 240;
+            !(this_network
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || cgnat
+                || ietf_protocol
+                || benchmarking
+                || reserved_or_broadcast)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [s0, s1, s2, ..] = v6.segments();
+            let global_unicast_range = (s0 & 0xe000) == 0x2000;
+            let documentation = s0 == 0x2001 && s1 == 0x0db8;
+            let benchmarking = s0 == 0x2001 && s1 == 0x0002 && s2 == 0;
+            let orchid = s0 == 0x2001 && ((s1 & 0xfff0) == 0x0010 || (s1 & 0xfff0) == 0x0020);
+            global_unicast_range && !(documentation || benchmarking || orchid)
+        }
     }
 }
 
