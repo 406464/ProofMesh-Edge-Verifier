@@ -410,13 +410,42 @@ fn read_ready(line: &[u8]) -> Result<(), Fault> {
     Ok(())
 }
 
+/// Resource-limit errors from official Lean 4.36.0 that frozen `Replay.lean`'s
+/// `replayFailure` (`endsWith "(kernel) deep recursion detected"`, etc.) misclassifies as
+/// `kind: "invalid"`:
+/// - `Kernel.Exception.deepRecursion` (`Lean/Message.lean:895`) appends
+///   `, use \`set_option maxRecDepth <num>\` to increase the limit`.
+/// - `check_nat_size` / `reduce_pow` / `get_count_arg` (`src/kernel/type_checker.cpp:299-313,636-639`)
+///   throw `kernel_exception` (`Kernel.Exception.other`) on `LEAN_NAT_MAX_SIZE` or 32-bit count caps.
+///
+/// Reclassifying these as `Reply::Error(NotChecked)` preserves D22 (never blame a valid proof for
+/// a resource cap) and triggers `Health::Spent` process recycling (D34) without modifying frozen
+/// `Replay.lean`.
+const MISCLASSIFIED_LIMIT_SUFFIXES: [&str; 5] = [
+    "(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit",
+    "(kernel) the kernel refused a `Nat` numeral because its size exceeds the maximum; increase the LEAN_NAT_MAX_SIZE environment variable to allow it",
+    "(kernel) the kernel refused to evaluate `Nat.pow` because the result would exceed the maximum numeral size; increase the LEAN_NAT_MAX_SIZE environment variable to allow it",
+    "(kernel) the kernel refused to evaluate `Nat.pow` because its second argument does not fit in a 32-bit unsigned integer",
+    "(kernel) the kernel refused to evaluate `Nat.shiftLeft` because its second argument does not fit in a 32-bit unsigned integer",
+];
+
+fn is_misclassified_limit(error: &str) -> bool {
+    MISCLASSIFIED_LIMIT_SUFFIXES.iter().any(|suffix| {
+        error == *suffix
+            || error
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('\n'))
+    })
+}
+
 fn read_reply(line: &[u8], id: &str) -> Result<Reply, Fault> {
     let protocol = |why: &str| Err(Fault::Protocol(why.to_owned()));
     let value = parse(line)?;
     if value["id"] != id {
         return protocol("response belongs to another request");
     }
-    let failure = |kind| KernelFailure::new(kind, value["error"].as_str().unwrap_or_default());
+    let error_msg = value["error"].as_str().unwrap_or_default();
+    let failure = |kind| KernelFailure::new(kind, error_msg);
     match value["outcome"].as_str() {
         Some("accepted") => {}
         Some("rejected") => {
@@ -424,6 +453,9 @@ fn read_reply(line: &[u8], id: &str) -> Result<Reply, Fault> {
             let kind = match value["kind"].as_str() {
                 // The tool gave up, so it does not contradict a kernel that went further.
                 Some("limit") => return Ok(Reply::Error(failure(KernelFailureKind::NotChecked))),
+                Some("invalid") if is_misclassified_limit(error_msg) => {
+                    return Ok(Reply::Error(failure(KernelFailureKind::NotChecked)));
+                }
                 Some("invalid") => KernelFailureKind::ProofRejected,
                 Some("not_allowed") => KernelFailureKind::NotAllowed,
                 Some("missing") => KernelFailureKind::MissingDependency,
@@ -644,6 +676,36 @@ mod tests {
                 panic!("{outcome} {kind} says nothing about the proof");
             };
             assert_eq!(failure.kind, KernelFailureKind::NotChecked);
+        }
+    }
+
+    #[test]
+    fn lean_436_resource_limits_reported_as_invalid_are_reclassified_as_not_checked() {
+        for suffix in MISCLASSIFIED_LIMIT_SUFFIXES {
+            for error in [
+                suffix.to_owned(),
+                format!("while replaying declaration 'Foo.bar':\n{suffix}"),
+            ] {
+                let value =
+                    json!({"id": "a", "outcome": "rejected", "kind": "invalid", "error": error});
+                let Ok(Reply::Error(failure)) = read(&value) else {
+                    panic!("expected Reply::Error for {error}");
+                };
+                assert_eq!(failure.kind, KernelFailureKind::NotChecked, "{error}");
+            }
+        }
+        // Spoofed/embedded text inside a declaration name or ordinary type mismatch must stay ProofRejected.
+        for error in [
+            "while replaying declaration '(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit':\n(kernel) declaration type mismatch",
+            "while replaying declaration 'Foo.bar':\n(kernel) unknown constant '(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit'",
+            "prefix (kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit",
+            "while replaying declaration 'Foo.bar':\n(kernel) declaration type mismatch",
+        ] {
+            let value = json!({"id": "a", "outcome": "rejected", "kind": "invalid", "error": error});
+            let Ok(Reply::Rejected(failure)) = read(&value) else {
+                panic!("expected Reply::Rejected for {error}");
+            };
+            assert_eq!(failure.kind, KernelFailureKind::ProofRejected, "{error}");
         }
     }
 
