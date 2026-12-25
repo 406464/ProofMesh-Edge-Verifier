@@ -477,6 +477,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 // P2P 尚未接入：如实上报不提供上传。
                 p2p: P2pStatus {
                     iroh_node_id: None,
+                    listen_port: None,
                     nat_type: NatType::Symmetric,
                     uplink_kbps: 0,
                     upload_limit_kbps: 0,

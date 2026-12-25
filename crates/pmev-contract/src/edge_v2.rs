@@ -72,6 +72,7 @@ pub const MAX_PREWARM_PACKS: usize = 32;
 pub const MAX_PRECOMPILED_MODULES: usize = 4_096;
 pub const MAX_SOURCE_MODULES: usize = 1_024;
 pub const MAX_P2P_PEERS: usize = 16;
+pub const MAX_P2P_PEER_ADDRS: usize = 8;
 pub const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PACK_MANIFEST_BYTES: u32 = 8 * 1024 * 1024;
 /// Ceiling for one compressed source, and for its decompressed form. Receivers
@@ -397,6 +398,10 @@ pub struct P2pStatus {
     /// Ed25519 endpoint identifier, 64 lowercase hex. `None` disables P2P.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_node_id: Option<String>,
+    /// UDP port the opted-in node listens on for P2P uploads (D37).
+    /// Must be `None` when P2P is disabled or download-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
     pub nat_type: NatType,
     pub uplink_kbps: u32,
     /// Self-imposed upload limit; at most a fifth of the uplink. Zero means the
@@ -409,6 +414,14 @@ impl P2pStatus {
         check(
             self.iroh_node_id.as_ref().is_none_or(|id| is_hex(id, 64)),
             "invalid iroh_node_id",
+        )?;
+        check(
+            self.listen_port.is_none_or(|port| port != 0),
+            "invalid listen_port",
+        )?;
+        check(
+            self.iroh_node_id.is_some() || self.listen_port.is_none(),
+            "listen_port requires iroh_node_id",
         )?;
         check(
             self.upload_limit_kbps <= self.uplink_kbps / 5,
@@ -778,6 +791,47 @@ impl ExecutionSpec {
 /// 4. only then download the pack, verifying each 16 KiB group.
 ///
 /// A correctly signed pack other than the one named here is refused as well.
+/// Candidate P2P peer for a pack, handed out only to opted-in authenticated nodes (D37).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct P2pPeer {
+    /// Ed25519 endpoint identifier, 64 lowercase hex.
+    pub node_id: String,
+    /// Direct UDP socket addresses (`ip:port` or `[ipv6]:port`), derived by the server
+    /// from the authenticated connection and the peer's reported `listen_port`.
+    pub addrs: Vec<String>,
+}
+
+impl P2pPeer {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        check(is_hex(&self.node_id, 64), "invalid p2p_peers")?;
+        check(
+            (1..=MAX_P2P_PEER_ADDRS).contains(&self.addrs.len()),
+            "invalid p2p_peers",
+        )?;
+        let mut seen = BTreeSet::new();
+        for addr in &self.addrs {
+            check(
+                addr.len() <= 64 && seen.insert(addr.as_str()),
+                "invalid p2p_peers",
+            )?;
+            let parsed = addr
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| ProtocolError::new("invalid p2p_peers"))?;
+            check(parsed.port() != 0, "invalid p2p_peers")?;
+        }
+        Ok(())
+    }
+
+    pub fn socket_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.addrs
+            .iter()
+            .filter_map(|addr| addr.parse::<std::net::SocketAddr>().ok())
+            .filter(|addr| addr.port() != 0)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackRef {
@@ -792,7 +846,7 @@ pub struct PackRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictionary_url: Option<String>,
     #[serde(default)]
-    pub p2p_peers: Vec<String>,
+    pub p2p_peers: Vec<P2pPeer>,
 }
 
 impl PackRef {
@@ -815,11 +869,14 @@ impl PackRef {
     }
 }
 
-fn validate_peers(peers: &[String]) -> Result<(), ProtocolError> {
-    check(
-        peers.len() <= MAX_P2P_PEERS && peers.iter().all(|p| is_hex(p, 64)),
-        "invalid p2p_peers",
-    )
+fn validate_peers(peers: &[P2pPeer]) -> Result<(), ProtocolError> {
+    check(peers.len() <= MAX_P2P_PEERS, "invalid p2p_peers")?;
+    let mut seen_ids = BTreeSet::new();
+    for peer in peers {
+        peer.validate()?;
+        check(seen_ids.insert(peer.node_id.as_str()), "invalid p2p_peers")?;
+    }
+    Ok(())
 }
 
 fn validate_packs(packs: &[PackRef]) -> Result<(), ProtocolError> {

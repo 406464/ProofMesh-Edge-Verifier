@@ -23,7 +23,10 @@ fn pack(id: &str) -> PackRef {
         manifest_size: 4_096,
         outboard_url: "https://cdn.example.org/p/a.obao".into(),
         dictionary_url: None,
-        p2p_peers: vec![HEX64.into()],
+        p2p_peers: vec![P2pPeer {
+            node_id: HEX64.into(),
+            addrs: vec!["198.51.100.10:41234".into()],
+        }],
     }
 }
 
@@ -91,6 +94,7 @@ fn heartbeat() -> HeartbeatRequest {
         sandbox_slots_free: 1,
         p2p: P2pStatus {
             iroh_node_id: Some(HEX64.into()),
+            listen_port: Some(41_234),
             nat_type: NatType::Cone,
             uplink_kbps: 30_000,
             upload_limit_kbps: 6_000,
@@ -460,9 +464,22 @@ fn assignment_rejects_out_of_range_fields() {
         ("/dependency_plan/base_packs/0/dictionary_url", Value::Null),
         (
             "/dependency_plan/base_packs/0/p2p_peers",
-            json!(vec![HEX64; 17]),
+            json!((0..17)
+                .map(|i| json!({
+                    "node_id": format!("{i:064x}"),
+                    "addrs": ["198.51.100.10:41234"]
+                }))
+                .collect::<Vec<_>>()),
         ),
-        ("/dependency_plan/base_packs/0/p2p_peers/0", json!("peer")),
+        (
+            "/dependency_plan/base_packs/0/p2p_peers/0/node_id",
+            json!("peer"),
+        ),
+        ("/dependency_plan/base_packs/0/p2p_peers/0/addrs", json!([])),
+        (
+            "/dependency_plan/base_packs/0/p2p_peers/0/addrs/0",
+            json!("198.51.100.10:0"),
+        ),
         (
             "/dependency_plan/precompiled_modules/0/module",
             json!("A..B"),
@@ -880,5 +897,41 @@ fn trust_root_fields_are_validated() {
     assert_eq!(
         trust_root_rotation_url("http://127.0.0.1:9000/roots", 2),
         "http://127.0.0.1:9000/roots/v2.pmroot"
+    );
+}
+
+#[test]
+fn p2p_d37_fields_are_validated() {
+    let req = round_trip(&heartbeat());
+    rejects::<HeartbeatRequest>(&req, "/p2p/listen_port", json!(0));
+    // Opted-out node (no iroh_node_id) must not report a listen_port (D37).
+    let mut no_id = req.clone();
+    no_id["p2p"]["iroh_node_id"] = Value::Null;
+    let bytes = serde_json::to_vec(&no_id).unwrap();
+    assert!(matches!(
+        HeartbeatRequest::decode(&bytes),
+        Err(EdgeCodecError::Invalid(_))
+    ));
+    // Download-only opted-in node (iroh_node_id present, listen_port absent) is valid.
+    let mut dl_only = req;
+    dl_only["p2p"]["listen_port"] = Value::Null;
+    dl_only["p2p"]["upload_limit_kbps"] = json!(0);
+    let bytes = serde_json::to_vec(&dl_only).unwrap();
+    assert!(HeartbeatRequest::decode(&bytes).is_ok());
+
+    // Duplicate peer node_ids and duplicate addresses in PackRef.p2p_peers are rejected.
+    let assign = round_trip(&assignment());
+    rejects::<ClaimAssignment>(
+        &assign,
+        "/dependency_plan/base_packs/0/p2p_peers",
+        json!([
+            { "node_id": HEX64, "addrs": ["198.51.100.10:41234"] },
+            { "node_id": HEX64, "addrs": ["198.51.100.11:41234"] },
+        ]),
+    );
+    rejects::<ClaimAssignment>(
+        &assign,
+        "/dependency_plan/base_packs/0/p2p_peers/0/addrs",
+        json!(["198.51.100.10:41234", "198.51.100.10:41234"]),
     );
 }

@@ -452,12 +452,15 @@ impl Swarm {
         self.shared.limiter.set_ceiling(policy.limit());
     }
 
-    /// 供心跳上报的状态。只下载时不公开节点标识。
+    /// 供心跳上报的状态。只下载时不公开节点标识与监听端口。
     pub fn status(&self) -> P2pStatus {
         let policy = *lock(&self.shared.policy);
         let limit = policy.limit();
         P2pStatus {
             iroh_node_id: (limit > 0).then(|| self.node_id()),
+            listen_port: (limit > 0)
+                .then(|| self.local_addrs().into_iter().next().map(|a| a.port()))
+                .flatten(),
             nat_type: policy.nat_type,
             uplink_kbps: policy.uplink_kbps,
             // 上限 2 MB/s，窄化不会截断。
