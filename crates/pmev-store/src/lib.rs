@@ -12,7 +12,7 @@
 //!
 //! # Calls by role
 //!
-//! - Host side: [`Store::enqueue`], [`Store::job_status`], [`Store::lane_stats`].
+//! - Host side: [`Store::enqueue`], [`Store::job_status`], [`Store::host_stats`], [`Store::lane_stats`].
 //! - Workers: [`Store::register_worker`], [`Store::touch_worker`],
 //!   [`Store::active_leases`], [`Store::candidates`], [`Store::claim`],
 //!   [`Store::leased_payload`], [`Store::decline`], [`Store::give_back`], [`Store::start`], [`Store::renew`],
@@ -78,5 +78,5 @@ pub use module_repo::{
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
 pub use worker_repo::{
-    QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord, WorkerTrust,
+    HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord, WorkerTrust,
 };

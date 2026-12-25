@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use pmev_contract::edge_v2::TrustState;
 use pmev_contract::pm_v1::{FailureClass, Outcome, Receipt, Request};
 use pmev_server::app::lane_signer;
 use pmev_server::config::ServerConfig;
@@ -551,6 +552,117 @@ async fn stats_describe_queue_and_workers() {
     let stats: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(stats["total_workers"], 901);
     assert!(stats["workers"].as_array().unwrap().len() < 901);
+    running.stop().await;
+}
+
+async fn read_stats(host: &Host) -> Value {
+    let (status, text) = host.get("/v1/stats").await;
+    assert_eq!(status, 200);
+    serde_json::from_str(&text).unwrap()
+}
+
+fn assert_shared_worker(l1: &Value, ax: &Value, busy: u64, queued: u64, leased: u64) {
+    for sources in [[l1, ax], [ax, l1]] {
+        // A duplicate would make pm-service ignore that source's slot totals.
+        let mut workers = sources
+            .iter()
+            .flat_map(|s| s["workers"].as_array().unwrap());
+        let worker = workers.next().unwrap();
+        assert!(workers.next().is_none());
+        assert_eq!(worker["worker_id"], "shared");
+        assert_eq!(worker["active_jobs"], busy);
+        assert_eq!(worker["max_concurrency"], busy.max(1));
+        assert_eq!(worker["available_slots"], busy.max(1) - busy);
+        assert_eq!(worker["participant_shared_drafts"], true);
+        let sum = |key: &str| {
+            sources
+                .iter()
+                .map(|s| s[key].as_u64().unwrap())
+                .sum::<u64>()
+        };
+        assert_eq!(sum("online_workers"), 1);
+        assert_eq!(sum("total_workers"), 1);
+        assert_eq!(sum("total_slots"), busy.max(1));
+        assert_eq!(sum("busy_slots"), busy);
+        assert_eq!(sum("queued_jobs"), queued);
+        assert_eq!(sum("leased_jobs"), leased);
+        let claimed = sources
+            .iter()
+            .map(|s| {
+                s["leased_jobs"]
+                    .as_u64()
+                    .unwrap()
+                    .max(s["busy_slots"].as_u64().unwrap())
+            })
+            .sum::<u64>();
+        assert_eq!(claimed, leased);
+    }
+}
+
+#[tokio::test]
+async fn stats_count_shared_worker_once_across_lanes_and_central_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&vars(dir.path()));
+    cfg.lanes.reverse();
+    let running = Running::start(cfg).await;
+    let l1 = running.host("L1");
+    let ax = running.host("AXIOMS");
+    let store = running.store();
+    register(store, "shared");
+    store
+        .update_trust("shared", |trust| trust.state = TrustState::Active)
+        .unwrap();
+    let snapshot = async || (read_stats(&l1).await, read_stats(&ax).await);
+    let (left, right) = snapshot().await;
+    assert_shared_worker(&left, &right, 0, 0, 0);
+    assert_eq!(left["total_workers"], 1);
+
+    assert_eq!(l1.enqueue(&payload("l1-job")).await.0, 200);
+    assert_eq!(ax.enqueue(&axioms_payload("ax-job")).await.0, 200);
+    let ax_job = run_job(store, "AXIOMS", "lean4:axioms", "shared");
+    let (left, right) = snapshot().await;
+    assert_shared_worker(&left, &right, 1, 1, 1);
+    assert_eq!(left["queued_jobs"], 1);
+    assert_eq!(right["total_workers"], 1);
+    assert_eq!(right["leased_jobs"], 1);
+
+    let l1_job = run_job(store, "L1", "lean4:l1", "shared");
+    let (left, right) = snapshot().await;
+    assert_shared_worker(&left, &right, 2, 0, 2);
+    for source in [&left, &right] {
+        assert_eq!(source["leased_jobs"], 1);
+        assert_eq!(source["busy_slots"], 1);
+        assert_eq!(source["total_slots"], 1);
+    }
+
+    let report = || WorkerReport::KproofUploaded {
+        sha256: "a".repeat(64),
+        size_bytes: 1,
+    };
+    submit(store, &ax_job, report());
+    let (left, right) = snapshot().await;
+    assert_shared_worker(&left, &right, 1, 0, 2);
+    assert_eq!(left["total_workers"], 1);
+    assert_eq!(right["busy_slots"], 0);
+    assert_eq!(right["leased_jobs"], 1);
+    submit(store, &l1_job, report());
+    let (left, right) = snapshot().await;
+    assert_shared_worker(&left, &right, 0, 0, 2);
+    assert_eq!(store.active_leases("shared", now_ms()).unwrap(), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stats_single_specialized_lane_owns_idle_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&vars(dir.path()));
+    cfg.lanes.retain(|lane| lane.id == "AXIOMS");
+    let running = Running::start(cfg).await;
+    register(running.store(), "solo");
+    let stats = read_stats(&running.host("AXIOMS")).await;
+    assert_eq!(stats["total_workers"], 1);
+    assert_eq!(stats["workers"][0]["worker_id"], "solo");
+    assert_eq!(stats["workers"][0]["active_jobs"], 0);
     running.stop().await;
 }
 

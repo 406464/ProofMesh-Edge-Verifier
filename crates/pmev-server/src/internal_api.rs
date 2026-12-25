@@ -25,7 +25,7 @@ use pmev_contract::pm_v1::{
     DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES, MAX_RESPONSE_BYTES,
 };
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
-use pmev_store::{JobSchedule, LaneStats, NewJob, Store, StoreError, WorkerRecord};
+use pmev_store::{HostWorker, JobSchedule, LaneStats, NewJob, Store, StoreError, WorkerRecord};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +60,8 @@ impl Default for StoreGates {
 
 pub struct LaneState {
     id: String,
+    idle_lane: String,
+    pool_accepts_drafts: bool,
     capability: String,
     environment: String,
     accepts_drafts: bool,
@@ -86,9 +88,36 @@ impl LaneState {
         metrics: Arc<Metrics>,
         wake: Arc<Notify>,
     ) -> Lane {
+        Self::for_pool(
+            config,
+            std::slice::from_ref(config),
+            store,
+            gates,
+            body_timeout,
+            metrics,
+            wake,
+        )
+    }
+
+    pub(crate) fn for_pool(
+        config: &LaneConfig,
+        lanes: &[LaneConfig],
+        store: Store,
+        gates: StoreGates,
+        body_timeout: Duration,
+        metrics: Arc<Metrics>,
+        wake: Arc<Notify>,
+    ) -> Lane {
+        // Prefer an L1 listener for idle nodes, independently of URL order.
+        let idle = lanes
+            .iter()
+            .min_by_key(|lane| (!lane.lane.is_l1_family(), &lane.id))
+            .unwrap_or(config);
         let l1_family = config.lane.is_l1_family();
         Arc::new(Self {
             id: config.id.clone(),
+            idle_lane: idle.id.clone(),
+            pool_accepts_drafts: idle.lane.is_l1_family(),
             capability: config.capability.clone(),
             environment: config.environment.clone(),
             accepts_drafts: l1_family,
@@ -405,13 +434,15 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
         .reads
         .run(move || {
             let now = now_ms();
-            let stats = reader
+            let (stats, workers) = reader
                 .store
-                .lane_stats(&reader.id, now)
-                .map_err(store_error)?;
-            let workers = reader
-                .store
-                .list_workers(now.saturating_sub(LISTED_WINDOW_MS), MAX_LISTED_WORKERS)
+                .host_stats(
+                    &reader.id,
+                    &reader.idle_lane,
+                    now,
+                    now.saturating_sub(LISTED_WINDOW_MS),
+                    MAX_LISTED_WORKERS,
+                )
                 .map_err(store_error)?;
             encode_stats(stats_answer(&reader, stats, workers, now))
         })
@@ -419,25 +450,26 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
     Ok(raw_json(StatusCode::OK, bytes))
 }
 
-/// Edge workers serve every lane of the process, so each lane lists all of them with
-/// the jobs they hold in this lane.
+/// The Host deduplicates worker rows by id and sums max(leased_jobs, busy_slots)
+/// per source. Report each worker once with its global load, but count each busy
+/// slot in the lane of its job. Only the owner contributes idle slots.
 fn stats_answer(
     lane: &LaneState,
     stats: LaneStats,
-    workers: Vec<WorkerRecord>,
+    workers: Vec<HostWorker>,
     now: u64,
 ) -> StatsAnswer {
-    let mut rows: Vec<WorkerRow> = workers
-        .into_iter()
-        .map(|worker| {
-            let active = stats
-                .active_by_worker
-                .get(&worker.profile.worker_id)
-                .copied()
-                .unwrap_or(0);
-            worker_row(lane, worker, active, now)
-        })
-        .collect();
+    let mut rows = Vec::with_capacity(workers.len());
+    let mut busy_slots = 0;
+    for worker in workers {
+        let row = worker_row(lane, worker.record, worker.active_jobs, now);
+        if row.ready {
+            busy_slots += worker.active_here;
+        }
+        if worker.owned {
+            rows.push(row);
+        }
+    }
     // Stable: the most recently seen stay first within each group.
     rows.sort_by_key(|row| !row.ready);
     let ready = || rows.iter().filter(|row| row.ready);
@@ -447,8 +479,8 @@ fn stats_answer(
         trusted_workers: ready().filter(|row| row.trusted).count(),
         draft_workers: ready().filter(|row| row.participant_shared_drafts).count(),
         quarantined_workers: rows.iter().filter(|row| row.quarantined).count(),
-        busy_slots: ready().map(|row| row.active_jobs).sum(),
-        total_slots: ready().map(|row| row.max_concurrency).sum(),
+        busy_slots,
+        total_slots: busy_slots + ready().map(|row| row.available_slots).sum::<u64>(),
         queued_jobs: stats.formal.queued + stats.draft.queued,
         queued_trusted_jobs: stats.formal.queued,
         queued_draft_jobs: stats.draft.queued,
@@ -468,7 +500,8 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         _ => ("ONLINE", "HEALTHY"),
     };
     let ready = status == "ONLINE";
-    // One job per node: the memory cap of a node is sized for a single check.
+    // The worker's configured slot limit is unknown. Keep the one-slot floor
+    // and raise it only for observed concurrent work.
     let max_concurrency = active.max(1);
     WorkerRow {
         worker_id: worker.profile.worker_id,
@@ -479,7 +512,7 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         ready,
         probe_pending: online && probing,
         trusted: ready,
-        participant_shared_drafts: lane.accepts_drafts && ready,
+        participant_shared_drafts: lane.pool_accepts_drafts && ready,
         capability: lane.capability.clone(),
         environment_id: lane.environment.clone(),
         active_jobs: active,

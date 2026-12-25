@@ -678,6 +678,7 @@ fn stats_and_capacity_follow_unfinished_jobs() {
     );
     assert_eq!(stats.active_by_worker, [("a".to_owned(), 1)].into());
     let late = f.store.lane_stats(LANE, T0 + TTL).unwrap();
+    assert!(late.active_by_worker.is_empty());
     assert_eq!(
         late.formal,
         QueueCounts {
@@ -686,6 +687,9 @@ fn stats_and_capacity_follow_unfinished_jobs() {
         }
     );
     f.submit(&lease, kproof(), T0).unwrap();
+    let pending = f.store.lane_stats(LANE, T0 + TTL).unwrap();
+    assert_eq!(pending.formal, stats.formal);
+    assert!(pending.active_by_worker.is_empty());
     assert_eq!(full(), Err(StoreError::CapacityExceeded));
     f.settle(&lease, Outcome::Passed, None, T0).unwrap();
     full().unwrap();

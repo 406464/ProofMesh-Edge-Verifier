@@ -489,7 +489,7 @@ pub struct QueueCounts {
 pub struct LaneStats {
     pub formal: QueueCounts,
     pub draft: QueueCounts,
-    /// Running leases per worker, formal and draft together.
+    /// Visible, unexpired worker leases in this lane, excluding central review.
     pub active_by_worker: BTreeMap<String, u64>,
 }
 
@@ -1613,43 +1613,48 @@ impl Store {
     /// verifier, a job whose lease has run out counts as queued.
     pub fn lane_stats(&self, lane_id: &str, now_ms: u64) -> Result<LaneStats> {
         let now = int(now_ms)?;
-        self.read(|conn| {
-            let mut stats = LaneStats::default();
-            let mut queued = conn.prepare_cached(
-                "SELECT capability, COUNT(*) FROM jobs
-                 WHERE state = 'queued' AND canary_kind IS NULL
-                   AND capability <> ?2
-                   AND lane_id = ?1 GROUP BY capability",
-            )?;
-            let mut rows = queued.query([lane_id, DAG_MODULE_CAPABILITY])?;
-            while let Some(r) = rows.next()? {
-                stats.counts(&r.get::<_, String>(0)?).queued += uint(r.get(1)?);
-            }
-            let mut leased = conn.prepare_cached(
-                "SELECT j.capability, l.worker_id, l.lease_state = 'submitted' OR l.expires_at_ms > ?2,
-                        COUNT(*)
-                 FROM job_leases l JOIN jobs j USING (job_id)
-                 WHERE l.released_at_ms IS NULL AND j.canary_kind IS NULL
-                   AND j.capability <> ?3 AND j.lane_id = ?1
-                 GROUP BY 1, 2, 3",
-            )?;
-            let mut rows = leased.query(params![lane_id, now, DAG_MODULE_CAPABILITY])?;
-            while let Some(r) = rows.next()? {
-                let count = uint(r.get(3)?);
-                let counts = stats.counts(&r.get::<_, String>(0)?);
-                if r.get(2)? {
-                    counts.leased += count;
-                    *stats.active_by_worker.entry(r.get(1)?).or_default() += count;
-                } else {
-                    counts.queued += count;
-                }
-            }
-            Ok(stats)
-        })
+        self.read(|conn| LaneStats::load(conn, lane_id, now))
     }
 }
 
 impl LaneStats {
+    pub(crate) fn load(conn: &Connection, lane_id: &str, now: i64) -> Result<Self> {
+        let mut stats = LaneStats::default();
+        let mut queued = conn.prepare_cached(
+            "SELECT capability, COUNT(*) FROM jobs
+             WHERE state = 'queued' AND canary_kind IS NULL
+               AND capability <> ?2
+               AND lane_id = ?1 GROUP BY capability",
+        )?;
+        let mut rows = queued.query([lane_id, DAG_MODULE_CAPABILITY])?;
+        while let Some(r) = rows.next()? {
+            stats.counts(&r.get::<_, String>(0)?).queued += uint(r.get(1)?);
+        }
+        let mut leased = conn.prepare_cached(
+            "SELECT j.capability, l.worker_id, l.lease_state = 'submitted',
+                    l.expires_at_ms > ?2, COUNT(*)
+             FROM job_leases l JOIN jobs j USING (job_id)
+             WHERE l.released_at_ms IS NULL AND j.canary_kind IS NULL
+               AND j.capability <> ?3 AND j.lane_id = ?1
+             GROUP BY 1, 2, 3, 4",
+        )?;
+        let mut rows = leased.query(params![lane_id, now, DAG_MODULE_CAPABILITY])?;
+        while let Some(r) = rows.next()? {
+            let count = uint(r.get(4)?);
+            let counts = stats.counts(&r.get::<_, String>(0)?);
+            if r.get::<_, bool>(2)? {
+                // The Host still sees a leased job, but the worker is free.
+                counts.leased += count;
+            } else if r.get::<_, bool>(3)? {
+                counts.leased += count;
+                *stats.active_by_worker.entry(r.get(1)?).or_default() += count;
+            } else {
+                counts.queued += count;
+            }
+        }
+        Ok(stats)
+    }
+
     fn counts(&mut self, capability: &str) -> &mut QueueCounts {
         if capability == DRAFT_CAPABILITY {
             &mut self.draft

@@ -1,9 +1,10 @@
 //! Registered workers, their reputation counters and quarantine.
 use crate::{
     convert::{check, enum_text, int, parse_enum, small, uint},
+    dag_repo::DAG_MODULE_CAPABILITY,
     db::{Durability, Store},
     error::{Result, StoreError},
-    job_repo::revoke_worker_leases,
+    job_repo::{revoke_worker_leases, LaneStats},
 };
 use pmev_contract::{
     edge_v2::{NatType, TrustState},
@@ -44,6 +45,17 @@ pub struct WorkerRecord {
     pub canary_due: bool,
     pub quarantined_by: Option<String>,
     pub last_seen_at_ms: u64,
+}
+
+/// Contribution of a shared worker to one Host stats response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWorker {
+    pub record: WorkerRecord,
+    /// Only the owner lane reports the worker's identity and idle capacity.
+    pub owned: bool,
+    /// Host-visible work running across the pool and in this lane, respectively.
+    pub active_jobs: u64,
+    pub active_here: u64,
 }
 
 /// Reputation of a worker, as the scheduler sees and changes it.
@@ -312,6 +324,51 @@ impl Store {
                 out.push(worker_record(r)?);
             }
             Ok(out)
+        })
+    }
+
+    /// Queue and shared worker load from one read snapshot. The first active
+    /// lane by id owns the worker row, falling back to `idle_lane` when idle.
+    pub fn host_stats(
+        &self,
+        lane_id: &str,
+        idle_lane: &str,
+        now_ms: u64,
+        seen_since_ms: u64,
+        limit: u32,
+    ) -> Result<(LaneStats, Vec<HostWorker>)> {
+        let now = int(now_ms)?;
+        let since = int(seen_since_ms)?;
+        self.read(|conn| {
+            let stats = LaneStats::load(conn, lane_id, now)?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "WITH running AS (
+                     SELECT l.worker_id, MIN(j.lane_id) AS owner_lane, COUNT(*) AS active_jobs,
+                            SUM(j.lane_id = ?1) AS active_here
+                     FROM job_leases l JOIN jobs j USING (job_id)
+                     WHERE l.released_at_ms IS NULL AND l.lease_state <> 'submitted'
+                       AND l.expires_at_ms > ?2 AND j.canary_kind IS NULL AND j.capability <> ?3
+                     GROUP BY l.worker_id
+                 )
+                 SELECT {WORKER_COLUMNS}, COALESCE(owner_lane, ?4) = ?1 AS owned,
+                        COALESCE(active_jobs, 0) AS active_jobs, COALESCE(active_here, 0) AS active_here
+                 FROM workers LEFT JOIN running USING (worker_id)
+                 WHERE last_seen_at_ms >= ?5 AND (COALESCE(owner_lane, ?4) = ?1 OR active_here > 0)
+                 ORDER BY last_seen_at_ms DESC LIMIT ?6"
+            ))?;
+            let mut rows = stmt.query(params![
+                lane_id, now, DAG_MODULE_CAPABILITY, idle_lane, since, limit
+            ])?;
+            let mut workers = Vec::new();
+            while let Some(r) = rows.next()? {
+                workers.push(HostWorker {
+                    record: worker_record(r)?,
+                    owned: r.get("owned")?,
+                    active_jobs: uint(r.get("active_jobs")?),
+                    active_here: uint(r.get("active_here")?),
+                });
+            }
+            Ok((stats, workers))
         })
     }
 
