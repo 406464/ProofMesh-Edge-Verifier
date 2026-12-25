@@ -14,14 +14,18 @@ mod chunks;
 pub(crate) mod dispatch;
 mod handle;
 mod limits;
+pub mod p2p_directory;
 mod packs;
 pub(crate) mod settle;
+pub mod strategy_b;
 mod upload;
 mod vault;
 
 pub use assign::EdgeEnvironment;
 pub use canary::{CanaryDesk, Checkers};
+pub use p2p_directory::P2pDirectory;
 pub use packs::PackIndex;
+pub use strategy_b::ModuleIndexCatalog;
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
 
@@ -30,7 +34,7 @@ use crate::http_util::{read_body, stopped, ApiError, BlockingGate};
 use crate::metrics::{FormalLimit, Metrics};
 use crate::now_ms;
 use crate::scheduling::{fault_rate_exceeded, Advice, Scheduler, FAULT_WINDOW_MS};
-use assign::{assemble, memory_cap_mb, Refusal, MIN_MEMORY_CAP_MB};
+use assign::{build_assignment_with_dependencies, memory_cap_mb, Refusal, MIN_MEMORY_CAP_MB};
 use auth::{AccessToken, AuthError, HostAuth, Identity};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -43,9 +47,10 @@ use chunks::{Chunks, Sender};
 use dispatch::{Demand, Dispatcher, Offer};
 use handle::Handles;
 use hyper::body::Body as _;
-use limits::{client_address, source_key, RateLimiter};
+use limits::{client_address, p2p_source_ip, source_key, RateLimiter};
 use pmev_arbiter::guard_v2::{guard, GuardInput};
 use pmev_arbiter::receipt_signer::SignerError;
+use pmev_cas::fetch_policy::ArtifactFetchPolicy;
 use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
@@ -256,14 +261,19 @@ fn read_environments(path: &Path) -> Result<BTreeMap<String, EdgeEnvironment>, &
     let environments: BTreeMap<String, EdgeEnvironment> =
         serde_json::from_slice(&text).map_err(|_| "is not valid JSON of the expected shape")?;
     for (id, environment) in &environments {
-        let packs = &environment.base_packs;
-        let ids: HashSet<&str> = packs.iter().map(|pack| pack.pack_id.as_str()).collect();
+        let base = &environment.base_packs;
+        let all_packs: Vec<PackRef> = base
+            .iter()
+            .chain(&environment.extension_packs)
+            .cloned()
+            .collect();
+        let ids: HashSet<&str> = all_packs.iter().map(|pack| pack.pack_id.as_str()).collect();
         if !pmev_contract::pm_v1::is_valid_identifier(id)
             || !is_valid_lean_toolchain(&environment.toolchain)
-            || packs.is_empty()
-            || packs.len() > pmev_contract::edge_v2::MAX_PACKS
-            || ids.len() != packs.len()
-            || packs.chunks(MAX_PREWARM_PACKS).any(|packs| {
+            || base.is_empty()
+            || all_packs.len() > pmev_contract::edge_v2::MAX_PACKS
+            || ids.len() != all_packs.len()
+            || all_packs.chunks(MAX_PREWARM_PACKS).any(|packs| {
                 heartbeat_answer(false, false, Advice::default(), packs, None, None)
                     .encode()
                     .is_err()
@@ -309,6 +319,8 @@ pub struct EdgeHooks {
     /// the two sources, a new node is always tested early, and a node that is
     /// quarantined knows which result did it.
     pub checkers: Checkers,
+    /// Optional Strategy-B verified module source & dependency catalog (D38).
+    pub module_catalog: Option<Arc<ModuleIndexCatalog>>,
 }
 
 // ------------------------------------------------------------------ errors
@@ -506,6 +518,8 @@ struct Edge {
     dispatcher: Arc<Dispatcher>,
     scheduler: Arc<Scheduler>,
     packs: Option<Arc<PackIndex>>,
+    module_catalog: Option<Arc<ModuleIndexCatalog>>,
+    p2p: Arc<P2pDirectory>,
     vault: Vault,
     chunks: Arc<Chunks>,
     staging: PathBuf,
@@ -548,6 +562,7 @@ pub struct EdgeService {
     pub packs: Option<Arc<PackIndex>>,
     pub scheduler: Arc<Scheduler>,
     pub canaries: Arc<CanaryDesk>,
+    pub p2p: Arc<P2pDirectory>,
 }
 
 #[derive(Debug)]
@@ -675,6 +690,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         wake.clone(),
     ));
     let settle = Arc::new(Notify::new());
+    let p2p = Arc::new(P2pDirectory::new());
     let edge = Arc::new(Edge {
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
@@ -698,6 +714,8 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         dispatcher: dispatcher.clone(),
         scheduler: scheduler.clone(),
         packs: packs.clone(),
+        module_catalog: hooks.module_catalog,
+        p2p: p2p.clone(),
         vault: vault.clone(),
         chunks: chunks.clone(),
         staging,
@@ -716,7 +734,13 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let mut tasks: Vec<Task> = vec![
         Box::pin(dispatcher.run(shutdown.clone())),
         Box::pin(settler.run(settle, shutdown.clone())),
-        Box::pin(sweep_files(store, vault.clone(), chunks, shutdown.clone())),
+        Box::pin(sweep_files(
+            store,
+            vault.clone(),
+            chunks,
+            p2p.clone(),
+            shutdown.clone(),
+        )),
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
         Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
@@ -737,6 +761,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         packs,
         scheduler,
         canaries: desk,
+        p2p,
     })
 }
 
@@ -800,10 +825,12 @@ async fn sweep_files(
     store: Store,
     vault: Vault,
     chunks: Arc<Chunks>,
+    p2p: Arc<P2pDirectory>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     loop {
+        p2p.evict_stale(now_ms());
         let (store, vault, chunks) = (store.clone(), vault.clone(), chunks.clone());
         let _: Result<(), ApiError> = gate
             .run(move || {
@@ -1083,11 +1110,14 @@ async fn heartbeat(
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
     let reported_trust_root = request.trust_root_version;
+    let p2p_src_ip = p2p_source_ip(peer.ip(), &headers, &edge.config.trusted_proxies);
+    let p2p_status = request.p2p.clone();
     let Identity {
         worker_id,
         member_id,
         trusted,
     } = caller.identity;
+    let worker_id_p2p = worker_id.clone();
     if trusted {
         edge.metrics.node_toolchains(&worker_id, None);
     }
@@ -1135,12 +1165,24 @@ async fn heartbeat(
         }
     })
     .await?;
+    let now = now_ms();
+    if state.is_none() || state == Some(TrustState::Quarantined) {
+        edge.p2p.remove(&worker_id_p2p);
+    } else {
+        edge.p2p
+            .record_heartbeat(&worker_id_p2p, p2p_src_ip, &p2p_status, &[], now);
+    }
+    let mut prewarm = edge.prewarm.clone();
+    edge.p2p
+        .enrich_packs(&worker_id_p2p, &mut prewarm, now, |worker, key| {
+            edge.scheduler.worker_has_key(worker, key)
+        });
     message(&heartbeat_answer(
         // The only thing a node learns about its standing.
         state == Some(TrustState::Quarantined),
         state.is_none(),
         advice,
-        &edge.prewarm,
+        &prewarm,
         min_trust_root_version,
         trust_root_base_url,
     ))
@@ -1292,21 +1334,59 @@ impl Edge {
                 }
                 payload => payload?,
             };
-            let environment = &claimed.job.request.environment_id;
-            let assembled = match edge.config.environments.get(environment) {
+            let env_id = &claimed.job.request.environment_id;
+            let assembled = match edge.config.environments.get(env_id) {
                 Some(environment) => {
+                    let extra_plan = if payload.required_modules.is_empty() {
+                        None
+                    } else {
+                        let req = strategy_b::PlanRequest {
+                            store: &edge.store,
+                            environment_id: env_id,
+                            environment,
+                            extension_packs: &environment.extension_packs,
+                            required_modules: &payload.required_modules,
+                            pack_index: edge.packs.as_deref(),
+                            catalog: edge.module_catalog.as_deref(),
+                            policy: ArtifactFetchPolicy::default(),
+                        };
+                        match strategy_b::plan_dependencies(&req, |key| {
+                            edge.scheduler.worker_has_key(&lease.worker_id, key)
+                        }) {
+                            Ok(plan) => Some(plan),
+                            Err(strategy_b::StrategyBError::DependencyUnavailable(_)) => {
+                                return Ok(Prepared::Refused(Refusal::Fault(
+                                    "dependency_unavailable".into(),
+                                )));
+                            }
+                            Err(strategy_b::StrategyBError::Store(_)) => {
+                                tracing::error!("strategy-b module lookup failed");
+                                return Ok(Prepared::Trouble);
+                            }
+                        }
+                    };
                     let lane = &claimed.job.lane_id;
                     let handle = edge.handles.seal(lane, &lease.request_id, lease.epoch);
                     // The same input would panic for every node.
                     catch_unwind(AssertUnwindSafe(|| {
-                        assemble(
+                        let mut assignment = build_assignment_with_dependencies(
                             &claimed,
                             handle,
                             &payload,
                             environment,
                             &profile,
                             memory_cap_mb,
-                        )
+                            extra_plan,
+                        )?;
+                        edge.p2p.enrich_dependency_plan(
+                            &lease.worker_id,
+                            &mut assignment.dependency_plan,
+                            now_ms(),
+                            |worker, key| edge.scheduler.worker_has_key(worker, key),
+                        );
+                        assignment
+                            .encode()
+                            .map_err(|_| Refusal::Fault("assignment_not_encodable".into()))
                     }))
                     .unwrap_or_else(|_| Err(Refusal::Fault("assignment_failed".into())))
                 }

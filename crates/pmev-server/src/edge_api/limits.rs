@@ -1,11 +1,5 @@
 //! Token buckets per source address and per node, and the address they are keyed by.
 
-// Exposed here so `p2p_directory` compiles and tests without touching `edge_api.rs`
-// prior to integration; Lead hooks `p2p_directory` into `edge_api.rs` during merge.
-#[allow(dead_code)]
-#[path = "p2p_directory.rs"]
-pub mod p2p_directory;
-
 use axum::http::HeaderMap;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -144,7 +138,6 @@ pub fn source_key(address: IpAddr) -> IpAddr {
 /// Rejects unspecified, loopback, private, link-local, CGNAT (`100.64.0.0/10`),
 /// multicast, broadcast, documentation, benchmarking, reserved IPv4 blocks, and
 /// non-global IPv6 ranges (ULA `fc00::/7`, link-local `fe80::/10`, multicast, etc.).
-#[allow(dead_code)]
 pub fn is_public_unicast(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(v4) => {
@@ -191,7 +184,6 @@ pub fn is_public_unicast(address: IpAddr) -> bool {
 ///   find the rightmost untrusted hop, returning it only if it is a public unicast IP.
 ///   Missing, malformed, or proxy-only `X-Forwarded-For` headers return `None` so a proxy's
 ///   own address is never advertised as a node address.
-#[allow(dead_code)]
 pub fn p2p_source_ip(
     peer: IpAddr,
     headers: &HeaderMap,

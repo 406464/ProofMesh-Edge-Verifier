@@ -228,6 +228,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
     let environment = EdgeEnvironment {
         toolchain: TOOLCHAIN.into(),
         base_packs: vec![pack.public.clone()],
+        extension_packs: vec![],
     };
     let edge = EdgeConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -670,6 +671,7 @@ async fn every_forged_digest_is_caught() {
     let environment = EdgeEnvironment {
         toolchain: TOOLCHAIN.into(),
         base_packs: vec![rig.pack.public.clone()],
+        extension_packs: vec![],
     };
     let scheduler = Scheduler::new(
         rig.store.clone(),

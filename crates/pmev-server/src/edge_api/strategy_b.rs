@@ -1395,6 +1395,7 @@ mod tests {
             EdgeEnvironment {
                 toolchain: TOOLCHAIN.into(),
                 base_packs: vec![base_ref.clone(), ext_ref.clone()],
+                extension_packs: Vec::new(),
             },
         )]);
         assert_eq!(pack_index.refresh(&refresh_envs), 0);
@@ -1455,6 +1456,7 @@ mod tests {
         let environment = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: vec![base_ref.clone()],
+            extension_packs: Vec::new(),
         };
         let scheduler = Scheduler::new(
             store.clone(),
@@ -1722,6 +1724,7 @@ mod tests {
         let environment = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: vec![ext_ref.clone()],
+            extension_packs: Vec::new(),
         };
         assert_eq!(
             pack_index.refresh(&BTreeMap::from([(ENV_ID.to_owned(), environment.clone())])),
@@ -1747,6 +1750,7 @@ mod tests {
         let empty_base_env = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: Vec::new(),
+            extension_packs: Vec::new(),
         };
 
         // 1. Missing module -> DependencyUnavailable.
@@ -1857,6 +1861,7 @@ mod tests {
         let refresh_env = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: vec![ext_ref.clone()],
+            extension_packs: Vec::new(),
         };
         assert_eq!(
             pack_index.refresh(&BTreeMap::from([(ENV_ID.to_owned(), refresh_env)])),
@@ -1876,6 +1881,7 @@ mod tests {
         let env = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: Vec::new(),
+            extension_packs: Vec::new(),
         };
         let req = PlanRequest {
             store: &store,
@@ -1939,6 +1945,7 @@ mod tests {
                 EdgeEnvironment {
                     toolchain: TOOLCHAIN.into(),
                     base_packs: vec![ext_ref.clone()],
+                    extension_packs: Vec::new(),
                 },
             )])),
             0
@@ -1950,6 +1957,7 @@ mod tests {
         let env = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: Vec::new(),
+            extension_packs: Vec::new(),
         };
         let req = PlanRequest {
             store: &store,
@@ -2014,6 +2022,7 @@ mod tests {
                 EdgeEnvironment {
                     toolchain: TOOLCHAIN.into(),
                     base_packs: vec![ext_ref.clone()],
+                    extension_packs: Vec::new(),
                 },
             )])),
             0
@@ -2099,6 +2108,7 @@ mod tests {
                 EdgeEnvironment {
                     toolchain: TOOLCHAIN.into(),
                     base_packs: vec![ext_ref.clone()],
+                    extension_packs: Vec::new(),
                 },
             )])),
             0
@@ -2124,6 +2134,7 @@ mod tests {
         let env = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: Vec::new(),
+            extension_packs: Vec::new(),
         };
         let req = PlanRequest {
             store: &store,
@@ -2176,6 +2187,7 @@ mod tests {
         let environment = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: vec![base_ref],
+            extension_packs: Vec::new(),
         };
         let pack_index = make_pack_index(trust_store(&base_key, &ext_key));
         assert_eq!(

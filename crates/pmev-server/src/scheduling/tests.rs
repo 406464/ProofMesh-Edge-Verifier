@@ -38,6 +38,7 @@ fn environments() -> BTreeMap<String, EdgeEnvironment> {
             let environment = EdgeEnvironment {
                 toolchain: format!("leanprover/lean4:v4.{byte}.0"),
                 base_packs: vec![pack(byte, 3 << 30)],
+                extension_packs: vec![],
             };
             (id.to_owned(), environment)
         })

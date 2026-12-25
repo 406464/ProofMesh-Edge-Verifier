@@ -263,7 +263,11 @@ impl PackIndex {
         self.poll_trust_root();
         let mut failed = 0;
         for environment in environments.values() {
-            for pack in &environment.base_packs {
+            for pack in environment
+                .base_packs
+                .iter()
+                .chain(&environment.extension_packs)
+            {
                 if self.manifest(&pack.bao_root).is_some() {
                     continue;
                 }
@@ -562,6 +566,7 @@ mod tests {
         let environment = EdgeEnvironment {
             toolchain: TOOLCHAIN.into(),
             base_packs: vec![announced],
+            extension_packs: vec![],
         };
         BTreeMap::from([("env-v1".to_owned(), environment)])
     }

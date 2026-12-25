@@ -1,10 +1,6 @@
 //! Turns a claimed job into the message a node executes.
 
-// Wired into `edge_api::claim` during Lead merge.
-#[allow(dead_code)]
-#[path = "strategy_b.rs"]
-pub mod strategy_b;
-
+use super::strategy_b::ResolvedDependencies;
 use super::{EDGE_ATTEMPT, EDGE_EPOCH};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -17,7 +13,6 @@ use pmev_contract::pm_v1::{FailureClass, LeanPayload, DRAFT_CAPABILITY};
 use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
 use pmev_store::{ClaimedJob, WorkerProfile};
 use serde::Deserialize;
-use strategy_b::ResolvedDependencies;
 
 /// Smallest cap the protocol can express.
 pub const MIN_MEMORY_CAP_MB: u32 = 256;
@@ -32,6 +27,9 @@ pub struct EdgeEnvironment {
     pub toolchain: String,
     /// Packs that make up the base library. Nodes accept no others for this job.
     pub base_packs: Vec<PackRef>,
+    /// Optional signed community/project extension packs used by Strategy-B (D38).
+    #[serde(default)]
+    pub extension_packs: Vec<PackRef>,
 }
 
 /// Why a job cannot be handed out. Both end it, so it is not tried forever.
@@ -56,6 +54,7 @@ pub fn memory_cap_mb(profile: &WorkerProfile, free_ram_mb: u32) -> u32 {
 }
 
 /// `handle` stands for the request id, which nodes never see.
+#[allow(dead_code)]
 pub fn assemble(
     claimed: &ClaimedJob,
     handle: String,
@@ -75,12 +74,9 @@ pub fn assemble(
     )
 }
 
-/// Assemble a [`ClaimAssignment`] with an optional Strategy-B dependency plan
-/// resolved via [`strategy_b::plan_dependencies`].
-///
-/// When `payload.required_modules` is non-empty and `extra_plan` is `None`, the job
-/// is refused with `dependency_unavailable` so a missing import can never masquerade
-/// as a bad proof.
+/// Assemble and encode a [`ClaimAssignment`] with an optional Strategy-B dependency plan
+/// resolved via [`super::strategy_b::plan_dependencies`].
+#[allow(dead_code)]
 pub fn assemble_with_dependencies(
     claimed: &ClaimedJob,
     handle: String,
@@ -90,6 +86,35 @@ pub fn assemble_with_dependencies(
     memory_cap_mb: u32,
     extra_plan: Option<ResolvedDependencies>,
 ) -> Result<Vec<u8>, Refusal> {
+    build_assignment_with_dependencies(
+        claimed,
+        handle,
+        payload,
+        environment,
+        profile,
+        memory_cap_mb,
+        extra_plan,
+    )?
+    .encode()
+    .map_err(|_| Refusal::Fault("assignment_not_encodable".into()))
+}
+
+/// Build an unencoded [`ClaimAssignment`] with an optional Strategy-B dependency plan
+/// so callers may enrich `dependency_plan` (for example with D37 `p2p_peers`) prior to
+/// validation and wire encoding.
+///
+/// When `payload.required_modules` is non-empty and `extra_plan` is `None`, the job
+/// is refused with `dependency_unavailable` so a missing import can never masquerade
+/// as a bad proof.
+pub fn build_assignment_with_dependencies(
+    claimed: &ClaimedJob,
+    handle: String,
+    payload: &LeanPayload,
+    environment: &EdgeEnvironment,
+    profile: &WorkerProfile,
+    memory_cap_mb: u32,
+    extra_plan: Option<ResolvedDependencies>,
+) -> Result<ClaimAssignment, Refusal> {
     if !payload.required_modules.is_empty() && extra_plan.is_none() {
         // Project modules cannot be satisfied without a resolved Strategy-B plan.
         // Without them the compile would fail on an import and look like a bad proof.
@@ -110,7 +135,7 @@ pub fn assemble_with_dependencies(
     };
     let (job, lease) = (&claimed.job, &claimed.lease);
     let draft = job.request.capability == DRAFT_CAPABILITY;
-    ClaimAssignment {
+    Ok(ClaimAssignment {
         protocol_version: EDGE_PROTOCOL_VERSION,
         lease: EdgeLease {
             lease_id: lease.lease_id.clone(),
@@ -146,7 +171,5 @@ pub fn assemble_with_dependencies(
             target_constants: guarded.target_constants,
             frozen_type_check_snippet: Some(guarded.frozen_type_check_snippet),
         },
-    }
-    .encode()
-    .map_err(|_| Refusal::Fault("assignment_not_encodable".into()))
+    })
 }

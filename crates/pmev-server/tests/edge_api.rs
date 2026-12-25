@@ -134,6 +134,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     let environment = EdgeEnvironment {
         toolchain: TOOLCHAIN.into(),
         base_packs: vec![pack],
+        extension_packs: vec![],
     };
     let mut edge = EdgeConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
