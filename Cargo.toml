@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+pmev-contract = { path = "crates/pmev-contract" }
+pmev-store = { path = "crates/pmev-store" }
+pmev-cas = { path = "crates/pmev-cas" }
+pmev-sandbox = { path = "crates/pmev-sandbox" }
+pmev-scheduler = { path = "crates/pmev-scheduler" }
+pmev-arbiter = { path = "crates/pmev-arbiter" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

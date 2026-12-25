@@ -1,0 +1,7 @@
+/target
+/.local
+*.kproof
+*.olean
+*.db
+*.db-wal
+*.db-shm

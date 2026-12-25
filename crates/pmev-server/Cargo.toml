@@ -1,0 +1,14 @@
+[package]
+name = "pmev-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pmev-contract.workspace = true
+pmev-store.workspace = true
+pmev-cas.workspace = true
+pmev-scheduler.workspace = true
+pmev-arbiter.workspace = true
