@@ -146,16 +146,19 @@ impl Settler {
             }
             Outcome::Passed | Outcome::NotRun => return Ok(()),
         };
-        let Some(keys) = self.lanes.get(&item.lane_id) else {
-            return Err(StoreError::Invalid("lane is not configured"));
-        };
         let job = self
             .store
             .job(&item.lane_id, &item.lease.request_id)?
             .ok_or(StoreError::UnknownJob)?;
+        // DAG jobs (`lean4:dag-l2` and `lean4:dag-module`) are owned by `DagDriver`.
+        // `lean4:dag-module` must never be signed; `DagDriver` retires it via
+        // `store.conclude_dag_module`.
         if is_dag(&job.request) {
-            return Err(StoreError::Invalid("dag verdicts are not signed yet"));
+            return Ok(());
         }
+        let Some(keys) = self.lanes.get(&item.lane_id) else {
+            return Err(StoreError::Invalid("lane is not configured"));
+        };
         let mut lease = item.lease.execution_lease();
         if let Some(canonical) = &keys.canonical_worker {
             lease.worker_id =
@@ -294,16 +297,26 @@ mod tests {
             detail: "error: no".into(),
             confirmations: 1,
         };
-        reported_as("lean4:dag-module", &store, "module", failed.clone());
+        let fault = WorkerReport::OomExceededTier {
+            detail: "oom ceiling hit".into(),
+            next: pmev_store::ResourceDecision::Finish,
+            exclude_member: false,
+            state: "{}".into(),
+        };
+        reported_as("lean4:dag-module", &store, "module-failed", failed.clone());
+        reported_as("lean4:dag-module", &store, "module-fault", fault);
         reported(&store, "leaf", failed);
         let settler = Settler::new(store.clone(), dir.path(), &lanes(dir.path())).unwrap();
-        assert_eq!(settler.pass(), Ok(1));
+        // `lean4:dag-module` jobs are skipped cleanly without counting as settler errors.
+        assert_eq!(settler.pass(), Ok(0));
         // Internal DAG module jobs are hidden from `/v1/status` (D30) and never signed.
-        assert!(store.job_status("L1", "module").unwrap().is_none());
-        assert_ne!(
-            store.job("L1", "module").unwrap().unwrap().state,
-            InternalJobState::Completed
-        );
+        for id in ["module-failed", "module-fault"] {
+            assert!(store.job_status("L1", id).unwrap().is_none());
+            assert_eq!(
+                store.job("L1", id).unwrap().unwrap().state,
+                InternalJobState::VerifyingCentral
+            );
+        }
         assert!(store
             .job_status("L1", "leaf")
             .unwrap()
