@@ -122,6 +122,56 @@ fn leases_and_central_work_survive_a_restart() {
 }
 
 #[test]
+fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
+    let f = Fixture::new();
+    f.enqueue("done");
+    let done = f.run("a", T0);
+    f.submit(&done, kproof(), T0).unwrap();
+    f.settle(&done, Outcome::Passed, None, T0).unwrap();
+    let history = f.store.lease_history(LANE, "done").unwrap();
+    let status = f.store.job_status(LANE, "done").unwrap().unwrap();
+    assert!(status.view.signed.is_some());
+    for id in ["first", "second", "third"] {
+        f.enqueue(id);
+        f.submit(&f.run("a", T0), kproof(), T0).unwrap();
+    }
+    // The partial index is the only schema change from v1 to v2.
+    f.sql()
+        .execute_batch("DROP INDEX idx_leases_pending_verifications; PRAGMA user_version = 1;")
+        .unwrap();
+    let pending = f.store.pending_verifications(None, 10).unwrap();
+    assert_eq!(pending.len(), 3);
+
+    let f = f.reopen();
+    let version: i64 = f
+        .sql()
+        .query_row(
+            "SELECT user_version FROM pragma_user_version, pragma_index_list('job_leases')
+             WHERE name = 'idx_leases_pending_verifications' AND partial = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(f.store.lease_history(LANE, "done").unwrap(), history);
+    assert_eq!(f.store.job_status(LANE, "done").unwrap(), Some(status));
+
+    let mut after = None;
+    for expected in pending.chunks(2) {
+        let page = f.store.pending_verifications(after, 2).unwrap();
+        assert_eq!(page, expected);
+        for item in page {
+            f.settle(&item.lease, Outcome::Passed, None, T0 + TTL)
+                .unwrap();
+        }
+        after = Some(expected.last().unwrap().lease.lease_id.as_str());
+    }
+    let f = f.reopen();
+    assert!(f.store.pending_verifications(None, 10).unwrap().is_empty());
+    f.store.integrity_check().unwrap();
+}
+
+#[test]
 fn damaged_or_missing_payloads_are_detected_and_repaired() {
     let f = Fixture::new();
     f.enqueue("r");
@@ -295,7 +345,7 @@ fn refuses_shared_foreign_and_newer_databases() {
         open(dir.path()),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 1
+            supported: 2
         })
     );
 
