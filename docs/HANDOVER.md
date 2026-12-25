@@ -4,7 +4,7 @@
 
 计划书的主要模块大多已写出并各自测过，但 M0 到 M7 没有一个整体验收通过。不能用于生产，不能切流。各里程碑的差距和未达标的指标见 [STATUS.md](STATUS.md)。
 
-签发 passed 的规则比计划书严格：sieve 与官方 Lean 内核都接受、题面锁通过、守卫通过，且四者针对同一份字节（D16、D18）。任何一步得不出结论都不签 passed。
+签发 passed 的规则严格收敛于中心：必须通过守卫、中心沙箱题面编译与题面锁、官方 Lean 4.36.0 内核重放（`kproof-replay`），且均针对同一份字节；若配置了独立第二内核（如 `sieve`），则仍要求双内核共同接受（D16、D18、D46）。任何必选步骤得不出结论都不签 passed。
 
 ## 2. 最终验证结果
 
@@ -34,6 +34,9 @@
     - **Linux 完整 Mathlib v4.36.0 实机验证（Mathlib commit `fc4f59e5`，9,117 个官方预编译 `.olean`，7.2 GB）**：
       - `pmev-arbiter --release --lib mathlib`（`submissions_on_mathlib_are_signed`，Linux ext4）：**1/1 通过（162.21 秒）**——基座核验 7.17 秒；`p1.lean`（`dickson_char_sum_exact`，59 声明，208,658 B）：守卫 2.48 ms、边缘编译 8.51 s、中心题面编译 1.71 s、题面锁 5.11 ms、`sieve` 预热 34.22 s / 热态 p50 **76.2 ms**（p95 88.0 / max 106.7 ms）、`replay` 预热 24.93 s / 热态 p50 **285.1 ms**（p95 295.1 / max 296.3 ms）→ 签出 `Passed`；`p11.lean`（`companionMat_apply_ite`，6 声明，12,958 B）：守卫 0.23 ms、边缘编译 2.34 s、中心题面编译 1.26 s、题面锁 1.60 ms、`sieve` 预热 32.14 s / 热态 p50 **14.2 ms**（p95 14.6 / max 16.7 ms）、`replay` 预热 11.43 s / 热态 p50 **25.2 ms**（p95 30.0 / max 31.4 ms）→ 签出 `Passed`。
       - `pmev-server --release --lib statement_compiler::tests::mathlib`（`statements_on_mathlib_fit_the_default_limits`，非 root `Ubuntu` cgroup v2 `Delegate=yes` + Landlock ABI 3 真实沙箱）：**1/1 通过（171.39 秒）**——基座核验 13.7 s（已缓存）；`p1` 冷态 `lean` **3.7 s**（峰值 **310 MiB** / 4096 MiB）、`kproof-export` **253.5 ms**（峰值 52 MiB），热态 `lean` **2.4–2.7 s**（峰值 **217–218 MiB**）、`kproof-export` **54.0–60.1 ms**（峰值 17–20 MiB）、缓存命中 **7.5–15.3 µs**；`p11` 冷态 `lean` **1.6 s**（峰值 **183 MiB**）、`kproof-export` **48.6 ms**（峰值 14 MiB），热态 `lean` **1.2–1.5 s**（峰值 **183–200 MiB**）、`kproof-export` **40.8–53.0 ms**（峰值 14 MiB）、缓存命中 **3.9–5.5 µs**。
+  - **D46 官方单内核模式（路线 A，不含 `sieve`）验证（2026-12-26）**：
+    - 门禁：`cargo fmt --check`、`xtask check-layers`、三套 `clippy -D warnings` 全部 0 警告通过；`crates/pmev-arbiter/mutations.sh` **7/7** 安全变异全捕获；全仓隔离网络测试 **945+3=948/948** 通过（`pmev-cas --features p2p,publisher` **115+1**、`pmev-worker --features p2p` **144**）。
+    - 无 `PMEV_SIEVE` 实机验证：`pmev-arbiter::real_kernels::official_only_locks_accepts_control_and_rejects_counterexamples`（6.64 秒，确认官方 Lean 4.36.0 `kproof-replay` 放行对照并拒绝 `issue446`/D27/`forged_nat_add`/弱证）与非 root `Ubuntu` 沙箱 `pmev-server --test full_chain real_worker_real_lean_real_server_official_only`（21.43 秒，真实 server+worker+Lean 4.36.0+`kproof-export`+`kproof-replay` 签发 `Passed` 并拒绝错题重放）均通过。
   - **此轮仍未复跑**：完整 Mathlib 真实 `server + worker` 跨进程全链路（`full_chain` 仍仅在 Init 小题实测）、Windows 原生 `rustc`/`cargo` 与 AppContainer 沙箱用例。
 - 在 WSL2 的共用网络里，`pmev-server` 的测试会失败，`a_vanished_poll_does_not_hold_a_job` 尤其频繁（6 轮中 5 轮）。独立网络里没有出现，推测是 WSL 的回环转发没有及时传递断开，根因没有证实。请按 [SERVER.md](SERVER.md) 的命令在独立网络里跑，并在原生 Linux 上复核这一项。
 - 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。上述 `dev` 迭代已于 Linux 实机复跑 `pmev-arbiter`（`real_kernels`、`statement_lock`、`dag_closure`、`mathlib`）、`pmev-sandbox`（`linux_sandbox` 含真实 Lean）、`pmev-worker`（`kproof_exporter`、`lean_engine`、`preload`、`release_e2e`）、`pmev-server`（`statement_compiler` 含完整 Mathlib、`full_chain` Init 小题）；较早的 Windows 侧与压测结果见各专题文档。
@@ -82,8 +85,8 @@
 **上线前必须解决**
 
 - ~~信任根轮转没有接线~~（已在 `dev` 闭环，见 D44：共享 `TrustRootLedger`、心跳通告最低版本与轮转 URL、worker 有界逐级验签与防扣留 fail-closed）。
-- sieve 没有合适的版本（D15、D18）。
-- 官方内核 C++ 部分的跨请求全局缓存没有审计（D34）。
+- 官方内核 C++ 部分的跨请求全局缓存没有审计（D34；D46 官方单内核模式下依赖 `proofs_per_process` 定期轮换重启缓解，但仍须在全量切流前完成 C++ 侧缓存审计）。
+- （若需恢复异构双内核纵深防御）sieve 尚缺同时加载完整 Mathlib v4.36.0 且含全部健全性修复的版本（D15、D18），或为 `leck` 补齐 `.kproof` 读取接口；按 D46 已支持先以官方单内核模式启动运行与影子双跑。
 
 **残余风险**
 

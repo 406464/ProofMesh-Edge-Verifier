@@ -412,3 +412,13 @@ read-kernel 在 Mathlib 基座（11,125 个模块）上的实测，只跑一轮�
    - `pmev-server` 新增 `dag_driver.rs`：`SandboxDagCompiler`（命名模块按 `-R <src> <src>/<rel_base>.lean` 编译并以真实模块名导出 `.kproof`，避免多定义模块在 `_private._stdin.0.*` 名称碰撞；`CompileError::Shutdown` 与可重试 `Inconclusive` 与决定性拒绝严格分流）、`ArbiterDagClosureReviewer`（接入 `dag_closure::{assemble, merge}`、`Frozen::from_kproofs` 仅读中心原始定义 `.kproof`、强制 256 MiB 闭包上限与双内核空 `assumed` 标准公理核验）、以及崩溃安全的 `DagDriver`（写盘顺序严格遵循 `artifacts -> seal -> save_dag -> conclude_dag_module`，支持 D29 首模块启动计时、基于 `Store::open_dags_after` 的游标分页防 64+ 在途 DAG 饿死，并由 `signer.persist` 落盘收据侧车文件）。
    - **D33 / D40 / D41 防伪造与防单节点 DoS 加固**：`DagDriver` 对 `lean4:dag-module` 提交的 `.kproof` 先执行 `store.begin_verification` 计数；区分中心权威源码守卫拒绝（`SourceGuardRejected`，可直接判拒）与边缘证书双内核拒绝/非法证书/超 256 MiB/无结论（`Rejected`、`InvalidCertificate`、`ResourceLimit`、`Inconclusive`）——单名不可信成员提交伪造或膨胀 `.kproof` 绝不终结整棵 DAG，而是按 `reject_evidence` / `dispute_evidence` 排除或退避并重排给其他成员；须由中心成员或第二名不同成员独立确认（且配置中心可运行机器时经 `reject_evidence_for_center` 交中心节点终裁）。
    - `edge_api/settle.rs` 的 `Settler` 明确跳过 `lean4:dag-module`，确保内部模块作业绝不由通用结算器签发收据。DAG 通道整体仍保持默认关闭（`app.rs` 启用入口与 `assign.rs` 的 `DispatchBundle` 下发接线留待真实多模块联调阶段收口）。
+
+## D46 官方内核单内核模式与可插拔第二内核（修订 D18）
+
+按用户明确决定（路线 A）：由于固定版 `sieve`（`07954486`）存在已知的 `issue446` 缺口而上游新版暂拒加载完整 Mathlib v4.36.0（D15、D18），同时 `leck` v0.5.7 尚不读取 `.kproof` 文件（D16），系统支持**先不上 `sieve`，以官方 Lean 4.36.0 `kproof-replay` 作为唯一必选内核运行**，并将第二独立内核保留为可插拔可选组件（后续无论 `sieve` 修复 Mathlib 4.36.0 加载，还是接入支持 `.kproof` 的 `leck` 适配器，均可无感挂载）：
+
+1. **不可绕过的必选门禁不变**：正式任务签发 `Passed` 仍强制要求**文本守卫（`guard_v2`）+ 中心沙箱题面编译（`CenterCompiler`）+ 题面锁（`statement_lock::Frozen`，冻结）+ 官方 Lean 4.36.0 内核逐声明重放（`ReplayPool` / `kproof-replay`，含启动前 7 项反例自检与 `ALLOWED_AXIOMS` 校验）**，针对完全同一份锁定字节；`central.json` 不允许省略 `lean`、`native`、`exporter`、`library`、`replay` 或 `preload` 中的任意一项。
+2. **第二内核按配置可选**：`central.json` 中 `sieve` 字段改为可选（省略或 `null` 即进入官方单内核模式；`xtask gen-config central` 同步将 `--sieve` 设为可选）。
+   - 配置了 `sieve` 时，`FinalReviewer`、`CentralReview` 与 `ArbiterDagClosureReviewer` 保持原有双内核规则（D18/D22/D25 全部不变，任一方分歧即保存样本告警、不签 `Passed`）。
+   - 未配置 `sieve` 时，中心不启动 `KernelPool`（省去约 8–10 GiB Mathlib 常驻内存），并在启动日志打印显式告警提示运行于 D46 官方单内核模式；官方内核的 `ProofRejected`/`NotAllowed` 拒绝仍维持 D33/D41 双成员/中心节点确认约束，不得因单名不可信成员提交而误签 `proof_rejected`。
+3. **D34 风险约束与缓解**：在单内核模式下失去异构第二内核的纵深防御，官方 Lean 4.36.0 C++ 侧跨请求全局缓存尚未审计（D34）仍是已知风险。作为工程缓解，`CentralEnvironment::check` 将 `resources.proofs_per_process` 硬限在 `1..=10_000`（默认 `100`，正式切流前可按吞吐下调并配多进程轮换重启），确保每个 `kproof-replay` 进程定期销毁重建并重跑 7 项反例自检。
