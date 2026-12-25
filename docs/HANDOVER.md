@@ -19,6 +19,10 @@
 | WSL2：`pmev-server` 放进独立网络命名空间 | 连跑 5 轮全过 |
 
 - 整仓测试之后只改过 `crates/pmev-server/tests/edge_api.rs` 的一处过期断言（413 改为 400），随后两个平台都重跑了 `pmev-server`。
+- **`dev` 迭代补充验证（2026-12-25 深夜，WSL2 `StrataUbuntu` 独立网络命名空间）**：合入 D44（O1 信任根自动轮转、O3/O4.4 进程级内存预算与父 cgroup、真实 `CenterCanaryChecker` 接入、Finding P 复核公平性、`xtask gen-config`、Windows 安装脚本、DAG-L2 D39 门禁、D38 存储层模块索引）并经独立安全复审修复 2 High / 5 Medium / 2 Low 后：
+  - `cargo fmt --check`、`xtask check-layers`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 及 `pmev-cas --features publisher` clippy 全部通过（0 警告）。
+  - `cargo test --locked --workspace`（独立 `unshare -Urn` 网络命名空间，跳过因 root / 无用户 systemd D-Bus 不可测的 3 项）：**897 过，0 失败，50 忽略，3 跳过**；`pmev-cas --features publisher`：**94 过，0 失败，2 忽略，1 跳过**；`pmev-server --test edge_api` 38 项在独立网络命名空间连跑 20/20 全过（760/760）。
+  - Windows PowerShell 5.1：`deploy/scripts/install_home_worker.ps1` 语法解析 0 错误，隔离 `$env:LOCALAPPDATA` 端到端安装/升级配置合并/门限校验/卸载清理全部通过。Windows 原生 `rustc`/`cargo` 与需真实 Lean/Mathlib 的忽略用例未在此轮复跑。
 - 在 WSL2 的共用网络里，`pmev-server` 的测试会失败，`a_vanished_poll_does_not_hold_a_job` 尤其频繁（6 轮中 5 轮）。独立网络里没有出现，推测是 WSL 的回环转发没有及时传递断开，根因没有证实。请按 [SERVER.md](SERVER.md) 的命令在独立网络里跑，并在原生 Linux 上复核这一项。
 - 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。除上面的全链路外，最终代码上没有逐项重跑，较早的结果见各专题文档。
 - 两道 Mathlib 题签出 passed、Linux 上的全链路和各项性能数据来自模块负责人的报告，lead 没有复跑。
@@ -65,7 +69,7 @@
 
 **上线前必须解决**
 
-- 信任根轮转没有接线：签名密钥泄露后，节点不会自动撤销，只能人工替换信任根文件（D42）。
+- ~~信任根轮转没有接线~~（已在 `dev` 闭环，见 D44：共享 `TrustRootLedger`、心跳通告最低版本与轮转 URL、worker 有界逐级验签与防扣留 fail-closed）。
 - sieve 没有合适的版本（D15、D18）。
 - 官方内核 C++ 部分的跨请求全局缓存没有审计（D34）。
 
@@ -76,25 +80,25 @@
 - 首份被两个内核拒绝的记录只存在内存里。server 在两份拒绝之间重启时，要多用一名成员才能定案；若任务已限定中心节点，该中心成员会被排除，没有第二个中心成员就要等到 24 小时期限。后一种情形没有用例。
 - 证明超出解析上限（例如 20 万个常量）时，成员会被排除在该任务之外，任务最终以 infra_fault 结束。不会因此签 `proof_rejected`。
 - 上行长期低于 128 KiB/s 的节点可能传不完大证书。
-- 慢证书可以占住复核线程，只造成拖延，不丢结果（推断，未修）。
-- 回环测试偶发失败：`edge_api` 整套在最后一次修复前连跑 20 次失败 3 次，其中 2 次原因不明；`pmev-dev` 上测试端口可能与 Windows 程序相撞，只有自升级器的测试加了自检。
+- ~~慢证书可以占住复核线程~~（已在 `dev` 修复 Finding P：按成员轮询与多线程单成员并发上限，见 D44）。
+- 回环测试在 WSL2 共用网络偶发失败；在独立网络命名空间中 `edge_api` 已 20/20 全过（760/760），原生 Linux 与 `pmev-dev` 仍需复核；`pmev-dev` 上测试端口可能与 Windows 程序相撞，只有自升级器的测试加了自检。
 - 只有一个中心成员时，它自己的证书一旦被拒就会被排除，任务要等到 24 小时期限才结束。
 - 建表语句直接改过而版本号仍是 v1，旧的开发库须删除重建。
-- `environments.json` 与 `central.json` 只能手写，没有生成工具。
+- ~~`environments.json` 与 `central.json` 只能手写~~（`dev` 已补齐 `xtask gen-config`）。
 - 中心编译 Mathlib 题面实测峰值 3,068 MiB，默认上限 4 GiB 只剩约 1 GiB；上限还受空闲内存 60% 约束，空闲低于约 5 GiB 时会编译失败。
 - 中心要常驻两个加载了 Mathlib 的内核，两者同时常驻的内存没有测过。单独测时各自在 10 GiB 上限内。
 - 题面锁的内存随文件增长，靠上传大小上限控制（D42）。
-- Linux 沙箱库不限制并发任务的合计内存；worker 有预留机制，默认只开 1 个槽。
+- ~~Linux 沙箱库不限制并发任务的合计内存~~（`dev` 已在 `pmev-sandbox` 补齐进程级 `MemoryBudget` 与 `pmev-jobs` 父 cgroup，见 D44；16 GB 机器 50 GB 毒单仍待原生硬件实测）。
 - 没有设置 `PM_VERIFY_EDGE_PACK_TRUST_ROOT` 时，中心不核实节点声明的缓存，派单会受虚报影响。
 - 恶意程序可能在 Windows 沙箱留下非管理员删不掉的目录（推断，未测）。
 
 **缺的功能**
 
-- 金丝雀没有启用：`app.rs` 没有注入 `EdgeHooks.checkers`，真实部署不会下发金丝雀，指标 `pmev_canary_checker_attached` 为 0。引擎本身只用假检查器测过，草稿任务不做金丝雀。
+- 金丝雀检查器 `CenterCanaryChecker` 已在 `dev` 接入 `app.rs` 与 `central_setup.rs`（`pmev_canary_checker_attached=1`），但尚未使用真实 Lean 进程做端到端复验，且草稿任务仍不做金丝雀。
 - 带 `required_modules` 的任务一律答 `dependency_unavailable`，因为中心没有社区模块的数据来源；`module-build` 不派给边缘。
-- Windows 没有安装脚本。
-- P2P 已写完但没有接入 worker；策略 B 的模块索引没有做（D38）。
-- DAG 通道的中心编译、产物下发、闭包终审接入和自动驱动没有做。存储层拒绝 `lean4:dag-module` 的任何签名终态，也没有取消这类任务的调用，启用前两者都要补。
+- ~~Windows 没有安装脚本~~（`dev` 已补齐 `deploy/scripts/install_home_worker.ps1`）。
+- P2P 已写完但没有接入 worker；策略 B 已在 `pmev-store` 补齐带签名清单校验的模块索引（D38），但尚未接入 server 的 `fetch_policy` 派发与离线采样工具。
+- DAG 通道的中心编译、产物下发、闭包终审接入和自动驱动没有做（`dev` 已补齐存储层 `conclude_dag_module`、`complete_dag_passed`、对 Host 隐藏 `lean4:dag-module` 及空 `assumed` 门禁，见 D39、D44）。
 
 ## 7. 建议的接手顺序
 

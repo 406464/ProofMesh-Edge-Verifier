@@ -374,3 +374,23 @@ read-kernel 在 Mathlib 基座（11,125 个模块）上的实测，只跑一轮�
 2. 防护不因此缺失：内存硬顶由 cgroup 或 JobObject 强制执行，增速规则只是让失控进程早一点被杀；写盘上限、超时和 Linux 的内存压力检查照旧。
 3. 触到硬顶按 resource_limit 上报，走正常升档。增速规则则被调度归为“各档都会失败”，误杀的后果更重。
 4. 计划书第 584 行的流程图本身要求“增速过快且压缩差”两个条件同时成立，单看增速并不充分。
+
+## D44 O1 信任根自动轮转、O3 进程级内存预算、金丝雀检查器与公平性加固（dev 迭代）
+
+在 `dev` 分支上闭环了 D42 第 2 条与两份审查报告中的多项核心工程缺口，未改动任何已冻结文件：
+
+1. **O1 信任根轮转与防扣留**：
+   - `pmev-cas` 新增共享的 `TrustRootLedger`（`crates/pmev-cas/src/packfile/ledger.rs`），提供原子落盘、拒跟符号链接、拒回退与跳号校验；`pmev-server` 的 `PackIndex` 与 `pmev-worker` 的 `LeanEngine` 统一复用该账本，避免双份实现漂移。
+   - 边缘心跳协议向后兼容扩展 `HeartbeatRequest.trust_root_version` 与 `HeartbeatResponse.{min_trust_root_version, trust_root_base_url}`，严格校验 URL 禁止携带 `?query` 与 `#fragment`。
+   - 中心要求更高版本时，worker 通过 `HttpFetcher::rotate_ledger`（单次有界 64 步，支持关机即时取消，且 I/O 在锁外执行不阻塞正在进行的取包）逐版本验签推进；若文档缺失、被扣留或验签失败，worker fail-closed 暂停领单直到达到中心要求版本。
+2. **O3 / O4.4 进程级并发内存预算与父 cgroup**：
+   - `pmev-sandbox` 新增进程级 `process_memory_budget()` 与 RAII `MemoryBudget`，统一协调沙箱、中心编译与金丝雀检查器的并发内存上限；Linux 侧补齐 `pmev-jobs` 父 cgroup（`memory.max = 总内存 / 2`）并修复已在 `pmev-supervisor` 时的残留 job 清理。
+3. **金丝雀真实检查器接入（`CenterCanaryChecker`）**：
+   - `pmev-server` 新增 `CenterCanaryChecker` 并经 `CanaryDesk::attach` 随中心环境动态挂载（指标 `pmev_canary_checker_attached` 置为 1）。
+   - 为避免把环境、导入或资源错误误判为“必败金丝雀”进而错误隔离诚实节点，`CenterCanaryChecker` 在含 `required_modules`、守卫报错、非 `Exited(1)`、导入失败或资源/内部限制触发时一律返回 `Inconclusive`；通过路径亦要求存在自检标记且无 `sorry` 告警。
+4. **中心复核成员公平性（控制面审查 Finding P）**：
+   - `central_review` 对每个环境按 `member_id` 轮询调度，在多线程且多成员等待时施加单成员并发上限，同时为单成员单轮队列设置合理上界，防止单成员慢证书饿死其他成员，也不因前置不可审项（如 `lean4:dag-module`）阻塞同成员后续有效叶子任务。
+5. **DAG-L2 D39 存储/调度门禁与 D38 策略 B 模块索引**：
+   - `Store::complete` 拒绝 `lean4:dag-module` 并拒绝普通路径对 `lean4:dag-l2` 签 `Passed`；新增幂等 `Store::conclude_dag_module` 与受控 `Store::complete_dag_passed`；`job_status` 与 `lane_stats` 向 Host 隐藏 `lean4:dag-module`（D30）；`dag_l2` 要求 `Certificate.assumed` 为空并支持根闭包直接结案。
+   - `pmev-store/src/module_repo.rs` 补齐对照已签名 `.ltoc` 清单逐文件哈希校验的模块索引批量导入与查询接口（D38 存储层完成，server `fetch_policy` 接线留待后续）。
+   - 运维工具补齐 `xtask gen-config`（生成/合并 `environments.json` 与 `central.json`）及 Windows PowerShell 5.1 家用节点安装脚本 `deploy/scripts/install_home_worker.ps1`。
