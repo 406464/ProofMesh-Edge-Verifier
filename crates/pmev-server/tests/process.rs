@@ -3,68 +3,14 @@
 mod common;
 
 use common::*;
-use std::io::{BufRead, BufReader, Read};
-use std::net::SocketAddr;
-use std::process::{Child, ChildStderr, Command, Stdio};
-
-struct Process {
-    child: Child,
-    log: BufReader<ChildStderr>,
-    text: String,
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Process {
-    fn start(vars: &Vars) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pmev-server"))
-            .envs(vars)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let log = BufReader::new(child.stderr.take().unwrap());
-        Self {
-            child,
-            log,
-            text: String::new(),
-        }
-    }
-
-    /// Address of a listener, from the log.
-    fn address(&mut self, listener: &str) -> SocketAddr {
-        loop {
-            let mut line = String::new();
-            assert_ne!(
-                self.log.read_line(&mut line).unwrap(),
-                0,
-                "exited: {}",
-                self.text
-            );
-            self.text += &line;
-            if line.contains(&format!("listener=\"{listener}\"")) {
-                let address = line.split("address=").nth(1).unwrap();
-                return address.trim().parse().unwrap();
-            }
-        }
-    }
-
-    fn rest(&mut self) -> String {
-        self.log.read_to_string(&mut self.text).unwrap();
-        assert!(SECRETS.iter().all(|secret| !self.text.contains(secret)));
-        self.text.clone()
-    }
-}
+#[cfg(unix)]
+use std::process::Command;
 
 #[tokio::test]
 async fn accepted_jobs_survive_a_killed_process() {
     let dir = tempfile::tempdir().unwrap();
     let vars = vars(dir.path());
-    let mut process = Process::start(&vars);
+    let mut process = Process::server(&vars);
     let host = Host::new(process.address("L1"), SUBMIT);
     assert_eq!(
         host.enqueue(&payload("req-1")).await.1["status"],
@@ -74,7 +20,7 @@ async fn accepted_jobs_survive_a_killed_process() {
     process.child.wait().unwrap();
     process.rest();
 
-    let mut process = Process::start(&vars);
+    let process = Process::server(&vars);
     let host = Host::new(process.address("L1"), SUBMIT);
     let (status, view) = host.status("req-1").await;
     assert_eq!(
@@ -88,6 +34,7 @@ async fn accepted_jobs_survive_a_killed_process() {
 
     #[cfg(unix)]
     {
+        let mut process = process;
         let pid = process.child.id().to_string();
         assert!(Command::new("kill")
             .args(["-TERM", &pid])
@@ -113,7 +60,7 @@ fn bad_configuration_stops_the_start_without_quoting_secrets() {
     ] {
         let mut vars = vars(dir.path());
         vars.insert(name.into(), value.into());
-        let mut process = Process::start(&vars);
+        let mut process = Process::server(&vars);
         assert!(!process.child.wait().unwrap().success(), "{name}");
         let log = process.rest();
         assert!(log.contains("pmev-server stopped error="), "{log}");
@@ -121,12 +68,56 @@ fn bad_configuration_stops_the_start_without_quoting_secrets() {
     }
 }
 
+/// Page damage that only shows when the page is read: nothing may be ended, and the
+/// process must stay up and say so (D33).
+#[tokio::test]
+async fn a_damaged_database_stops_all_work_but_not_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let vars = vars(dir.path());
+    let running = Running::start(config(&vars)).await;
+    let host = running.host("L1");
+    register(running.store(), "edge-1");
+    assert_eq!(host.enqueue(&payload("req-1")).await.0, 200);
+    running.stop().await;
+
+    let path = dir.path().join("store").join("pmev.sqlite3");
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let (root, size): (i64, i64) = database
+        .query_row(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+             FROM sqlite_schema WHERE type = 'table' AND name = 'workers'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    database.close().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let start = ((root - 1) * size) as usize;
+    bytes[start..start + size as usize].fill(0xff);
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut process = Process::server(&vars);
+    let host = Host::new(process.address("L1"), SUBMIT);
+    let admin = Host::new(process.address("admin"), ADMIN);
+    // Reads the damaged table.
+    assert_eq!(host.get("/v1/stats").await.0, 503);
+    assert_eq!(host.status("req-1").await.0, 503);
+    assert_eq!(host.enqueue(&payload("req-2")).await.0, 503);
+    assert_eq!(host.get("/healthz").await.0, 503);
+    let (status, text) = admin.get("/metrics").await;
+    assert_eq!(status, 200);
+    assert!(text.contains("\npmev_database_damaged 1\n"), "{text}");
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    assert!(process.child.try_wait().unwrap().is_none());
+    assert_eq!(process.log().matches("database is damaged").count(), 1);
+}
+
 #[test]
 fn a_second_server_cannot_open_the_same_state() {
     let dir = tempfile::tempdir().unwrap();
-    let mut first = Process::start(&vars(dir.path()));
+    let first = Process::server(&vars(dir.path()));
     first.address("L1");
-    let mut second = Process::start(&vars(dir.path()));
+    let mut second = Process::server(&vars(dir.path()));
     assert!(!second.child.wait().unwrap().success());
     assert!(second.rest().contains("store: "));
 }

@@ -359,6 +359,27 @@ fn accepts_signed_release_for_this_target() {
     available(updater.check());
 }
 
+/// 核对 `xtask release` 的真实产物。`PMEV_RELEASE_E2E` 目录里要有 `root.json`（embed 的输出）、
+/// `feed.json` 和各目标的制品（文件名为目标名）。
+#[test]
+#[ignore = "needs PMEV_RELEASE_E2E with files made by the release tool"]
+fn release_tool_output_is_accepted() {
+    let dir = PathBuf::from(std::env::var_os("PMEV_RELEASE_E2E").unwrap());
+    let mut lab = Lab::new();
+    lab.root = fs::read_to_string(dir.join("root.json")).unwrap();
+    lab.running = "0.0.1";
+    lab.server
+        .put("/feed", fs::read(dir.join("feed.json")).unwrap());
+    for target in ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"] {
+        let mut updater = lab.updater();
+        updater.config.target = target.into();
+        let release = available(updater.check());
+        let artifact = fs::read(dir.join(target)).unwrap();
+        assert_eq!(release.size, artifact.len() as u64);
+        assert_eq!(release.sha256, Sha256::digest(&artifact)[..]);
+    }
+}
+
 #[test]
 fn rejects_bad_signatures() {
     let lab = Lab::new();

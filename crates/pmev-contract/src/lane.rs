@@ -9,6 +9,10 @@ pub enum LeanLane {
     BuildL1,
     BuildL2,
     Certificate,
+    /// A whole module graph. Enters only through `/v1/enqueue-dag`.
+    DagL2,
+    /// One module of a graph. Created by the server, never by a client.
+    DagModule,
 }
 
 impl LeanLane {
@@ -19,6 +23,8 @@ impl LeanLane {
             "lean4:axioms" => Some(Self::Axioms),
             "lean4:l2" => Some(Self::L2),
             "lean4:certificate" => Some(Self::Certificate),
+            "lean4:dag-l2" => Some(Self::DagL2),
+            "lean4:dag-module" => Some(Self::DagModule),
             "lean4:module-build" => match environment.rsplit_once(':') {
                 Some((base, "build-l1")) if !base.is_empty() => Some(Self::BuildL1),
                 Some((base, "build-l2")) if !base.is_empty() => Some(Self::BuildL2),
@@ -37,6 +43,8 @@ impl LeanLane {
             Self::BuildL1 => "BUILD_L1",
             Self::BuildL2 => "BUILD_L2",
             Self::Certificate => "CERTIFICATE",
+            Self::DagL2 => "DAG_L2",
+            Self::DagModule => "DAG_MODULE",
         }
     }
 
@@ -52,6 +60,12 @@ impl LeanLane {
         matches!(self, Self::BuildL1 | Self::BuildL2)
     }
 
+    /// These are known here so that stored jobs validate. The Host-facing lanes and
+    /// `/v1/enqueue-lean` must refuse them.
+    pub fn is_dag(self) -> bool {
+        matches!(self, Self::DagL2 | Self::DagModule)
+    }
+
     /// A build only references a deployed module. Proof targets come from
     /// the frozen signature and never from a command or executable argument.
     pub fn valid_target(self, target: Option<&str>, signatures: &[String]) -> bool {
@@ -63,6 +77,10 @@ impl LeanLane {
         };
         if self.is_build() {
             return signatures.is_empty();
+        }
+        if self.is_dag() {
+            // The target is a module; the theorems have names of their own.
+            return !signatures.is_empty();
         }
         let [signature] = signatures else {
             return false;
@@ -153,5 +171,28 @@ mod tests {
         );
         assert!(L1Draft.valid_target(None, &["theorem goal : True".into()]));
         assert!(!L1Draft.valid_target(None, &[]));
+    }
+
+    #[test]
+    fn dag_targets_name_a_module() {
+        for (capability, lane, name) in [
+            ("lean4:dag-l2", DagL2, "DAG_L2"),
+            ("lean4:dag-module", DagModule, "DAG_MODULE"),
+        ] {
+            assert_eq!(
+                super::LeanLane::from_scope(capability, "lean436"),
+                Some(lane)
+            );
+            assert_eq!(lane.name(), name);
+            assert!(lane.is_dag() && !lane.is_l1_family() && !lane.is_draft() && !lane.is_build());
+            let signature = ["theorem Big.main : True".into()];
+            assert!(lane.valid_target(Some("Big.Root"), &signature));
+            assert!(!lane.valid_target(None, &signature));
+            assert!(!lane.valid_target(Some("../Root"), &signature));
+            assert!(!lane.valid_target(Some("Big.Root"), &[]));
+        }
+        assert!([L1, L1Draft, Axioms, L2, BuildL1, BuildL2, Certificate]
+            .iter()
+            .all(|lane| !lane.is_dag()));
     }
 }

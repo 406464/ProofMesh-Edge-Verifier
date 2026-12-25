@@ -857,14 +857,14 @@ impl InitReport {
 
     fn parse(bytes: &[u8]) -> Option<Self> {
         let mut report = Self::default();
-        let records = bytes.chunks_exact(32);
-        if !records.remainder().is_empty() {
+        let (records, rest) = bytes.as_chunks::<32>();
+        if !rest.is_empty() {
             return None;
         }
         for record in records {
             let mut words = [0i64; 4];
-            for (word, raw) in words.iter_mut().zip(record.chunks_exact(8)) {
-                *word = i64::from_ne_bytes(raw.try_into().ok()?);
+            for (word, raw) in words.iter_mut().zip(record.as_chunks::<8>().0) {
+                *word = i64::from_ne_bytes(*raw);
             }
             let [kind, a, b, c] = words;
             match kind {

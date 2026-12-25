@@ -1,15 +1,15 @@
 //! Matches waiting long polls with jobs.
 //!
 //! One task does all claiming, so a new job does not make every waiting node query the
-//! database. After a wake-up, nodes of the same class are tried only until a few of
-//! them found nothing. The others go first the next time.
+//! database. The scheduler says who gets what; the store has the last word.
 
 use super::canary::CanaryDesk;
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::now_ms;
+use crate::scheduling::{Pick, Scheduler, Seeker};
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
-use pmev_store::{ClaimFilter, ClaimedJob, Store, StoreError};
-use std::collections::{HashMap, VecDeque};
+use pmev_store::{ClaimFilter, ClaimedJob, Postponed, Store, StoreError};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -17,34 +17,21 @@ use tokio::time::Instant;
 
 /// Jobs become eligible again as time passes, without any notification.
 const TICK: Duration = Duration::from_secs(1);
-/// A job may be barred to some members, so one miss does not speak for a class.
-const MISSES_PER_CLASS: u32 = 4;
-const CANDIDATES: u32 = 64;
+/// Plans per pass. Another one helps when a pick was refused or left for a canary.
+const ROUNDS: usize = 3;
 
 /// What a waiting node can take.
 #[derive(Debug, Clone)]
 pub struct Demand {
     pub worker_id: String,
-    /// From the configuration, never claimed by the node.
+    /// A machine of the center itself, by configuration. Not the role at the Host.
     pub trusted: bool,
     /// One per lane, most urgent lane first.
     pub filters: Vec<ClaimFilter>,
     pub memory_cap_mb: u32,
-}
-
-impl Demand {
-    fn class(&self) -> String {
-        let mut class = format!("{}", self.memory_cap_mb / 2_048);
-        for filter in &self.filters {
-            class.push('|');
-            class.push_str(&filter.lane_id);
-            for capability in &filter.capabilities {
-                class.push(',');
-                class.push_str(capability);
-            }
-        }
-        class
-    }
+    pub active_leases: u32,
+    /// Leases it may hold at once.
+    pub slots: u32,
 }
 
 /// A lease on its way to a node. Unless it is delivered or settled, dropping it gives
@@ -55,9 +42,25 @@ pub struct Offer {
     gate: BlockingGate,
     wake: Arc<Notify>,
     armed: bool,
+    /// How long the job rests once it is given back.
+    pause_ms: u64,
+    /// The job could not be read, which the store counts.
+    trouble: bool,
 }
 
 impl Offer {
+    /// Give the job back without charge; the node gets it no sooner than this.
+    pub fn postpone(mut self, pause_ms: u64) {
+        self.pause_ms = pause_ms;
+    }
+
+    /// Give the job back because the center had trouble with it. No attempt is charged,
+    /// but after several times in a row the job is taken out of dispatch.
+    pub fn trouble(mut self, pause_ms: u64) {
+        self.pause_ms = pause_ms;
+        self.trouble = true;
+    }
+
     pub fn keep(mut self) {
         self.armed = false;
     }
@@ -73,14 +76,24 @@ impl Drop for Offer {
             return;
         };
         let (store, gate, wake) = (self.store.clone(), self.gate.clone(), self.wake.clone());
+        let (pause_ms, trouble) = (self.pause_ms, self.trouble);
         let (lease, worker) = (
             self.claimed.lease.lease_ref(),
             self.claimed.lease.worker_id.clone(),
         );
         runtime.spawn(async move {
             // Failing is harmless: the short claim lease runs out.
-            let _: Result<_, ApiError> = gate
-                .run(move || Ok(store.decline(&lease, &worker, Some(0), now_ms())))
+            let _: Result<(), ApiError> = gate
+                .run(move || {
+                    if !trouble {
+                        let _ = store.decline(&lease, &worker, Some(pause_ms), now_ms());
+                    } else if store.postpone(&lease, &worker, pause_ms, now_ms())
+                        == Ok(Postponed::Isolated)
+                    {
+                        tracing::error!("a job is isolated after repeated trouble of the center");
+                    }
+                    Ok(())
+                })
                 .await;
             wake.notify_waiters();
         });
@@ -88,8 +101,7 @@ impl Drop for Offer {
 }
 
 struct Waiter {
-    demand: Demand,
-    class: String,
+    demand: Arc<Demand>,
     /// Not tried yet.
     fresh: bool,
     reply: oneshot::Sender<Offer>,
@@ -98,8 +110,9 @@ struct Waiter {
 pub struct Dispatcher {
     store: Store,
     gate: BlockingGate,
+    scheduler: Arc<Scheduler>,
     canaries: Arc<CanaryDesk>,
-    waiters: Mutex<VecDeque<Waiter>>,
+    waiters: Mutex<Vec<Waiter>>,
     arrivals: Notify,
     wake: Arc<Notify>,
 }
@@ -108,12 +121,14 @@ impl Dispatcher {
     pub fn new(
         store: Store,
         gate: BlockingGate,
+        scheduler: Arc<Scheduler>,
         canaries: Arc<CanaryDesk>,
         wake: Arc<Notify>,
     ) -> Self {
         Self {
             store,
             gate,
+            scheduler,
             canaries,
             waiters: Mutex::default(),
             arrivals: Notify::new(),
@@ -121,7 +136,7 @@ impl Dispatcher {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<Waiter>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Waiter>> {
         self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -129,7 +144,7 @@ impl Dispatcher {
     /// which also ends the older request.
     pub async fn wait(
         &self,
-        demand: Demand,
+        demand: Arc<Demand>,
         until: Instant,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Option<Offer> {
@@ -137,8 +152,7 @@ impl Dispatcher {
         {
             let mut waiters = self.lock();
             waiters.retain(|w| w.demand.worker_id != demand.worker_id);
-            waiters.push_back(Waiter {
-                class: demand.class(),
+            waiters.push(Waiter {
                 demand,
                 fresh: true,
                 reply,
@@ -178,45 +192,81 @@ impl Dispatcher {
     }
 
     async fn pass(&self, everyone: bool) {
-        let queue = std::mem::take(&mut *self.lock());
-        let mut misses: HashMap<String, u32> = HashMap::new();
-        let (mut skipped, mut tried) = (VecDeque::new(), VecDeque::new());
-        for mut waiter in queue {
+        let mut resting = Vec::new();
+        let mut open = HashMap::new();
+        for mut waiter in std::mem::take(&mut *self.lock()) {
             if waiter.reply.is_closed() {
                 continue;
             }
-            let missed = misses.entry(waiter.class.clone()).or_default();
-            if !waiter.fresh && (!everyone || *missed >= MISSES_PER_CLASS) {
-                skipped.push_back(waiter);
-                continue;
-            }
-            waiter.fresh = false;
-            match self.claim(waiter.demand.clone()).await {
-                // If the node is gone, the refused offer returns the lease itself.
-                Some(offer) => drop(waiter.reply.send(offer)),
-                None => {
-                    *missed += 1;
-                    tried.push_back(waiter);
-                }
+            if everyone || waiter.fresh {
+                waiter.fresh = false;
+                open.insert(waiter.demand.worker_id.clone(), waiter);
+            } else {
+                resting.push(waiter);
             }
         }
-        skipped.append(&mut tried);
+        for _ in 0..ROUNDS {
+            if open.is_empty() || !self.round(&mut open).await {
+                break;
+            }
+        }
+        resting.extend(open.into_values());
         let mut waiters = self.lock();
         // Nodes that asked again meanwhile have a new place already.
-        skipped.retain(|old| {
+        resting.retain(|old| {
             !waiters
                 .iter()
                 .any(|new| new.demand.worker_id == old.demand.worker_id)
         });
-        skipped.append(&mut waiters);
-        *waiters = skipped;
+        waiters.append(&mut resting);
     }
 
-    async fn claim(&self, demand: Demand) -> Option<Offer> {
-        let (store, canaries) = (self.store.clone(), self.canaries.clone());
+    /// Carry out one plan. Says whether another one might place more jobs.
+    async fn round(&self, open: &mut HashMap<String, Waiter>) -> bool {
+        let demands: Vec<_> = open.values().map(|w| w.demand.clone()).collect();
+        let scheduler = self.scheduler.clone();
+        let plan = move || {
+            let seekers: Vec<_> = demands
+                .iter()
+                .map(|demand| Seeker {
+                    demand,
+                    active_leases: demand.active_leases,
+                    slots: demand.slots,
+                })
+                .collect();
+            Ok(scheduler.plan(&seekers))
+        };
+        let picks: Vec<Pick> = match self.gate.run(plan).await {
+            Ok::<_, ApiError>(Ok(picks)) => picks,
+            _ => {
+                tracing::warn!("placing jobs failed");
+                return false;
+            }
+        };
+        let mut left_over = false;
+        for pick in picks {
+            let Some(waiter) = open.get(&pick.worker_id) else {
+                continue;
+            };
+            let (worker_id, request_id) = (pick.worker_id.clone(), pick.request_id.clone());
+            let offer = self.claim(waiter.demand.clone(), pick).await;
+            left_over |= offer
+                .as_ref()
+                .is_none_or(|offer| offer.claimed.lease.request_id != request_id);
+            if let (Some(offer), Some(waiter)) = (offer, open.remove(&worker_id)) {
+                // If the node is gone, the refused offer returns the lease itself.
+                drop(waiter.reply.send(offer));
+            }
+        }
+        left_over
+    }
+
+    async fn claim(&self, demand: Arc<Demand>, pick: Pick) -> Option<Offer> {
+        let (store, scheduler) = (self.store.clone(), self.scheduler.clone());
+        let canaries = self.canaries.clone();
         let claimed = self
             .gate
-            .run(move || Ok(claim_best(&store, &canaries, &demand)))
+            .run(move || Ok(claim_picked(&store, &scheduler, &canaries, &demand, &pick)))
             .await;
         match claimed {
             Ok(Ok(claimed)) => claimed.map(|claimed| Offer {
@@ -225,6 +275,8 @@ impl Dispatcher {
                 gate: self.gate.clone(),
                 wake: self.wake.clone(),
                 armed: true,
+                pause_ms: 0,
+                trouble: false,
             }),
             // Quarantined since it began to wait; its next request says so.
             Ok(Err(StoreError::WorkerQuarantined)) => None,
@@ -236,36 +288,36 @@ impl Dispatcher {
     }
 }
 
-fn claim_best(
+/// A canary may take the place of the picked job, which then stays in the queue.
+fn claim_picked(
     store: &Store,
+    scheduler: &Scheduler,
     canaries: &CanaryDesk,
     demand: &Demand,
+    pick: &Pick,
 ) -> Result<Option<ClaimedJob>, StoreError> {
-    for filter in &demand.filters {
-        let Some(fitting) = store
-            .candidates(filter, now_ms(), CANDIDATES)?
-            .into_iter()
-            .find(|job| job.est_peak_ram_mb <= demand.memory_cap_mb)
-            .map(|job| job.request_id)
-        else {
-            continue;
+    let Some(filter) = demand.filters.iter().find(|f| f.lane_id == pick.lane_id) else {
+        return Ok(None);
+    };
+    // Untrusted members only get drafts, which are never tested.
+    let canary = filter
+        .capabilities
+        .iter()
+        .any(|capability| capability != DRAFT_CAPABILITY)
+        .then(|| canaries.pick(&filter.lane_id, &filter.worker_id, demand.memory_cap_mb))
+        .flatten();
+    for request_id in [canary.as_ref(), Some(&pick.request_id)]
+        .into_iter()
+        .flatten()
+    {
+        let named = ClaimFilter {
+            request_id: Some(request_id.clone()),
+            ..filter.clone()
         };
-        // Untrusted members only get drafts, which are never tested.
-        let canary = filter
-            .capabilities
-            .iter()
-            .any(|capability| capability != DRAFT_CAPABILITY)
-            .then(|| canaries.pick(&filter.lane_id, &filter.worker_id, demand.memory_cap_mb))
-            .flatten();
-        for request_id in [canary, Some(fitting)].into_iter().flatten() {
-            let named = ClaimFilter {
-                request_id: Some(request_id),
-                ..filter.clone()
-            };
-            if let Some(claimed) = store.claim(named, now_ms())? {
-                return Ok(Some(claimed));
-            }
+        if let Some(claimed) = store.claim(named, now_ms())? {
+            return Ok(Some(claimed));
         }
     }
+    scheduler.refused(pick);
     Ok(None)
 }

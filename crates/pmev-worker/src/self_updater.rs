@@ -624,7 +624,7 @@ impl Updater {
             Err(e) => return Err(io_err("open update state")(e)),
         };
         let bytes = read_limited(file, MAX_STATE_BYTES, "read update state")?;
-        serde_json::from_slice(&bytes).map_err(|e| malformed("update state", e))
+        serde_json::from_slice(&bytes).map_err(|e| malformed("update state", e).into())
     }
 
     fn save_state(&self, state: &State) -> Result<()> {

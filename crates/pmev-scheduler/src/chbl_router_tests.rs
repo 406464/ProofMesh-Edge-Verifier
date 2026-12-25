@@ -1,6 +1,6 @@
 use super::MemoryTier::{T1_16G as T1, T2_32G as T2, T3_64G as T3, T4_128G as T4};
 use super::*;
-use crate::digest::{Baseline, BaselineFilter};
+use crate::digest::{Baseline, BaselineFilter, MAX_REPORTED_KEYS};
 
 const MIB: u64 = 1 << 20;
 
@@ -18,13 +18,8 @@ fn closure(keys: std::ops::Range<u64>, mib: u64) -> Closure {
 
 fn job(closure: Closure) -> JobDemand {
     JobDemand {
-        closure,
-        min_tier: T1,
         submitter: Some("submitter".into()),
-        trusted_only: false,
-        excluded_members: Vec::new(),
-        urgent: false,
-        queued_at_ms: 0,
+        ..JobDemand::new(Arc::new(closure), T1)
     }
 }
 
@@ -42,12 +37,13 @@ fn add(router: &mut Router, id: &str, tier: MemoryTier, slots: u32) {
 
 fn cache(router: &mut Router, id: &str, generation: u64, closure: &Closure) {
     let keys: Vec<u64> = closure.sample.iter().map(|m| m.key).collect();
-    router.digest_mut(id).unwrap().apply_baseline(Baseline {
+    let baseline = Baseline {
         incarnation: 1,
         generation,
         covers_seq: 0,
         filter: BaselineFilter::build(&keys).unwrap(),
-    });
+    };
+    router.apply_baseline(id, baseline).unwrap().unwrap();
 }
 
 fn placed(route: Route) -> Placement {
@@ -116,12 +112,13 @@ fn sampled_cost_stays_close_to_the_exact_cost() {
         let (held, lost): (Vec<_>, Vec<_>) =
             modules.iter().partition(|m| mix64(m.key) % 100 < percent);
         let keys: Vec<u64> = held.iter().map(|m: &ModuleWeight| m.key).collect();
-        r.digest_mut("a").unwrap().apply_baseline(Baseline {
+        let baseline = Baseline {
             incarnation: 1,
             generation: percent + 1,
             covers_seq: 0,
             filter: BaselineFilter::build(&keys).unwrap(),
-        });
+        };
+        r.apply_baseline("a", baseline).unwrap().unwrap();
         let exact: u64 = lost.iter().map(|m: &ModuleWeight| m.bytes).sum();
         let estimate = placed(r.route(&job(c.clone()), u64::MAX)).missing_bytes;
         let error = exact.abs_diff(estimate) as f64 / c.total_bytes() as f64;
@@ -208,6 +205,157 @@ fn ineligible_nodes_are_never_chosen() {
     assert_eq!(chosen(&mut r, &j, u64::MAX), "center");
     j.submitter = None;
     assert!(placed(r.route(&j, u64::MAX)).submitter_unknown);
+}
+
+/// Every rule of `Store::claim` that the router can check, for both kinds of node.
+#[test]
+fn members_environments_and_limits_are_respected() {
+    let c = closure(0..3, 1);
+    let open = job(c.clone());
+    let rejected = |trusted: bool, change: fn(&mut JobDemand)| {
+        let mut r = Router::new();
+        let spec = NodeSpec {
+            worker_id: "w".into(),
+            member_id: "Alice".into(),
+            tier: T2,
+            slots: 4,
+            trusted,
+        };
+        r.register(spec, 0).unwrap();
+        let offer = Offer {
+            classes: 0b0110,
+            memory_cap_mb: 4_096,
+            environments: 0b0011,
+        };
+        assert!(r.set_offer("w", offer));
+        let mut j = open.clone();
+        j.classes = 0b0100;
+        j.environments = 0b0010;
+        j.peak_ram_mb = 4_096;
+        assert_eq!(chosen(&mut r, &j, u64::MAX), "w");
+        change(&mut j);
+        let route = r.route(&j, u64::MAX);
+        assert_eq!(
+            r.route_all(&[j], u64::MAX).is_empty(),
+            route == Route::NoCapacity
+        );
+        route == Route::NoCapacity
+    };
+    for trusted in [false, true] {
+        assert!(rejected(trusted, |j| j.classes = 0b1001));
+        assert!(rejected(trusted, |j| j.peak_ram_mb = 4_097));
+        assert!(rejected(trusted, |j| j.submitter = Some("aLICE".into())));
+        assert!(rejected(trusted, |j| j.spent_members = vec!["alice".into()]));
+        assert!(rejected(trusted, |j| j.environments = 0b0100));
+        assert!(rejected(trusted, |j| j.environments = 0));
+        assert!(rejected(trusted, |j| j.barred_workers = vec!["w".into()]));
+        assert!(!rejected(trusted, |j| j.environments = 0b0001));
+        // Only this list spares trusted nodes.
+        let excluded = rejected(trusted, |j| j.excluded_members = vec!["ALICE".into()]);
+        assert_eq!(excluded, !trusted);
+    }
+}
+
+/// However long it has waited, a job nobody can run goes to nobody and holds up nothing.
+#[test]
+fn jobs_without_a_capable_node_do_not_block_the_others() {
+    let mut r = Router::new();
+    for i in 0..4 {
+        add(&mut r, &format!("n{i}"), T1, 1);
+        let offer = Offer {
+            environments: 0b01,
+            ..Offer::default()
+        };
+        assert!(r.set_offer(&format!("n{i}"), offer));
+    }
+    let mut jobs = Vec::new();
+    for k in 0..100 {
+        let mut stuck = job(closure(k..k + 1, 1));
+        stuck.environments = 0b10;
+        stuck.urgent = k % 2 == 0;
+        jobs.push(stuck);
+    }
+    for k in 0..4 {
+        let mut fine = job(closure(k..k + 1, 1));
+        fine.environments = 0b01;
+        fine.queued_at_ms = u64::MAX - 1;
+        jobs.push(fine);
+    }
+    let mut placed: Vec<usize> = r
+        .route_all(&jobs, u64::MAX)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    placed.sort_unstable();
+    assert_eq!(placed, [100, 101, 102, 103]);
+}
+
+#[test]
+fn a_batch_gives_each_node_one_job_and_balances() {
+    let mut r = Router::new();
+    for i in 0..10 {
+        add(&mut r, &format!("n{i}"), T1, 4);
+    }
+    let jobs: Vec<_> = (0..25).map(|k| job(closure(k * 9..k * 9 + 9, 1))).collect();
+    let placed = r.route_all(&jobs, u64::MAX);
+    let order: Vec<usize> = placed.iter().map(|(i, _)| *i).collect();
+    assert_eq!(order, (0..10).collect::<Vec<_>>());
+    let workers: std::collections::HashSet<_> = placed.iter().map(|(_, p)| &p.worker_id).collect();
+    assert_eq!(workers.len(), 10);
+    assert!(r.route_all(&jobs, u64::MAX).is_empty());
+    r.clear_waiting();
+    r.set_offer("n3", Offer::default());
+    check_totals(&r);
+    assert_eq!(r.route_all(&jobs, u64::MAX)[0].1.worker_id, "n3");
+}
+
+/// The budget holds for any number of nodes, and untrusted ones cannot use all of it.
+#[test]
+fn digests_share_one_memory_budget() {
+    const BUDGET: usize = 4 << 20;
+    let mut r = Router::with_digest_budget(BUDGET);
+    let keys: Vec<u64> = (0..MAX_REPORTED_KEYS as u64).map(mix64).collect();
+    let filter = BaselineFilter::build(&keys).unwrap();
+    let fill = |r: &mut Router, id: &str, trusted: bool| {
+        let spec = NodeSpec {
+            worker_id: id.into(),
+            member_id: id.into(),
+            tier: T1,
+            slots: 1,
+            trusted,
+        };
+        r.register(spec, 0).unwrap();
+        let wanted = r.wants_baseline(id);
+        let baseline = Baseline {
+            incarnation: 1,
+            generation: 1,
+            covers_seq: 0,
+            filter: filter.clone(),
+        };
+        r.apply_baseline(id, baseline).unwrap().unwrap();
+        let held = r.digest(id).unwrap().contains(keys[0]);
+        // Whatever is asked for also fits.
+        assert!(held || !wanted);
+        held
+    };
+    let crowd = (0..200)
+        .filter(|i| fill(&mut r, &format!("u{i}"), false))
+        .count();
+    // Three quarters of the budget, at 9 bits and a little more per key.
+    assert!((70..90).contains(&crowd), "{crowd}");
+    assert!(!r.wants_baseline("u199"));
+    assert!(fill(&mut r, "center", true));
+    assert!(r.digest_bytes() <= BUDGET);
+    // Leaving makes room again.
+    for i in 0..10 {
+        r.remove(&format!("u{i}"));
+    }
+    assert!(r.wants_baseline("u199"));
+    r.reset_digest("center");
+    for i in 10..200 {
+        r.remove(&format!("u{i}"));
+    }
+    assert_eq!((r.digest_bytes(), r.untrusted_digest_bytes), (0, 0));
 }
 
 #[test]
@@ -302,29 +450,35 @@ fn unplaceable_jobs_do_not_block_the_queue() {
     add(&mut r, "a", T1, 1);
     let mut heavy = job(closure(0..5, 1));
     heavy.min_tier = T4;
-    let mut later = job(closure(0..5, 1));
-    later.queued_at_ms = 10;
-    let mut jobs = vec![&heavy; 200];
-    jobs.push(&later);
-    assert_eq!(r.route_next(&jobs, 20).unwrap().0, 200);
-    assert_eq!(r.route_next(&[&heavy], u64::MAX), None);
+    let mut jobs = vec![heavy; 200];
+    jobs.push(job(closure(0..5, 1)));
+    let placed = r.route_all(&jobs, 20);
+    assert_eq!(placed.len(), 1);
+    assert_eq!((placed[0].0, placed[0].1.worker_id.as_str()), (200, "a"));
+    // The placement took the only slot.
+    assert!(r.route_all(&jobs, u64::MAX).is_empty());
 }
 
 #[test]
 fn urgent_jobs_go_first_without_starving_the_rest() {
     let mut r = Router::new();
     add(&mut r, "a", T1, 1);
-    let old = job(closure(0..5, 1));
-    let mut older_first = job(closure(0..5, 1));
-    older_first.queued_at_ms = 5;
+    let first = job(closure(0..5, 1));
+    let second = job(closure(5..9, 1));
     let mut glue = job(closure(0..5, 1));
     glue.urgent = true;
     glue.queued_at_ms = 100;
-    let jobs = [&older_first, &old, &glue];
+    let jobs = [first, second, glue];
     let picks: Vec<usize> = (0..16)
-        .map(|_| r.route_next(&jobs, 200).unwrap().0)
+        .map(|_| {
+            r.release("a");
+            r.set_waiting("a", true);
+            let placed = r.route_all(&jobs, 20_000);
+            assert_eq!(placed.len(), 1);
+            placed[0].0
+        })
         .collect();
-    assert_eq!(picks, [2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 1]);
+    assert_eq!(picks, [2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2, 0]);
 }
 
 #[test]
@@ -350,7 +504,7 @@ fn registration_limits_and_removal_keep_state_consistent() {
     r.touch("b", 100);
     check_totals(&r);
     assert_eq!(r.evict_stale(100, 50), ["a"]);
-    assert!(!r.remove("a") && !r.commit("a") && r.digest_mut("a").is_none());
+    assert!(!r.remove("a") && !r.commit("a") && r.digest("a").is_none());
     check_totals(&r);
     // The freed index is reused without inheriting ring points or state.
     add(&mut r, "c", T1, 1);

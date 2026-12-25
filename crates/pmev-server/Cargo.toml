@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "pmev-server"
 
 [dependencies]
 pmev-contract.workspace = true
@@ -12,6 +13,7 @@ pmev-store.workspace = true
 pmev-cas.workspace = true
 pmev-scheduler.workspace = true
 pmev-arbiter.workspace = true
+pmev-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -28,14 +30,21 @@ zstd = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 url = "2"
 sha2 = "0.10"
+blake3 = "1.8"
+hex = "0.4"
 subtle = "2.6"
 hmac = "0.12"
+rusqlite = { version = "0.39", features = ["bundled"] }
 getrandom = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "monster_100g_escalation"
+path = "../../tests/monster_100g_escalation.rs"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

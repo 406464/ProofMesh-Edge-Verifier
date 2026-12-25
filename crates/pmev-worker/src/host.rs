@@ -29,11 +29,11 @@ pub trait SandboxRunner: Send + Sync {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::ffi::OsString;
     pub use pmev_sandbox::linux_cgroup::host_memory;
     use pmev_sandbox::linux_cgroup::swap_devices;
     pub use pmev_sandbox::linux_ns::Sandbox;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
 
     /// 只用内存压缩交换；有磁盘交换时干脆不用，免得把任务换到磁盘上。
     pub fn usable_swap() -> u64 {
@@ -86,7 +86,8 @@ mod platform {
         grant_cas_read(root)
     }
 
-    /// 沙箱的 JobObject 已设为低于正常的优先级。
+    /// 沙箱的 JobObject 固定为普通优先级：能效核占满时，低优先级的进程会长时间
+    /// 得不到时间片，被误判为超时。因此这里不降低优先级，靠让出策略和并发上限。
     pub fn lower_priority() {}
 }
 
@@ -313,7 +314,13 @@ mod tests {
     fn parses_pressure_and_battery_files() {
         let text = "some avg10=12.50 avg60=1.00 avg300=0.10 total=1\nfull avg10=99.00 total=1\n";
         assert_eq!(parse_pressure(text), Some(12.5));
-        for bad in ["", "full avg10=1.0", "some avg10=x", "some avg10=101", "some avg10=NaN"] {
+        for bad in [
+            "",
+            "full avg10=1.0",
+            "some avg10=x",
+            "some avg10=101",
+            "some avg10=NaN",
+        ] {
             assert_eq!(parse_pressure(bad), None, "{bad}");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -328,11 +335,30 @@ mod tests {
         supply("AC", &[("type", "Mains\n"), ("online", "0\n")]);
         supply(
             "mouse",
-            &[("type", "Battery\n"), ("scope", "Device\n"), ("status", "Discharging\n"), ("capacity", "3\n")],
+            &[
+                ("type", "Battery\n"),
+                ("scope", "Device\n"),
+                ("status", "Discharging\n"),
+                ("capacity", "3\n"),
+            ],
         );
         assert_eq!(battery(dir.path()), (None, None));
-        supply("BAT0", &[("type", "Battery\n"), ("status", "Full\n"), ("capacity", "100\n")]);
-        supply("BAT1", &[("type", "Battery\n"), ("status", "Discharging\n"), ("capacity", "55\n")]);
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery\n"),
+                ("status", "Full\n"),
+                ("capacity", "100\n"),
+            ],
+        );
+        supply(
+            "BAT1",
+            &[
+                ("type", "Battery\n"),
+                ("status", "Discharging\n"),
+                ("capacity", "55\n"),
+            ],
+        );
         assert_eq!(battery(dir.path()), (Some(true), Some(55)));
     }
 }

@@ -24,9 +24,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::sync::{Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -63,14 +62,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JobObjectAssociateCompletionPortInformation,
     JobObjectBasicAccountingInformation, JobObjectBasicUIRestrictions,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECTINFOCLASS, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+    JobObjectExtendedLimitInformation, JobObjectGroupInformationEx, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECTINFOCLASS,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Services::{
@@ -79,7 +79,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STATUS_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetSystemWindowsDirectoryW, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    CpuSetInformation, GetSystemCpuSetInformation, GetSystemWindowsDirectoryW, GetTickCount,
+    GlobalMemoryStatusEx, GROUP_AFFINITY, MEMORYSTATUSEX, SYSTEM_CPU_SET_INFORMATION,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT,
@@ -87,13 +88,16 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    GetProcessAffinityMask, GetProcessGroupAffinity, InitializeProcThreadAttributeList,
+    OpenProcessToken, ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW,
 };
-use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+use windows_sys::Win32::System::IO::{
+    CancelSynchronousIo, CreateIoCompletionPort, GetQueuedCompletionStatus,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 use crate::limits::{ExecSpec, HostMemory, Limits, Watchdog};
@@ -130,17 +134,40 @@ const MAX_COMMAND_LINE_UTF16: usize = 32_767;
 const MAX_SCRATCH_ENTRIES: usize = 100_000;
 const TICK: Duration = Duration::from_millis(50);
 const TEARDOWN: Duration = Duration::from_secs(10);
-const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// Share of the fastest processors that a sandbox uses unless told otherwise.
+const DEFAULT_CPU_PERCENT: u32 = 50;
 
 /// Job object plus AppContainer executor.
 #[derive(Debug)]
-pub struct Sandbox(());
+pub struct Sandbox {
+    processors: ProcessorSet,
+}
 
 impl Sandbox {
-    /// Fails with `Unsupported` when the host cannot enforce the isolation.
+    /// Uses half of the fastest processors. Fails with `Unsupported` when the host cannot
+    /// enforce the isolation.
     pub fn new() -> Result<Self> {
+        Self::with_cpu_percent(DEFAULT_CPU_PERCENT)
+    }
+
+    /// Confines programs to `percent` (1 to 100) of the processors in the fastest class, and at
+    /// least one. The others, including all efficiency cores, stay free for the user.
+    /// Beyond 64 processors, only one processor group is used and the share is taken of that.
+    ///
+    /// All sandboxes with the same share use the same processors. Job object weights and rate
+    /// caps are not used: measured on a hybrid CPU, they left the wake-up latency of other
+    /// programs about as high as no limit did.
+    pub fn with_cpu_percent(percent: u32) -> Result<Self> {
+        if !(1..=100).contains(&percent) {
+            return Err(SandboxError::invalid("cpu percent must be from 1 to 100"));
+        }
         require_network_filtering()?;
-        Ok(Self(()))
+        let processors = select_processors(&host_processors()?, &allowed_processors()?, percent)
+            .ok_or_else(|| {
+                SandboxError::unsupported("cpu_affinity", "no usable processor found")
+            })?;
+        Ok(Self { processors })
     }
 
     /// Runs one command and waits for its whole process tree to end.
@@ -177,6 +204,7 @@ impl Sandbox {
             .map_err(SandboxError::io("set scratch permissions"))?;
         let job = Job::new(memory, limits.max_processes)
             .map_err(SandboxError::io("create job object"))?;
+        job.confine_to(self.processors)?;
 
         let pipes = |stage| pipe().map_err(SandboxError::io(stage));
         let (stdin_read, stdin_write) = pipes("create stdin pipe")?;
@@ -195,11 +223,11 @@ impl Sandbox {
         )?;
         drop((stdin_read, stdout_write, stderr_write));
         // The child is suspended. An error here drops the job, which kills it.
-        verify_isolation(&child, &job, &container, spec)?;
+        verify_isolation(&child, &job, &container, self.processors, spec)?;
 
         let stdout = drain(stdout_read, limits.max_stream_bytes);
         let stderr = drain(stderr_read, limits.max_stream_bytes);
-        feed(stdin_write, spec.stdin.clone());
+        let stdin = feed(stdin_write, spec.stdin.clone());
         // SAFETY: the thread handle is owned by `child`.
         if unsafe { ResumeThread(raw(&child.thread)) } == u32::MAX {
             return Err(last_error("resume sandboxed process"));
@@ -217,6 +245,8 @@ impl Sandbox {
         let killed = run.wait(&child, started, cancel)?;
         let wall_time = started.elapsed();
         job.terminate_and_wait()?;
+        finish(stdin)?;
+        let (stdout, stderr) = (finish(stdout)?, finish(stderr)?);
         let exit_code = child.exit_code()?;
         run.drain_messages();
         let mut reason = killed.or(run.memory_hit.then_some(KillReason::MemoryLimit));
@@ -235,8 +265,8 @@ impl Sandbox {
                 // NTSTATUS crash codes keep their usual negative form.
                 None => Termination::Exited(exit_code as i32),
             },
-            stdout: stdout.finish(),
-            stderr: stderr.finish(),
+            stdout,
+            stderr,
             outputs,
             wall_time,
             memory_limit_bytes: memory,
@@ -532,56 +562,66 @@ fn remove_untrusted(path: &Path, meta: &fs::Metadata, container: &Container) -> 
 // ---------------------------------------------------------------------------------------
 // Pipes
 
-struct Drain {
-    captured: Arc<Mutex<Captured>>,
-    done: Receiver<()>,
-}
-
 /// Reads to the end so the child never blocks, keeping only the first `limit` bytes.
-fn drain(pipe: OwnedHandle, limit: usize) -> Drain {
-    let captured = Arc::new(Mutex::new(Captured::default()));
-    let (sender, done) = mpsc::channel();
-    let shared = Arc::clone(&captured);
+fn drain(pipe: OwnedHandle, limit: usize) -> JoinHandle<Captured> {
     thread::spawn(move || {
         let mut pipe = fs::File::from(pipe);
+        let mut captured = Captured::default();
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let n = match pipe.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Cancelled by `finish`, which must not lose what is still in the pipe.
+                Err(_) if has_data(&pipe) => continue,
                 Err(_) => break,
             };
-            let mut captured = shared.lock().unwrap_or_else(PoisonError::into_inner);
             let room = limit.saturating_sub(captured.bytes.len()).min(n);
             captured.bytes.extend_from_slice(&chunk[..room]);
             captured.truncated |= room < n;
         }
-        let _ = sender.send(());
-    });
-    Drain { captured, done }
-}
-
-impl Drain {
-    fn finish(self) -> Captured {
-        // All writers in the job are dead. If another program started by this process at the
-        // wrong moment inherited the pipe, do not wait for it.
-        let ended = self.done.recv_timeout(PIPE_GRACE).is_ok();
-        let mut captured = self.captured.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut captured = std::mem::take(&mut *captured);
-        captured.truncated |= !ended;
         captured
-    }
+    })
 }
 
-fn feed(pipe: OwnedHandle, bytes: Vec<u8>) {
-    if bytes.is_empty() {
-        return;
-    }
+fn has_data(pipe: &fs::File) -> bool {
+    let mut available = 0;
+    // SAFETY: the handle is open and only the byte count is requested.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    ok != 0 && available > 0
+}
+
+fn feed(pipe: OwnedHandle, bytes: Vec<u8>) -> JoinHandle<()> {
     // Ends with an error when the child closes its end or dies.
     thread::spawn(move || {
         let _ = fs::File::from(pipe).write_all(&bytes);
-    });
+    })
+}
+
+/// Ends a pipe thread once every process of the job is dead.
+///
+/// The end of the pipe is not enough: a program started elsewhere in this process while the
+/// child was being created may have inherited the other end and can hold it for hours.
+fn finish<T>(thread: JoinHandle<T>) -> Result<T> {
+    while !thread.is_finished() {
+        // Has no effect when the thread is not blocked, hence the loop.
+        // SAFETY: the thread handle is open.
+        unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread
+        .join()
+        .map_err(|_| SandboxError::io("read pipe")(io::Error::other("pipe thread panicked")))
 }
 
 /// Returns the read end and the write end, neither of them inheritable.
@@ -596,6 +636,146 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
             OwnedHandle::from_raw_handle(write),
         )
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// Processors
+
+/// Some processors of one group. Windows numbers processors in groups of at most 64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessorSet {
+    group: u16,
+    mask: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Processor {
+    group: u16,
+    number: u8,
+    /// A higher class is faster. All are equal unless the CPU is a hybrid.
+    class: u8,
+}
+
+impl ProcessorSet {
+    fn contains(self, processor: Processor) -> bool {
+        self.group == processor.group
+            && 1usize
+                .checked_shl(processor.number.into())
+                .is_some_and(|bit| self.mask & bit != 0)
+    }
+}
+
+fn host_processors() -> Result<Vec<Processor>> {
+    let mut bytes = 0u32;
+    // SAFETY: a zero length only asks for the size.
+    unsafe { GetSystemCpuSetInformation(null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u8; bytes as usize];
+    // SAFETY: the buffer has the announced size. The records are read unaligned below.
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+            GetCurrentProcess(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("list processors"));
+    }
+    buffer.truncate(bytes as usize);
+    let mut found = Vec::new();
+    let mut rest = buffer.as_slice();
+    while rest.len() >= size_of::<SYSTEM_CPU_SET_INFORMATION>() {
+        // SAFETY: the length was checked and the record is plain data.
+        let record = unsafe {
+            rest.as_ptr()
+                .cast::<SYSTEM_CPU_SET_INFORMATION>()
+                .read_unaligned()
+        };
+        if record.Type == CpuSetInformation {
+            // SAFETY: the type selects this variant.
+            let cpu = unsafe { record.Anonymous.CpuSet };
+            found.push(Processor {
+                group: cpu.Group,
+                number: cpu.LogicalProcessorIndex,
+                class: cpu.EfficiencyClass,
+            });
+        }
+        // A zero size would never advance.
+        rest = rest.get((record.Size as usize).max(1)..).unwrap_or(&[]);
+    }
+    Ok(found)
+}
+
+/// Processor groups of a process.
+fn groups_of(process: HANDLE) -> io::Result<Vec<u16>> {
+    let mut groups = vec![0u16; 64];
+    let mut count = groups.len() as u16;
+    // SAFETY: `count` is the capacity of the array.
+    check(unsafe { GetProcessGroupAffinity(process, &mut count, groups.as_mut_ptr()) })?;
+    groups.truncate(count.into());
+    Ok(groups)
+}
+
+/// Affinity mask of a process within its group.
+fn mask_of(process: HANDLE) -> io::Result<usize> {
+    let (mut own, mut system) = (0usize, 0usize);
+    // SAFETY: both pointers refer to live integers.
+    check(unsafe { GetProcessAffinityMask(process, &mut own, &mut system) })?;
+    Ok(own)
+}
+
+/// Processors this process may use itself, for example because an outer job confines it.
+fn allowed_processors() -> Result<Vec<ProcessorSet>> {
+    let own = || {
+        // SAFETY: returns a pseudo handle.
+        let process = unsafe { GetCurrentProcess() };
+        Ok(match groups_of(process)?.as_slice() {
+            [group] => vec![ProcessorSet {
+                group: *group,
+                mask: mask_of(process)?,
+            }],
+            // A mask describes only one group, so a process in several has no usable mask.
+            groups => groups
+                .iter()
+                .map(|group| ProcessorSet {
+                    group: *group,
+                    mask: usize::MAX,
+                })
+                .collect(),
+        })
+    };
+    own().map_err(SandboxError::io("query processor affinity"))
+}
+
+/// The first `percent` of the allowed processors in the fastest class, and at least one, all
+/// from the group that has most of them. Threads of one core have neighbouring numbers, so
+/// whole cores stay free.
+fn select_processors(
+    all: &[Processor],
+    allowed: &[ProcessorSet],
+    percent: u32,
+) -> Option<ProcessorSet> {
+    let mut usable: Vec<Processor> = all
+        .iter()
+        .copied()
+        .filter(|p| allowed.iter().any(|set| set.contains(*p)))
+        .collect();
+    let fastest = usable.iter().map(|p| p.class).max()?;
+    usable.retain(|p| p.class == fastest);
+    usable.sort_unstable();
+    usable.dedup();
+    let size = |group: u16| usable.iter().filter(|p| p.group == group).count();
+    // On a tie the last group, because older programs of the user start in the first.
+    let group = usable.iter().map(|p| p.group).max_by_key(|g| size(*g))?;
+    let count = (size(group) * percent as usize / 100).max(1);
+    let mask = usable
+        .iter()
+        .filter(|p| p.group == group)
+        .take(count)
+        .fold(0, |mask, p| mask | 1 << p.number);
+    Some(ProcessorSet { group, mask })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -651,6 +831,20 @@ impl Job {
             },
         )?;
         Ok(job)
+    }
+
+    fn confine_to(&self, processors: ProcessorSet) -> Result<()> {
+        self.set(
+            JobObjectGroupInformationEx,
+            &GROUP_AFFINITY {
+                Mask: processors.mask,
+                Group: processors.group,
+                Reserved: [0; 3],
+            },
+        )
+        .map_err(|e| {
+            SandboxError::unsupported("cpu_affinity", format!("job object refused it: {e}"))
+        })
     }
 
     fn set<T>(&self, class: JOBOBJECTINFOCLASS, value: &T) -> io::Result<()> {
@@ -937,6 +1131,7 @@ fn verify_isolation(
     child: &Child,
     job: &Job,
     container: &Container,
+    processors: ProcessorSet,
     spec: &ExecSpec,
 ) -> Result<()> {
     let token = process_token(raw(&child.process), TOKEN_QUERY | TOKEN_DUPLICATE)
@@ -949,6 +1144,16 @@ fn verify_isolation(
         return Err(SandboxError::unsupported(
             "job_object",
             "the process was not placed in the job",
+        ));
+    }
+    let process = raw(&child.process);
+    let actual = groups_of(process)
+        .and_then(|groups| Ok((groups, mask_of(process)?)))
+        .map_err(SandboxError::io("query sandboxed affinity"))?;
+    if actual != (vec![processors.group], processors.mask) {
+        return Err(SandboxError::unsupported(
+            "cpu_affinity",
+            format!("asked for {processors:x?}, the process got {actual:x?}"),
         ));
     }
     if !container
@@ -1859,6 +2064,46 @@ mod tests {
         String::from_utf16(units).unwrap()
     }
 
+    /// Any program that this process starts while a sandbox is being created can inherit
+    /// the pipes of the sandbox and keep them open.
+    #[test]
+    fn pipes_held_by_an_unrelated_program_do_not_delay_or_lose_output() {
+        let (out_read, out_write) = pipe().unwrap();
+        let (in_read, in_write) = pipe().unwrap();
+        for handle in [&out_write, &in_read] {
+            let flag = HANDLE_FLAG_INHERIT;
+            // SAFETY: the handle is open.
+            check(unsafe { SetHandleInformation(raw(handle), flag, flag) }).unwrap();
+        }
+        let mut other = std::process::Command::new(r"C:\Windows\System32\PING.EXE")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let stdout = drain(out_read, 1 << 20);
+        let stdin = feed(in_write, vec![0; 1 << 20]);
+        let output = vec![7u8; 300_000];
+        fs::File::from(out_write).write_all(&output).unwrap();
+        drop(in_read);
+        // Shows that the other program really holds both pipes.
+        thread::sleep(Duration::from_millis(300));
+        let blocked = !stdout.is_finished() && !stdin.is_finished();
+
+        let started = Instant::now();
+        finish(stdin).unwrap();
+        let captured = finish(stdout).unwrap();
+        let waited = started.elapsed();
+        let running = other.try_wait().unwrap().is_none();
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(blocked && running);
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert!(captured.bytes == output && !captured.truncated);
+    }
+
     #[test]
     fn arguments_are_quoted_and_bounded() {
         let args = ["a b", "x\"y", "end\\", "\\\"", ""].map(OsString::from);
@@ -1885,6 +2130,70 @@ mod tests {
         );
         assert!(env(&[("Path", "1"), ("PATH", "2")]).is_err());
         assert!(env(&[("A", "x\0B=y")]).is_err());
+    }
+
+    /// One group whose processors have the given classes, in order.
+    fn group(group: u16, classes: impl IntoIterator<Item = u8>) -> Vec<Processor> {
+        (0..)
+            .zip(classes)
+            .map(|(number, class)| Processor {
+                group,
+                number,
+                class,
+            })
+            .collect()
+    }
+
+    fn choose(all: &[Processor], allowed: &[(u16, usize)], percent: u32) -> Option<(u16, usize)> {
+        let allowed: Vec<_> = allowed
+            .iter()
+            .map(|&(group, mask)| ProcessorSet { group, mask })
+            .collect();
+        select_processors(all, &allowed, percent).map(|set| (set.group, set.mask))
+    }
+
+    const ANY: usize = usize::MAX;
+
+    #[test]
+    fn processors_come_from_the_fastest_class_only() {
+        // 8 cores with two threads each, then 8 efficiency cores.
+        let hybrid = group(0, [[1; 8], [1; 8], [0; 8]].concat());
+        assert_eq!(choose(&hybrid, &[(0, ANY)], 50), Some((0, 0x00ff)));
+        assert_eq!(choose(&hybrid, &[(0, ANY)], 100), Some((0, 0xffff)));
+        assert_eq!(choose(&hybrid, &[(0, ANY)], 1), Some((0, 1)));
+        // Classes in any order, and a process that is itself confined.
+        let mixed = group(0, [1, 0, 0, 1, 0, 0, 1, 1]);
+        assert_eq!(choose(&mixed, &[(0, ANY)], 50), Some((0, 0b0000_1001)));
+        assert_eq!(choose(&mixed, &[(0, 0b0011_0110)], 50), Some((0, 0b0110)));
+        assert_eq!(choose(&mixed, &[(0, 0x80)], 50), Some((0, 0x80)));
+        assert_eq!(choose(&mixed, &[(0, 0)], 50), None);
+        assert_eq!(choose(&mixed, &[], 50), None);
+        assert_eq!(choose(&[], &[(0, ANY)], 50), None);
+    }
+
+    #[test]
+    fn uniform_and_small_machines_keep_a_processor_free_when_there_is_one() {
+        for (count, half) in [(1, 0b1), (2, 0b1), (3, 0b1), (4, 0b11), (16, 0xff)] {
+            let host = group(0, vec![0; count]);
+            assert_eq!(choose(&host, &[(0, ANY)], 50), Some((0, half)), "{count}");
+        }
+        let full = group(0, vec![0; 64]);
+        assert_eq!(choose(&full, &[(0, ANY)], 100), Some((0, usize::MAX)));
+        assert_eq!(choose(&full, &[(0, ANY)], 50), Some((0, 0xffff_ffff)));
+    }
+
+    #[test]
+    fn large_machines_use_part_of_one_group() {
+        let both = [(0, ANY), (1, ANY)];
+        let even = [group(0, vec![0; 64]), group(1, vec![0; 64])].concat();
+        assert_eq!(choose(&even, &both, 50), Some((1, 0xffff_ffff)));
+        // This process belongs to the first group only.
+        assert_eq!(choose(&even, &[(0, 0xff)], 50), Some((0, 0x0f)));
+        let uneven = [group(0, vec![0; 64]), group(1, vec![0; 32])].concat();
+        assert_eq!(choose(&uneven, &both, 50), Some((0, 0xffff_ffff)));
+        // The larger group has fewer fast processors.
+        let hybrid = [group(0, [[1; 8], [0; 8]].concat()), group(1, vec![1; 12])].concat();
+        assert_eq!(choose(&hybrid, &both, 50), Some((1, 0x3f)));
     }
 
     #[test]

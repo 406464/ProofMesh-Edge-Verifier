@@ -6,6 +6,10 @@ Writes the `.kproof` files that tell the two kernels apart:
 * `nested_index_full.kproof`: a nested inductive whose index mentions the type being defined, with
   complete recursors. Lean 4.36.0 refuses it. fast-lean-kernel 07954486 accepts it.
 * `nested_index_control.kproof`: the first, legal, declaration alone with its recursor. Both accept it.
+* `forged_nat_add.kproof`: redefines `Nat.add` and proves `1 + 1 = 1` with it. Both refuse it. The
+  idea is that of `m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins` in the same
+  repository (tests/redteam_soundness_m4.rs), where 07954486 accepts a whole environment of this kind
+  unless `--verify-builtins` is given.
 
 The declarations are translated from the test
 `issue446_nested_inductive_index_mentioning_outer_rejected` of fast-lean-kernel, commit
@@ -85,6 +89,17 @@ def goal : ConstantInfo :=
     type := mkApp3 (.const ``Eq [.succ .zero]) (.const ``Nat []) one one
     value := mkApp2 (.const ``Eq.refl [.succ .zero]) (.const ``Nat []) one }
 
+def forgedNatAdd : List ConstantInfo :=
+  let nat : Expr := .const ``Nat []
+  let one := mkRawNatLit 1
+  [.defnInfo {
+     name := ``Nat.add, levelParams := [], all := [``Nat.add], safety := .safe, hints := .abbrev
+     type := pis [(`a, nat), (`b, nat)] nat, value := lams [(`a, nat), (`b, nat)] (b 0) },
+   .thmInfo {
+     name := `Gap.goal, levelParams := [], all := [`Gap.goal]
+     type := mkApp3 (.const ``Eq [.succ .zero]) nat (mkApp2 (.const ``Nat.add []) one one) one
+     value := mkApp2 (.const ``Eq.refl [.succ .zero]) nat one }]
+
 unsafe def main (args : List String) : IO UInt32 := do
   let [out] := args | IO.eprintln "usage: <this file> <out dir>"; return 2
   let write (name : String) (cs : List ConstantInfo) : IO Unit := do
@@ -93,4 +108,5 @@ unsafe def main (args : List String) : IO UInt32 := do
     | .error msg => throw <| .userError s!"{name}: {msg}"
   write "nested_index_control" (famBlock ++ [goal])
   write "nested_index_full" (famBlock ++ outerBlock ++ [goal])
+  write "forged_nat_add" forgedNatAdd
   return 0

@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! queued -> leased -> verifying_central -> completed
-//!    ^         |  \-> awaiting_quorum -> leased -> ...
-//!    \---------/             exhausted (last lease expired)
+//!    ^         |            |
+//!    \---------/------------/   exhausted (last lease expired)
 //! ```
 //!
 //! - A claim alone costs nothing. `start` raises `authoritative_attempts` to the
@@ -13,18 +13,21 @@
 //! - A lease is over when `expires_at_ms <= now_ms`, whether or not `reap_expired`
 //!   has run. All worker calls check this themselves.
 //! - A formal job is completed only with a signed receipt, and only from
-//!   `verifying_central`. The center holds the lease in that state: its deadline
-//!   detects a lost arbitration, so `complete` and `extend_verification` still work
-//!   until the lease is actually reaped.
+//!   `verifying_central`. The center holds the lease in that state, and it never
+//!   expires: a slow or stopped center costs neither the result nor an attempt. Its own
+//!   tries are counted by `begin_verification`. A quorum runs on a lease in this state too.
+//! - Waiting for a worker never ends a job. A run budget starts with the first `start`;
+//!   once used up, the job ends as `infra_fault/timeout`, never as `exhausted`.
 //! - Leases are fenced by ID, epoch, attempt and worker. Epochs and lease numbers
 //!   never depend on the clock.
 use crate::{
     canary_repo::end_canary,
     convert::{after, check, enum_text, int, parse_enum, small, uint},
+    dag_repo::DAG_CAPABILITY,
     db::{Durability, Store, WriterCtx},
     error::{Result, StoreError},
     payload::{relative_path, sha256_hex, MAX_PAYLOAD_BYTES},
-    quorum_repo::{self, VoteEvidence},
+    quorum_repo::has_quorum,
 };
 use pmev_contract::{
     edge_v2::{LeaseRef, SubmitDisposition},
@@ -49,7 +52,12 @@ pub const PAYLOAD_FORMAT: u32 = 1;
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_RUN_BUDGET_MS: u64 = 30 * MAX_TTL_MS;
+/// See `StoreOptions::job_limit_ms`.
+pub(crate) const MIN_JOB_LIMIT_MS: u64 = 3_600_000;
+pub(crate) const MAX_JOB_LIMIT_MS: u64 = MAX_RUN_BUDGET_MS;
 const MAX_CAPABILITIES: usize = 16;
+const MAX_ENVIRONMENTS: usize = 256;
 const NEVER: i64 = i64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +65,6 @@ const NEVER: i64 = i64::MAX;
 pub enum VerificationMode {
     DraftRaw,
     KproofCentral,
-    QuorumDas,
 }
 
 /// Scheduling facts fixed at enqueue time.
@@ -74,8 +81,9 @@ pub struct JobSchedule {
     pub priority: u8,
     /// Whether the job may move to larger tiers or to a quorum. False for glue.
     pub escalation_allowed: bool,
-    /// Once this has passed, a fault or an escalation ends the job.
-    pub deadline_ms: Option<u64>,
+    /// Total time from the first `start` across retries and escalations. Afterwards the
+    /// job ends with the next fault, or when the reaper finds it waiting.
+    pub run_budget_ms: Option<u64>,
     pub max_attempts: u32,
     /// Set only through [`Store::insert_canary`].
     pub canary_kind: Option<String>,
@@ -91,7 +99,7 @@ impl Default for JobSchedule {
             timeout_secs: 180,
             priority: 0,
             escalation_allowed: true,
-            deadline_ms: None,
+            run_budget_ms: None,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             canary_kind: None,
         }
@@ -125,12 +133,12 @@ pub struct JobRecord {
     pub allow_sorry: bool,
     pub schedule: JobSchedule,
     pub mode: VerificationMode,
-    pub quorum_required: u32,
     pub state: InternalJobState,
     pub attempts: u32,
     pub oom_escalations: u32,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    pub first_started_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +148,9 @@ pub struct ClaimFilter {
     pub worker_id: String,
     pub capabilities: Vec<String>,
     pub ip_prefix_16: String,
+    /// Environments the worker can run, that is, whose toolchain it has installed. It
+    /// gets no job or canary of another one; empty means none at all.
+    pub environment_ids: Vec<String>,
     /// Time to `start` or `renew`. Keep it short.
     pub start_ttl_ms: u64,
     /// From the configuration of the center, never from the worker.
@@ -206,7 +217,6 @@ pub struct JobCandidate {
     pub priority: u8,
     pub created_at_ms: u64,
     job_id: i64,
-    state: InternalJobState,
     attempts: u32,
     last_epoch: i64,
 }
@@ -236,17 +246,10 @@ pub enum WorkerReport {
     DraftPassed {
         detail: Option<String>,
     },
-    /// The certificate was received and staged for the central kernel.
+    /// The certificate, of any size, was received and staged for the central kernel.
     KproofUploaded {
         sha256: String,
         size_bytes: u64,
-    },
-    QuorumReceipt {
-        evidence: VoteEvidence,
-        /// Equal votes needed to pass.
-        required: u32,
-        /// Give up on agreement after this many votes.
-        max_votes: u32,
     },
 }
 
@@ -269,6 +272,8 @@ pub struct JobEscalation {
     pub escalations: u32,
     pub escalation_allowed: bool,
     pub trusted_only: bool,
+    /// Run budgets count from here. `None` if no worker ever started the job.
+    pub first_started_at_ms: Option<u64>,
     pub excluded_members: Vec<String>,
     /// As last submitted; `None` before the first resource report.
     pub state: Option<String>,
@@ -295,6 +300,8 @@ pub struct WaitingJob {
     pub est_peak_ram_mb: u32,
     pub priority: u8,
     pub created_at_ms: u64,
+    pub first_started_at_ms: Option<u64>,
+    /// End of the run budget. `None` before the first start.
     pub deadline_ms: Option<u64>,
     pub min_tier: MemoryTier,
     pub oom_escalations: u32,
@@ -303,10 +310,9 @@ pub struct WaitingJob {
     pub submitter_member_id: Option<String>,
     /// Does not apply to trusted nodes.
     pub excluded_members: Vec<String>,
-    /// Reported a failure or voted already. Applies to trusted nodes too.
+    /// Reported a failure already, handed in a worthless certificate, or has to wait after
+    /// a fault or silence. Applies to trusted nodes too.
     pub spent_members: Vec<String>,
-    /// Networks that voted already. Applies to trusted nodes too.
-    pub spent_networks: Vec<String>,
     /// These workers may not have the job back yet.
     pub backing_off: Vec<String>,
 }
@@ -318,8 +324,6 @@ pub struct Submission {
     /// SHA-256 of the report as received. The same digest gets the same answer again.
     pub digest: String,
     pub report: WorkerReport,
-    /// How long the center may take before the job is considered lost.
-    pub settle_ttl_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,13 +342,6 @@ pub enum SubmitOutcome {
     AwaitingConfirmation,
     /// Check the staged certificate, then call `complete`.
     VerifyingCentral,
-    AwaitingQuorum {
-        votes: u32,
-    },
-    /// Enough equal votes. Audit if needed, then call `complete`.
-    QuorumReached,
-    /// Too many votes without agreement. Settle with an `infra_fault` receipt.
-    QuorumSplit,
     /// The verdict stands. Sign a receipt with it and call `complete`.
     NeedsReceipt {
         outcome: Outcome,
@@ -362,9 +359,6 @@ impl SubmitOutcome {
             Self::Requeued { .. } => SubmitDisposition::Requeued,
             Self::Escalated { .. } => SubmitDisposition::Escalated,
             Self::VerifyingCentral => SubmitDisposition::VerifyingCentral,
-            Self::AwaitingQuorum { .. } | Self::QuorumReached | Self::QuorumSplit => {
-                SubmitDisposition::AwaitingQuorum
-            }
         }
     }
 }
@@ -391,17 +385,46 @@ pub enum CompletionStatus {
     Replayed,
 }
 
-/// A job the center has to settle, listed for recovery after a restart.
+/// Answer to [`Store::postpone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Postponed {
+    /// How often in a row by now.
+    Again {
+        count: u32,
+    },
+    Isolated,
+}
+
+/// See [`Store::member_faults`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemberFaults {
+    /// Started executions.
+    pub runs: u32,
+    /// Those the node reported as faulty or never came back from.
+    pub faults: u32,
+}
+
+/// Answer to [`Store::begin_verification`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CentralAttempt {
+    /// Go ahead. Counts from 1.
+    Begun { number: u32 },
+    /// Do not check it again. The job needs an `infra_fault/environment` receipt now.
+    GaveUp,
+}
+
+/// A job the center has to settle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingVerification {
     pub lane_id: String,
     pub lease: JobLease,
-    pub canary: bool,
     pub reported_outcome: Outcome,
     pub reported_failure_class: Option<FailureClass>,
     pub reported_detail: Option<String>,
     pub kproof_sha256: Option<String>,
     pub mode: VerificationMode,
+    /// Go on with its quorum instead of asking the kernel again.
+    pub has_quorum: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -409,6 +432,9 @@ pub struct ReapSummary {
     /// `(lane_id, request_id)` pairs.
     pub requeued: Vec<(String, String)>,
     pub exhausted: Vec<(String, String)>,
+    /// Out of run budget. Formal jobs are among `pending_verifications` now and need an
+    /// `infra_fault` receipt with the class given there.
+    pub timed_out: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,7 +502,7 @@ fn check_detail(detail: Option<&str>) -> Result<()> {
 
 /// `LeaseRef::validate` does not fit here: it wants the opaque handle given to workers,
 /// while the store works with the real request ID.
-fn check_lease(lease: &LeaseRef, worker_id: &str) -> Result<()> {
+pub(crate) fn check_lease(lease: &LeaseRef, worker_id: &str) -> Result<()> {
     check(
         is_valid_lease_id(&lease.lease_id)
             && is_valid_identifier(&lease.request_id)
@@ -503,15 +529,21 @@ pub(crate) struct Held {
     attempts: u32,
     max_attempts: u32,
     min_tier: MemoryTier,
-    escalation_allowed: bool,
+    pub escalation_allowed: bool,
     trusted_only: bool,
+    run_budget_ms: Option<i64>,
     deadline_ms: Option<i64>,
     pub lease: LeaseRef,
     pub worker_id: String,
     member_id: String,
-    ip_prefix_16: String,
     worker_tier: MemoryTier,
     charged: bool,
+    /// Claimed as a trusted node.
+    trusted: bool,
+    central_attempts: u32,
+    transient_failures: u32,
+    created_at_ms: i64,
+    give_up_at_ms: Option<i64>,
     lease_state: LeaseState,
     pub reported_outcome: Option<Outcome>,
     submission: Option<(String, String)>,
@@ -526,7 +558,7 @@ fn tier(value: i64) -> Result<MemoryTier> {
     u8::try_from(value)
         .ok()
         .and_then(|v| MemoryTier::try_from(v).ok())
-        .ok_or_else(|| StoreError::Corrupt("invalid memory tier".into()))
+        .ok_or_else(|| StoreError::BadRecord("invalid memory tier".into()))
 }
 
 fn optional_enum<T: serde::de::DeserializeOwned>(text: Option<String>) -> Result<Option<T>> {
@@ -540,17 +572,19 @@ impl Held {
                     j.payload_sha256, j.state, j.verification_mode, j.canary_kind IS NOT NULL,
                     j.authoritative_attempts, j.max_attempts, j.min_memory_tier,
                     j.escalation_allowed, j.deadline_ms,
-                    l.epoch, l.attempt_no, l.worker_id, l.member_id, l.ip_prefix_16, l.worker_tier,
+                    l.epoch, l.attempt_no, l.worker_id, l.member_id, l.worker_tier,
                     l.charged, l.lease_state, l.reported_outcome, l.submission_sha256,
                     l.submission_reply, l.acquired_at_ms, l.expires_at_ms,
-                    l.released_at_ms IS NOT NULL, l.started_at_ms, j.timeout_secs, j.trusted_only
+                    l.released_at_ms IS NOT NULL, l.started_at_ms, j.timeout_secs, j.trusted_only,
+                    j.run_budget_ms, l.trusted, l.central_attempts,
+                    j.transient_failures, j.created_at_ms, j.give_up_at_ms
              FROM job_leases l JOIN jobs j USING (job_id) WHERE l.lease_id = ?1",
         )?;
         let mut rows = stmt.query([lease_id])?;
         let Some(r) = rows.next()? else {
             return Ok(None);
         };
-        let submission = r.get::<_, Option<String>>(22)?.zip(r.get(23)?);
+        let submission = r.get::<_, Option<String>>(21)?.zip(r.get(22)?);
         Ok(Some(Self {
             job_id: r.get(0)?,
             lane_id: r.get(1)?,
@@ -564,6 +598,7 @@ impl Held {
             min_tier: tier(r.get(10)?)?,
             escalation_allowed: r.get(11)?,
             deadline_ms: r.get(12)?,
+            run_budget_ms: r.get(29)?,
             lease: LeaseRef {
                 lease_id: lease_id.to_owned(),
                 request_id: r.get(2)?,
@@ -572,18 +607,22 @@ impl Held {
             },
             worker_id: r.get(15)?,
             member_id: r.get(16)?,
-            ip_prefix_16: r.get(17)?,
-            worker_tier: tier(r.get(18)?)?,
-            charged: r.get(19)?,
-            lease_state: parse_enum(r.get(20)?)?,
-            reported_outcome: optional_enum(r.get(21)?)?,
+            worker_tier: tier(r.get(17)?)?,
+            charged: r.get(18)?,
+            lease_state: parse_enum(r.get(19)?)?,
+            reported_outcome: optional_enum(r.get(20)?)?,
             submission,
-            acquired_at_ms: r.get(24)?,
-            expires_at_ms: r.get(25)?,
-            released: r.get(26)?,
-            started_at_ms: r.get(27)?,
-            timeout_secs: small(r.get(28)?),
-            trusted_only: r.get(29)?,
+            acquired_at_ms: r.get(23)?,
+            expires_at_ms: r.get(24)?,
+            released: r.get(25)?,
+            started_at_ms: r.get(26)?,
+            timeout_secs: small(r.get(27)?),
+            trusted_only: r.get(28)?,
+            trusted: r.get(30)?,
+            central_attempts: small(r.get(31)?),
+            transient_failures: small(r.get(32)?),
+            created_at_ms: r.get(33)?,
+            give_up_at_ms: r.get(34)?,
         }))
     }
 
@@ -593,6 +632,18 @@ impl Held {
             Self::load(conn, &lease.lease_id)?.ok_or(StoreError::StaleLease("unknown lease"))?;
         if held.lease != *lease || held.worker_id != worker_id {
             return Err(StoreError::StaleLease("lease does not match"));
+        }
+        Ok(held)
+    }
+
+    /// Load a lease of a real job that the center holds.
+    pub fn awaiting_verdict(conn: &Connection, lease: &LeaseRef, worker_id: &str) -> Result<Self> {
+        let held = Self::fenced(conn, lease, worker_id)?;
+        if held.state != InternalJobState::VerifyingCentral || held.released {
+            return Err(StoreError::StaleLease("job is not awaiting a verdict"));
+        }
+        if held.canary {
+            return Err(StoreError::VerdictNotPermitted("job is a canary"));
         }
         Ok(held)
     }
@@ -622,12 +673,53 @@ impl Held {
         after(uint(started_at), run_ms.saturating_add(ctx.run_grace_ms))
     }
 
-    fn is_draft(&self) -> bool {
+    pub fn is_draft(&self) -> bool {
         self.mode == VerificationMode::DraftRaw
     }
 
-    fn past_deadline(&self, now: i64) -> bool {
-        self.deadline_ms.is_some_and(|deadline| deadline <= now)
+    fn is_formal(&self) -> bool {
+        !self.is_draft() && !self.canary
+    }
+
+    /// Whether a fault now ends the job. For formal jobs only a machine of the center
+    /// can do that, see decision D33: the host never retries what ends unverified.
+    fn is_final(&self, now: i64) -> bool {
+        let out_of_attempts = self.attempts >= self.max_attempts;
+        if self.is_formal() {
+            out_of_attempts && self.trusted
+        } else {
+            out_of_attempts || self.deadline_ms.is_some_and(|at| at <= now)
+        }
+    }
+
+    /// Record a fault the node reported, or its silence after the start. All faults of
+    /// one untrusted member together cost a formal job one attempt.
+    fn blame(&self, conn: &Connection) -> Result<Charge> {
+        let before: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1 AND fault
+                    AND member_id = ?2 COLLATE NOCASE)",
+            )?
+            .query_row(params![self.job_id, self.member_id], |r| r.get(0))?;
+        conn.prepare_cached("UPDATE job_leases SET fault = 1 WHERE lease_id = ?1")?
+            .execute([&self.lease.lease_id])?;
+        Ok(if before && self.is_formal() && !self.trusted {
+            Charge::GiveBack
+        } else {
+            Charge::Keep
+        })
+    }
+
+    pub fn job_lease(&self) -> JobLease {
+        JobLease {
+            lease_id: self.lease.lease_id.clone(),
+            request_id: self.lease.request_id.clone(),
+            worker_id: self.worker_id.clone(),
+            epoch: self.lease.epoch,
+            attempt: self.lease.attempt,
+            acquired_at_ms: uint(self.acquired_at_ms),
+            expires_at_ms: uint(self.expires_at_ms),
+        }
     }
 
     fn key(&self) -> (String, String) {
@@ -638,11 +730,9 @@ impl Held {
 /// What happens to the attempt this lease used.
 #[derive(Clone, Copy)]
 enum Charge {
-    /// It never started, or its count stays as it is.
+    /// It counts if the lease was started.
     Keep,
     GiveBack,
-    /// It counts, including a quorum run that `start` did not charge.
-    Count,
 }
 
 #[derive(Default)]
@@ -652,32 +742,60 @@ pub(crate) struct Reported<'a> {
     detail: Option<&'a str>,
 }
 
+/// Who may not have the job back before the given time.
+#[derive(Clone, Copy)]
+pub(crate) enum Bar {
+    Nobody,
+    Worker(i64),
+    /// All workers of the member, so that a new worker ID is no way around it.
+    Member(i64),
+}
+
+impl Bar {
+    /// After a fault or silence, see decision D32: one member must not use up all
+    /// attempts of a job quickly. Machines of the center only take a short break.
+    fn after_fault(held: &Held, ctx: &WriterCtx, now: i64) -> Result<Self> {
+        Ok(if held.trusted {
+            Self::Worker(after(uint(now), ctx.retry_backoff_ms)?)
+        } else {
+            Self::Member(after(uint(now), ctx.member_backoff_ms)?)
+        })
+    }
+}
+
 pub(crate) fn release_lease(
     conn: &Connection,
     held: &Held,
     state: LeaseState,
-    retry_at: i64,
+    bar: Bar,
     reported: &Reported<'_>,
     now: i64,
 ) -> Result<()> {
+    let (worker_retry_at, member_retry_at) = match bar {
+        Bar::Nobody => (0, 0),
+        Bar::Worker(at) => (at, 0),
+        Bar::Member(at) => (0, at),
+    };
     conn.prepare_cached(
         "UPDATE job_leases SET lease_state = ?2, released_at_ms = ?3, retry_at_ms = ?4,
-                reported_outcome = ?5, reported_failure_class = ?6, reported_detail = ?7
+                reported_outcome = ?5, reported_failure_class = ?6, reported_detail = ?7,
+                member_retry_at_ms = ?8
          WHERE lease_id = ?1",
     )?
     .execute(params![
         held.lease.lease_id,
         enum_text(&state)?,
         now,
-        retry_at,
+        worker_retry_at,
         reported.outcome.as_ref().map(enum_text).transpose()?,
         reported.failure_class.as_ref().map(enum_text).transpose()?,
         reported.detail,
+        member_retry_at,
     ])?;
     Ok(())
 }
 
-/// Put the job back into the queue it came from. The lease is released already.
+/// Put the job back into the queue. The lease is released already.
 fn requeue(
     conn: &Connection,
     held: &Held,
@@ -685,26 +803,18 @@ fn requeue(
     min_tier: MemoryTier,
     now: i64,
 ) -> Result<u32> {
-    let charged = u32::from(held.charged);
     let attempts = match charge {
         Charge::Keep => held.attempts,
-        Charge::GiveBack => held.attempts.saturating_sub(charged),
-        Charge::Count => held.attempts.saturating_add(1 - charged),
-    };
-    let state = if held.mode == VerificationMode::QuorumDas {
-        InternalJobState::AwaitingQuorum
-    } else {
-        InternalJobState::Queued
+        Charge::GiveBack => held.attempts.saturating_sub(u32::from(held.charged)),
     };
     let escalated = min_tier > held.min_tier;
     conn.prepare_cached(
-        "UPDATE jobs SET state = ?2, authoritative_attempts = ?3, min_memory_tier = ?4,
-                infra_oom_escalations = infra_oom_escalations + ?5, updated_at_ms = ?6
+        "UPDATE jobs SET state = 'queued', authoritative_attempts = ?2, min_memory_tier = ?3,
+                infra_oom_escalations = infra_oom_escalations + ?4, updated_at_ms = ?5
          WHERE job_id = ?1",
     )?
     .execute(params![
         held.job_id,
-        enum_text(&state)?,
         attempts,
         min_tier.as_u8(),
         escalated,
@@ -751,17 +861,15 @@ pub(crate) fn settle(
     Ok(())
 }
 
-/// Keep the lease, now held by the center, until `complete`. The report of a canary
-/// must not get lost, so it has no deadline.
+/// Keep the lease, now held by the center, until `complete`. The result is delivered,
+/// so from here on no delay of the center may cost it: the lease never expires.
 fn hand_to_center(
     conn: &Connection,
     held: &Held,
     reported: &Reported<'_>,
     kproof: Option<(&str, i64)>,
-    expires_at: i64,
     now: i64,
 ) -> Result<()> {
-    let expires_at = if held.canary { NEVER } else { expires_at };
     conn.prepare_cached(
         "UPDATE job_leases SET lease_state = 'submitted', expires_at_ms = ?2, reported_outcome = ?3,
                 reported_failure_class = ?4, reported_detail = ?5, kproof_sha256 = ?6,
@@ -770,7 +878,7 @@ fn hand_to_center(
     )?
     .execute(params![
         held.lease.lease_id,
-        expires_at,
+        NEVER,
         reported.outcome.as_ref().map(enum_text).transpose()?,
         reported.failure_class.as_ref().map(enum_text).transpose()?,
         reported.detail,
@@ -784,24 +892,44 @@ fn hand_to_center(
     Ok(())
 }
 
-/// Mark a lease as started and charge its attempt. Quorum runs reuse the attempt
-/// number of the first vote and are charged only when they fault.
-fn charge_start(conn: &Connection, held: &mut Held, expires_at: i64, now: i64) -> Result<()> {
-    let charged = held.mode != VerificationMode::QuorumDas;
+/// Mark a lease as started and charge its attempt.
+fn charge_start(
+    conn: &Connection,
+    ctx: &WriterCtx,
+    held: &mut Held,
+    expires_at: i64,
+    now: i64,
+) -> Result<()> {
+    if let (None, Some(budget)) = (held.deadline_ms, held.run_budget_ms) {
+        held.deadline_ms = Some(after(uint(now), uint(budget))?);
+    }
+    if held.give_up_at_ms.is_none() && !held.canary {
+        // Whoever takes a job that waited all day must not end it with one fault.
+        let limit = after(uint(held.created_at_ms), ctx.job_limit_ms)?;
+        let grace = after(uint(now), MIN_JOB_LIMIT_MS)?;
+        held.give_up_at_ms = Some(limit.max(grace));
+    }
     conn.prepare_cached(
-        "UPDATE job_leases SET lease_state = 'started', charged = ?2, expires_at_ms = ?3,
-                started_at_ms = ?4
+        "UPDATE job_leases SET lease_state = 'started', charged = 1, expires_at_ms = ?2,
+                started_at_ms = ?3
          WHERE lease_id = ?1",
     )?
-    .execute(params![held.lease.lease_id, charged, expires_at, now])?;
-    if charged {
-        conn.prepare_cached(
-            "UPDATE jobs SET authoritative_attempts = ?2, updated_at_ms = ?3 WHERE job_id = ?1",
-        )?
-        .execute(params![held.job_id, held.lease.attempt, now])?;
-        held.attempts = held.lease.attempt;
-    }
-    held.charged = charged;
+    .execute(params![held.lease.lease_id, expires_at, now])?;
+    conn.prepare_cached(
+        "UPDATE jobs SET authoritative_attempts = ?2, updated_at_ms = ?3, deadline_ms = ?4,
+                first_started_at_ms = COALESCE(first_started_at_ms, ?3), give_up_at_ms = ?5,
+                transient_failures = 0
+         WHERE job_id = ?1",
+    )?
+    .execute(params![
+        held.job_id,
+        held.lease.attempt,
+        now,
+        held.deadline_ms,
+        held.give_up_at_ms
+    ])?;
+    held.attempts = held.lease.attempt;
+    held.charged = true;
     held.lease_state = LeaseState::Started;
     held.expires_at_ms = expires_at;
     Ok(())
@@ -814,16 +942,22 @@ fn conclude(
     ctx: &mut WriterCtx,
     held: &Held,
     reported: &Reported<'_>,
-    settle_at: i64,
     now: i64,
 ) -> Result<SubmitOutcome> {
     let outcome = reported.outcome.unwrap_or(Outcome::InfraFault);
     if held.canary && outcome != Outcome::InfraFault {
-        hand_to_center(conn, held, reported, None, NEVER, now)?;
+        hand_to_center(conn, held, reported, None, now)?;
         return Ok(SubmitOutcome::DraftCompleted);
     }
     if held.is_draft() || held.canary {
-        release_lease(conn, held, LeaseState::Submitted, 0, reported, now)?;
+        release_lease(
+            conn,
+            held,
+            LeaseState::Submitted,
+            Bar::Nobody,
+            reported,
+            now,
+        )?;
         let verdict = DraftResult {
             outcome,
             failure_class: reported.failure_class,
@@ -841,7 +975,7 @@ fn conclude(
         )?;
         return Ok(SubmitOutcome::DraftCompleted);
     }
-    hand_to_center(conn, held, reported, None, settle_at, now)?;
+    hand_to_center(conn, held, reported, None, now)?;
     Ok(SubmitOutcome::NeedsReceipt {
         outcome,
         failure_class: reported.failure_class.unwrap_or(FailureClass::Environment),
@@ -851,11 +985,13 @@ fn conclude(
 const JOB_COLUMNS: &str = "j.lane_id, j.request_envelope, j.payload_sha256, j.submitter_member_id,
     j.allow_sorry, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
     j.min_memory_tier, j.est_peak_ram_mb, j.timeout_secs, j.priority, j.escalation_allowed,
-    j.deadline_ms, j.max_attempts, j.canary_kind, j.verification_mode, j.quorum_required, j.state,
-    j.authoritative_attempts, j.infra_oom_escalations, j.created_at_ms, j.updated_at_ms";
+    j.run_budget_ms, j.max_attempts, j.canary_kind, j.verification_mode, j.state,
+    j.authoritative_attempts, j.infra_oom_escalations, j.created_at_ms, j.updated_at_ms,
+    j.first_started_at_ms";
 
 fn parse_envelope(text: &str) -> Result<Request> {
-    serde_json::from_str(text).map_err(|_| StoreError::Corrupt("stored request is invalid".into()))
+    serde_json::from_str(text)
+        .map_err(|_| StoreError::BadRecord("stored request is invalid".into()))
 }
 
 fn job_record(r: &Row<'_>) -> Result<JobRecord> {
@@ -874,25 +1010,25 @@ fn job_record(r: &Row<'_>) -> Result<JobRecord> {
             timeout_secs: small(r.get(11)?),
             priority: r.get(12)?,
             escalation_allowed: r.get(13)?,
-            deadline_ms: r.get::<_, Option<i64>>(14)?.map(uint),
+            run_budget_ms: r.get::<_, Option<i64>>(14)?.map(uint),
             max_attempts: small(r.get(15)?),
             canary_kind: r.get(16)?,
         },
         mode: parse_enum(r.get(17)?)?,
-        quorum_required: small(r.get(18)?),
-        state: parse_enum(r.get(19)?)?,
-        attempts: small(r.get(20)?),
-        oom_escalations: small(r.get(21)?),
-        created_at_ms: uint(r.get(22)?),
-        updated_at_ms: uint(r.get(23)?),
+        state: parse_enum(r.get(18)?)?,
+        attempts: small(r.get(19)?),
+        oom_escalations: small(r.get(20)?),
+        created_at_ms: uint(r.get(21)?),
+        updated_at_ms: uint(r.get(22)?),
+        first_started_at_ms: r.get::<_, Option<i64>>(23)?.map(uint),
     })
 }
 
 /// Lease columns in the order `lease_from_row` expects.
-const LEASE_COLUMNS: &str =
+pub(crate) const LEASE_COLUMNS: &str =
     "l.lease_id, j.request_id, l.worker_id, l.epoch, l.attempt_no, l.acquired_at_ms, l.expires_at_ms";
 
-fn lease_from_row(r: &Row<'_>) -> Result<JobLease> {
+pub(crate) fn lease_from_row(r: &Row<'_>) -> Result<JobLease> {
     Ok(JobLease {
         lease_id: r.get(0)?,
         request_id: r.get(1)?,
@@ -972,7 +1108,7 @@ pub(crate) fn insert_job(
             content_sha256, request_envelope, payload_format, payload_sha256, payload_path,
             submitter_member_id, allow_sorry, canary_kind, required_closure_id, minhash_a1,
             minhash_a2, minhash_a3, priority, min_memory_tier, est_peak_ram_mb, timeout_secs,
-            verification_mode, escalation_allowed, deadline_ms, max_attempts, created_at_ms,
+            verification_mode, escalation_allowed, run_budget_ms, max_attempts, created_at_ms,
             updated_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?32)",
@@ -1007,7 +1143,7 @@ pub(crate) fn insert_job(
         s.timeout_secs,
         enum_text(&mode)?,
         s.escalation_allowed,
-        s.deadline_ms.map(int).transpose()?,
+        s.run_budget_ms.map(int).transpose()?,
         s.max_attempts,
         now,
     ])?;
@@ -1037,6 +1173,12 @@ pub(crate) fn prepare_job(new: NewJob) -> Result<(PreparedJob, Vec<u8>)> {
         "invalid max_attempts",
     )?;
     check(schedule.timeout_secs > 0, "invalid timeout_secs")?;
+    check(
+        schedule
+            .run_budget_ms
+            .is_none_or(|ms| (1..=MAX_RUN_BUDGET_MS).contains(&ms)),
+        "invalid run_budget_ms",
+    )?;
     check(
         schedule
             .canary_kind
@@ -1076,20 +1218,38 @@ impl Store {
     /// `RequestConflict`. Lanes do not see each other's request IDs.
     pub fn enqueue(&self, new: NewJob, now_ms: u64) -> Result<EnqueueAck> {
         check(new.schedule.canary_kind.is_none(), "use insert_canary")?;
-        let now = int(now_ms)?;
+        check(
+            new.payload.request.capability != DAG_CAPABILITY,
+            "use enqueue_dag",
+        )?;
         let (job, bytes) = prepare_job(new)?;
+        let files = vec![(job.sha256.clone(), bytes)];
+        self.enqueue_prepared(job, &files, |_, _| Ok(()), int(now_ms)?)
+    }
 
+    /// Write `files`, then the job row, and in the same transaction whatever `also` adds
+    /// for the new job ID. Nothing is written for a repeated job.
+    pub(crate) fn enqueue_prepared(
+        &self,
+        job: PreparedJob,
+        files: &[(String, Vec<u8>)],
+        also: impl FnOnce(&Connection, i64) -> Result<()> + Send + 'static,
+        now: i64,
+    ) -> Result<EnqueueAck> {
         // Settle repeats without touching the payload directory.
         let existing = self.read(|conn| find_existing(conn, &job))?;
         if !matches!(existing, Existing::Absent) {
             return self.replay(&job, existing);
         }
         let _held = self.inner.payloads.hold();
-        self.inner.payloads.put(&job.sha256, &bytes)?;
+        for (sha256, bytes) in files {
+            self.inner.payloads.put(sha256, bytes)?;
+        }
         let (job, existing) = self.write(Durability::Full, move |conn, ctx| {
             let existing = match find_existing(conn, &job)? {
                 Existing::Absent => {
                     let job_id = insert_job(conn, ctx, &job, now)?;
+                    also(conn, job_id)?;
                     return Ok((job, Ok(job_id)));
                 }
                 other => other,
@@ -1240,7 +1400,7 @@ impl Store {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT job_id, min_memory_tier, infra_oom_escalations, escalation_allowed,
-                        trusted_only, escalation_state
+                        trusted_only, escalation_state, first_started_at_ms
                  FROM jobs WHERE lane_id = ?1 AND request_id = ?2 AND canary_kind IS NULL",
             )?;
             let mut rows = stmt.query([lane_id, request_id])?;
@@ -1254,6 +1414,7 @@ impl Store {
                 escalation_allowed: r.get(3)?,
                 trusted_only: r.get(4)?,
                 state: r.get(5)?,
+                first_started_at_ms: r.get::<_, Option<i64>>(6)?.map(uint),
             }))
         })
     }
@@ -1275,15 +1436,14 @@ impl Store {
             job_id: -1,
         });
         self.read(|conn| {
-            // One snapshot for the jobs and what is known about each.
-            let conn = conn.unchecked_transaction()?;
             let mut stmt = conn.prepare_cached(WAITING_SQL)?;
             let mut rows = stmt.query(params![
                 lane_id,
                 after.priority,
                 after.created_at_ms,
                 after.job_id,
-                limit.min(1_024)
+                limit.min(1_024),
+                now
             ])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -1310,10 +1470,10 @@ impl Store {
                     escalation_allowed: r.get(14)?,
                     trusted_only: r.get(15)?,
                     submitter_member_id: r.get(16)?,
-                    excluded_members: texts(&conn, EXCLUDED_MEMBERS, [job_id])?,
-                    spent_members: texts(&conn, SPENT_MEMBERS, [job_id])?,
-                    spent_networks: texts(&conn, SPENT_NETWORKS, [job_id])?,
-                    backing_off: texts(&conn, BACKING_OFF, [job_id, now])?,
+                    first_started_at_ms: r.get::<_, Option<i64>>(17)?.map(uint),
+                    excluded_members: texts(conn, EXCLUDED_MEMBERS, [job_id])?,
+                    spent_members: texts(conn, SPENT_MEMBERS, [job_id, now])?,
+                    backing_off: texts(conn, BACKING_OFF, [job_id, now])?,
                 });
             }
             Ok(out)
@@ -1367,7 +1527,7 @@ impl Store {
             let mut stats = LaneStats::default();
             let mut queued = conn.prepare_cached(
                 "SELECT capability, COUNT(*) FROM jobs
-                 WHERE state IN ('queued', 'awaiting_quorum') AND canary_kind IS NULL
+                 WHERE state = 'queued' AND canary_kind IS NULL
                    AND lane_id = ?1 GROUP BY capability",
             )?;
             let mut rows = queued.query([lane_id])?;
@@ -1439,12 +1599,11 @@ pub(crate) fn claimant(conn: &Connection, worker_id: &str) -> Result<Claimant> {
     })
 }
 
-/// Query for the eligible jobs of one state, capability and tier, in dispatch
+/// Query for the eligible jobs of one capability and tier, in dispatch
 /// order. That is one ordered range of `idx_jobs_dispatch`, or a single job when
 /// `named`. The planner prefers other indexes on its own, so the index is forced;
 /// being partial, it also needs its WHERE terms repeated.
-fn candidate_sql(state: InternalJobState, named: bool) -> Result<String> {
-    let state = enum_text(&state)?;
+fn candidate_sql(named: bool) -> String {
     let (index, scope) = if named {
         (
             "",
@@ -1454,45 +1613,45 @@ fn candidate_sql(state: InternalJobState, named: bool) -> Result<String> {
     } else {
         (
             "INDEXED BY idx_jobs_dispatch",
-            "j.state IN ('queued', 'awaiting_quorum') AND j.canary_kind IS NULL
-               AND :request IS NULL",
+            "j.canary_kind IS NULL AND :request IS NULL",
         )
     };
-    Ok(format!(
+    format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
                 j.authoritative_attempts, j.last_epoch
          FROM jobs j {index}
-         WHERE {scope} AND j.state = '{state}' AND j.lane_id = :lane
+         WHERE {scope} AND j.state = 'queued' AND j.lane_id = :lane
            AND j.capability = :capability AND j.min_memory_tier = :tier
            AND (j.submitter_member_id IS NULL
                 OR j.submitter_member_id <> :member COLLATE NOCASE)
-           AND (:trusted OR NOT j.trusted_only)
+           AND j.isolated = 0 AND j.hold_until_ms <= :now
+           AND (:trusted OR NOT j.trusted_only AND j.authoritative_attempts < j.max_attempts)
+           AND j.environment_id IN (SELECT value FROM json_each(:environments))
            AND NOT EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = j.job_id AND (
                 (l.worker_id = :worker AND l.retry_at_ms > :now)
                 OR (l.member_id = :member COLLATE NOCASE AND (
-                    l.reported_outcome = 'failed' OR (l.member_excluded AND NOT :trusted)))))
-           AND NOT EXISTS (SELECT 1 FROM quorum_votes v WHERE v.job_id = j.job_id AND (
-                v.member_id = :member OR v.ip_prefix_16 = :ip))
+                    l.member_retry_at_ms > :now OR l.reported_outcome = 'failed' OR (l.member_excluded AND NOT :trusted)))))
          ORDER BY j.priority DESC, j.created_at_ms, j.job_id LIMIT :limit"
-    ))
+    )
 }
 
 const WAITING_SQL: &str =
     "SELECT job_id, priority, created_at_ms, request_id, capability, environment_id,
             required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
-            min_memory_tier, infra_oom_escalations, escalation_allowed, trusted_only,
-            submitter_member_id
+            min_memory_tier, infra_oom_escalations, escalation_allowed,
+            trusted_only OR authoritative_attempts >= max_attempts,
+            submitter_member_id, first_started_at_ms
      FROM jobs INDEXED BY idx_jobs_waiting
-     WHERE state IN ('queued', 'awaiting_quorum') AND canary_kind IS NULL AND lane_id = ?1
+     WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
+       AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
        AND priority <= ?2 AND (priority < ?2 OR (created_at_ms, job_id) > (?3, ?4))
+       AND isolated = 0 AND hold_until_ms <= ?6
      ORDER BY priority DESC, created_at_ms, job_id LIMIT ?5";
 const EXCLUDED_MEMBERS: &str =
     "SELECT DISTINCT member_id FROM job_leases WHERE job_id = ?1 AND member_excluded";
-const SPENT_MEMBERS: &str =
-    "SELECT member_id FROM job_leases WHERE job_id = ?1 AND reported_outcome = 'failed'
-     UNION SELECT member_id FROM quorum_votes WHERE job_id = ?1";
-const SPENT_NETWORKS: &str = "SELECT ip_prefix_16 FROM quorum_votes WHERE job_id = ?1";
+const SPENT_MEMBERS: &str = "SELECT DISTINCT member_id FROM job_leases
+     WHERE job_id = ?1 AND (reported_outcome = 'failed' OR member_retry_at_ms > ?2)";
 const BACKING_OFF: &str =
     "SELECT DISTINCT worker_id FROM job_leases WHERE job_id = ?1 AND retry_at_ms > ?2";
 
@@ -1511,38 +1670,38 @@ fn find_candidates(
     limit: u32,
 ) -> Result<Vec<JobCandidate>> {
     let mut found = Vec::new();
-    for state in [InternalJobState::AwaitingQuorum, InternalJobState::Queued] {
-        let mut stmt = conn.prepare_cached(&candidate_sql(state, filter.request_id.is_some())?)?;
-        for capability in &filter.capabilities {
-            for min_memory_tier in MemoryTier::ALL.into_iter().filter(|t| *t <= who.tier) {
-                let mut rows = stmt.query(named_params! {
-                    ":request": filter.request_id,
-                    ":lane": filter.lane_id,
-                    ":capability": capability,
-                    ":tier": min_memory_tier.as_u8(),
-                    ":member": who.member_id,
-                    ":worker": filter.worker_id,
-                    ":ip": filter.ip_prefix_16,
-                    ":trusted": filter.trusted,
-                    ":now": now,
-                    ":limit": limit,
-                })?;
-                while let Some(r) = rows.next()? {
-                    let hash = |index| -> Result<u64> { Ok(r.get::<_, i64>(index)? as u64) };
-                    found.push(JobCandidate {
-                        request_id: r.get(0)?,
-                        required_closure_id: r.get(1)?,
-                        minhash: [hash(2)?, hash(3)?, hash(4)?],
-                        min_memory_tier,
-                        est_peak_ram_mb: small(r.get(5)?),
-                        priority: r.get(6)?,
-                        created_at_ms: uint(r.get(7)?),
-                        job_id: r.get(8)?,
-                        state,
-                        attempts: small(r.get(9)?),
-                        last_epoch: r.get(10)?,
-                    });
-                }
+    let environments = serde_json::to_string(&filter.environment_ids)
+        .map_err(|_| StoreError::Invalid("invalid environment_ids"))?;
+    let mut stmt = conn.prepare_cached(&candidate_sql(filter.request_id.is_some()))?;
+    // The center builds a DAG; no worker can take one as a whole.
+    for capability in filter.capabilities.iter().filter(|c| *c != DAG_CAPABILITY) {
+        for min_memory_tier in MemoryTier::ALL.into_iter().filter(|t| *t <= who.tier) {
+            let mut rows = stmt.query(named_params! {
+                ":request": filter.request_id,
+                ":lane": filter.lane_id,
+                ":capability": capability,
+                ":tier": min_memory_tier.as_u8(),
+                ":member": who.member_id,
+                ":worker": filter.worker_id,
+                ":trusted": filter.trusted,
+                ":environments": environments,
+                ":now": now,
+                ":limit": limit,
+            })?;
+            while let Some(r) = rows.next()? {
+                let hash = |index| -> Result<u64> { Ok(r.get::<_, i64>(index)? as u64) };
+                found.push(JobCandidate {
+                    request_id: r.get(0)?,
+                    required_closure_id: r.get(1)?,
+                    minhash: [hash(2)?, hash(3)?, hash(4)?],
+                    min_memory_tier,
+                    est_peak_ram_mb: small(r.get(5)?),
+                    priority: r.get(6)?,
+                    created_at_ms: uint(r.get(7)?),
+                    job_id: r.get(8)?,
+                    attempts: small(r.get(9)?),
+                    last_epoch: r.get(10)?,
+                });
             }
         }
     }
@@ -1558,6 +1717,14 @@ fn check_filter(filter: &ClaimFilter) -> Result<()> {
         (1..=MAX_CAPABILITIES).contains(&filter.capabilities.len())
             && filter.capabilities.iter().all(|c| is_valid_identifier(c)),
         "invalid capabilities",
+    )?;
+    check(
+        filter.environment_ids.len() <= MAX_ENVIRONMENTS
+            && filter
+                .environment_ids
+                .iter()
+                .all(|e| is_valid_identifier(e)),
+        "invalid environment_ids",
     )?;
     check(
         (1..=64).contains(&filter.ip_prefix_16.len()),
@@ -1585,7 +1752,7 @@ impl Store {
     }
 
     /// Lease the best eligible job. Atomically rules out the submitter, members who
-    /// already reported a failure or voted, workers that are backing off and, unless
+    /// already reported a failure, workers that are backing off and, unless
     /// `trusted`, excluded members and jobs reserved for trusted nodes. Does
     /// not reap expired leases.
     pub fn claim(&self, filter: ClaimFilter, now_ms: u64) -> Result<Option<ClaimedJob>> {
@@ -1600,20 +1767,17 @@ impl Store {
             let Some(found) = find_candidates(conn, &filter, &who, now, 1)?.pop() else {
                 return Ok(None);
             };
-            let attempt = if found.state == InternalJobState::Queued {
-                found.attempts + 1
-            } else {
-                found.attempts
-            };
+            let attempt = found.attempts + 1;
             let epoch = found
                 .last_epoch
                 .checked_add(1)
-                .ok_or_else(|| StoreError::Corrupt("epoch overflow".into()))?;
+                .ok_or_else(|| StoreError::BadRecord("epoch overflow".into()))?;
             let lease_id = format_lease_id(ctx.take_lease_seq()?);
             conn.prepare_cached(
                 "INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16,
-                    worker_tier, epoch, attempt_no, acquired_at_ms, expires_at_ms, memory_cap_mb)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    worker_tier, epoch, attempt_no, acquired_at_ms, expires_at_ms, memory_cap_mb,
+                    trusted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?
             .execute(params![
                 lease_id,
@@ -1627,6 +1791,7 @@ impl Store {
                 now,
                 expires_at,
                 filter.memory_cap_mb,
+                filter.trusted,
             ])?;
             conn.prepare_cached(
                 "UPDATE jobs SET state = 'leased', last_epoch = ?2, updated_at_ms = ?3
@@ -1675,7 +1840,7 @@ impl Store {
             held.running(now)?;
             if held.lease_state == LeaseState::Claimed {
                 let expires_at = expires_at.min(held.run_cap(now, ctx)?);
-                charge_start(conn, &mut held, expires_at, now)?;
+                charge_start(conn, ctx, &mut held, expires_at, now)?;
             }
             Ok(uint(held.expires_at_ms))
         })
@@ -1737,7 +1902,14 @@ impl Store {
                 return Err(StoreError::AlreadyStarted);
             }
             let none = Reported::default();
-            release_lease(conn, &held, LeaseState::Declined, retry_at, &none, now)?;
+            release_lease(
+                conn,
+                &held,
+                LeaseState::Declined,
+                Bar::Worker(retry_at),
+                &none,
+                now,
+            )?;
             if held.canary && retry_at == NEVER {
                 // No other worker may take it.
                 return end_canary(conn, held.job_id, now);
@@ -1778,17 +1950,6 @@ fn check_report(report: &WorkerReport) -> Result<()> {
             check(*size_bytes >= 1, "invalid kproof size")?;
             int(*size_bytes).map(drop)
         }
-        WorkerReport::QuorumReceipt {
-            evidence,
-            required,
-            max_votes,
-        } => {
-            check(
-                (2..=8).contains(required) && (*required..=8).contains(max_votes),
-                "invalid quorum size",
-            )?;
-            evidence.validate()
-        }
     }
 }
 
@@ -1802,9 +1963,8 @@ impl Store {
             is_valid_sha256_hex(&submission.digest),
             "invalid submission digest",
         )?;
-        check_ttl(submission.settle_ttl_ms)?;
         check_report(&submission.report)?;
-        let (now, settle_at) = (int(now_ms)?, after(now_ms, submission.settle_ttl_ms)?);
+        let now = int(now_ms)?;
         self.write(Durability::Full, move |conn, ctx| {
             let held = Held::fenced(conn, &submission.lease, &submission.worker_id)?;
             if let Some((digest, reply)) = &held.submission {
@@ -1812,7 +1972,7 @@ impl Store {
                     return Err(StoreError::StaleLease("a different result was submitted"));
                 }
                 let outcome = serde_json::from_str(reply)
-                    .map_err(|_| StoreError::Corrupt("stored reply is invalid".into()))?;
+                    .map_err(|_| StoreError::BadRecord("stored reply is invalid".into()))?;
                 return Ok(SubmitReply {
                     outcome,
                     replayed: true,
@@ -1822,7 +1982,7 @@ impl Store {
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
             }
-            let outcome = apply_report(conn, ctx, &held, &submission.report, settle_at, now)?;
+            let outcome = apply_report(conn, ctx, &held, &submission.report, now)?;
             let reply = serde_json::to_string(&outcome)
                 .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
             conn.prepare_cached(
@@ -1837,37 +1997,190 @@ impl Store {
         })
     }
 
-    /// End a job whose lease cannot be served, for example because its assignment
-    /// does not encode. It is not dispatched again. A formal job then needs an
-    /// `infra_fault` receipt through `complete`.
+    /// Give an unstarted lease back because the center had trouble that may pass, such as
+    /// a read error. Costs no attempt and is not held against the worker. Nobody gets the
+    /// job for the given time. If this happens `max_transient_failures` times without a
+    /// start in between, the job is isolated: not dispatched and not ended either, until
+    /// `release_isolated`. An isolated canary simply ends.
+    pub fn postpone(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        retry_after_ms: u64,
+        now_ms: u64,
+    ) -> Result<Postponed> {
+        check_lease(lease, worker_id)?;
+        let (now, hold_until) = (int(now_ms)?, after(now_ms, retry_after_ms)?);
+        let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
+        self.write(Durability::Normal, move |conn, ctx| {
+            let held = Held::fenced(conn, &lease, &worker_id)?;
+            let answer = |count| {
+                if count >= ctx.max_transient_failures {
+                    Postponed::Isolated
+                } else {
+                    Postponed::Again { count }
+                }
+            };
+            if held.lease_state == LeaseState::Declined {
+                return Ok(answer(held.transient_failures));
+            }
+            held.running(now)?;
+            if held.lease_state != LeaseState::Claimed {
+                return Err(StoreError::AlreadyStarted);
+            }
+            let none = Reported::default();
+            release_lease(conn, &held, LeaseState::Declined, Bar::Nobody, &none, now)?;
+            let count = held.transient_failures.saturating_add(1);
+            let isolated = answer(count) == Postponed::Isolated;
+            if isolated && held.canary {
+                end_canary(conn, held.job_id, now)?;
+            } else {
+                requeue(conn, &held, Charge::Keep, held.min_tier, now)?;
+            }
+            conn.prepare_cached(
+                "UPDATE jobs SET transient_failures = ?2, hold_until_ms = ?3, isolated = ?4
+                 WHERE job_id = ?1",
+            )?
+            .execute(params![
+                held.job_id,
+                count,
+                hold_until,
+                isolated && !held.canary
+            ])?;
+            Ok(answer(count))
+        })
+    }
+
+    /// Lane and request ID of isolated jobs, oldest first. They look queued to the host.
+    pub fn isolated_jobs(&self, limit: u32) -> Result<Vec<(String, String)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT lane_id, request_id FROM jobs WHERE isolated = 1 ORDER BY job_id LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn isolated_count(&self) -> Result<u64> {
+        self.read(|conn| {
+            let count = conn
+                .prepare_cached("SELECT COUNT(*) FROM jobs WHERE isolated = 1")?
+                .query_row([], |r| r.get(0))?;
+            Ok(uint(count))
+        })
+    }
+
+    /// Dispatch an isolated job again, once an operator removed the cause. It gets at least
+    /// another hour. Returns whether it was isolated.
+    pub fn release_isolated(&self, lane_id: &str, request_id: &str, now_ms: u64) -> Result<bool> {
+        let (now, grace) = (int(now_ms)?, after(now_ms, MIN_JOB_LIMIT_MS)?);
+        let (lane_id, request_id) = (lane_id.to_owned(), request_id.to_owned());
+        self.write(Durability::Normal, move |conn, _| {
+            let changed = conn
+                .prepare_cached(
+                    "UPDATE jobs SET isolated = 0, transient_failures = 0, hold_until_ms = 0,
+                            updated_at_ms = ?3, give_up_at_ms = MAX(give_up_at_ms, ?4)
+                     WHERE lane_id = ?1 AND request_id = ?2 AND isolated = 1",
+                )?
+                .execute(params![lane_id, request_id, now, grace])?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// How reliable a member was across jobs since the given time. Canaries count like
+    /// other jobs; drafts, lack of memory and trouble of the center do not count.
+    pub fn member_faults(&self, member_id: &str, since_ms: u64) -> Result<MemberFaults> {
+        let since = int(since_ms)?;
+        self.read(|conn| {
+            let (runs, faults) = conn
+                .prepare_cached(
+                    "SELECT COUNT(*), COALESCE(SUM(
+                        l.fault AND l.reported_failure_class <> 'resource_limit'), 0)
+                     FROM job_leases l JOIN jobs j USING (job_id)
+                     WHERE l.member_id = ?1 COLLATE NOCASE AND l.started_at_ms >= ?2
+                       AND l.ip_prefix_16 <> 'center'
+                       AND j.capability <> 'lean4:l1-draft'",
+                )?
+                .query_row(params![member_id, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(MemberFaults {
+                runs: small(runs),
+                faults: small(faults),
+            })
+        })
+    }
+
+    /// End a job that can never be served, for example because its payload is missing or
+    /// damaged. It is not dispatched again. A formal job then needs an `infra_fault`
+    /// receipt through `complete`. After an error that may pass, use `decline` instead.
     pub fn abandon(
         &self,
         lease: &LeaseRef,
         worker_id: &str,
         failure_class: FailureClass,
         detail: &str,
-        settle_ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<SubmitOutcome> {
+        check(is_infra(failure_class), "invalid failure_class")?;
+        self.end_unserved(
+            lease,
+            worker_id,
+            Outcome::InfraFault,
+            failure_class,
+            detail,
+            now_ms,
+        )
+    }
+
+    /// End a job the center refutes itself without running it: `failed/proof_rejected`,
+    /// needing no second member. Refused for canaries, whose verdict belongs to the
+    /// worker.
+    pub fn reject(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<SubmitOutcome> {
+        self.end_unserved(
+            lease,
+            worker_id,
+            Outcome::Failed,
+            FailureClass::ProofRejected,
+            detail,
+            now_ms,
+        )
+    }
+
+    fn end_unserved(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        outcome: Outcome,
+        failure_class: FailureClass,
+        detail: &str,
         now_ms: u64,
     ) -> Result<SubmitOutcome> {
         check_lease(lease, worker_id)?;
-        check(is_infra(failure_class), "invalid failure_class")?;
         check_detail(Some(detail))?;
-        check_ttl(settle_ttl_ms)?;
-        let (now, settle_at) = (int(now_ms)?, after(now_ms, settle_ttl_ms)?);
+        let now = int(now_ms)?;
         let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
             let mut held = Held::fenced(conn, &lease, &worker_id)?;
             held.running(now)?;
+            if held.canary && outcome != Outcome::InfraFault {
+                return Err(StoreError::VerdictNotPermitted("job is a canary"));
+            }
             if held.lease_state == LeaseState::Claimed {
                 // A receipt needs an attempt number of at least one.
-                charge_start(conn, &mut held, settle_at, now)?;
+                charge_start(conn, ctx, &mut held, NEVER, now)?;
             }
             let reported = Reported {
-                outcome: Some(Outcome::InfraFault),
+                outcome: Some(outcome),
                 failure_class: Some(failure_class),
                 detail: Some(&detail),
             };
-            conclude(conn, ctx, &held, &reported, settle_at, now)
+            conclude(conn, ctx, &held, &reported, now)
         })
     }
 }
@@ -1877,10 +2190,8 @@ fn apply_report(
     ctx: &mut WriterCtx,
     held: &Held,
     report: &WorkerReport,
-    settle_at: i64,
     now: i64,
 ) -> Result<SubmitOutcome> {
-    let backoff = after(uint(now), ctx.retry_backoff_ms)?;
     match report {
         WorkerReport::Failed {
             detail,
@@ -1892,7 +2203,7 @@ fn apply_report(
                 detail: Some(detail),
             };
             if held.canary && *confirmations > 1 {
-                conclude(conn, ctx, held, &reported, settle_at, now)?;
+                conclude(conn, ctx, held, &reported, now)?;
                 return Ok(SubmitOutcome::AwaitingConfirmation);
             }
             let others: i64 = conn
@@ -1903,9 +2214,16 @@ fn apply_report(
                 )?
                 .query_row(params![held.job_id, held.member_id], |r| r.get(0))?;
             if held.is_draft() || small(others) + 1 >= *confirmations {
-                return conclude(conn, ctx, held, &reported, settle_at, now);
+                return conclude(conn, ctx, held, &reported, now);
             }
-            release_lease(conn, held, LeaseState::Submitted, 0, &reported, now)?;
+            release_lease(
+                conn,
+                held,
+                LeaseState::Submitted,
+                Bar::Nobody,
+                &reported,
+                now,
+            )?;
             requeue(conn, held, Charge::GiveBack, held.min_tier, now)?;
             Ok(SubmitOutcome::AwaitingConfirmation)
         }
@@ -1925,28 +2243,33 @@ fn apply_report(
                 trusted_only,
             } = *next
             else {
-                return conclude(conn, ctx, held, &reported, settle_at, now);
+                return conclude(conn, ctx, held, &reported, now);
             };
             let rises = min_tier > held.min_tier;
             let highest = held.min_tier.max(held.worker_tier).next();
             check(
                 min_tier >= held.min_tier
-                    && (!rises || held.escalation_allowed && highest.is_some_and(|t| min_tier <= t))
+                    && (!rises
+                        || held.escalation_allowed && highest.is_some_and(|t| min_tier <= t))
                     && (trusted_only || !held.trusted_only),
                 "escalation not permitted",
             )?;
-            if held.past_deadline(now) {
-                return conclude(conn, ctx, held, &reported, settle_at, now);
+            if held.is_draft() && held.is_final(now) {
+                return conclude(conn, ctx, held, &reported, now);
             }
             let outcome = SubmitOutcome::Escalated { tier: min_tier };
             if held.canary {
                 // Its only worker is too small or excluded now.
-                conclude(conn, ctx, held, &reported, settle_at, now)?;
+                conclude(conn, ctx, held, &reported, now)?;
                 return Ok(outcome);
             }
             // A larger tier keeps this worker away already.
-            let retry_at = if rises { 0 } else { backoff };
-            release_lease(conn, held, LeaseState::OomEscalated, retry_at, &reported, now)?;
+            let bar = if rises {
+                Bar::Nobody
+            } else {
+                Bar::Worker(after(uint(now), ctx.retry_backoff_ms)?)
+            };
+            release_lease(conn, held, LeaseState::OomEscalated, bar, &reported, now)?;
             conn.prepare_cached("UPDATE job_leases SET member_excluded = ?2 WHERE lease_id = ?1")?
                 .execute(params![held.lease.lease_id, exclude_member])?;
             conn.prepare_cached(
@@ -1965,11 +2288,19 @@ fn apply_report(
                 failure_class: Some(*failure_class),
                 detail: detail.as_deref(),
             };
-            if held.attempts >= held.max_attempts || held.past_deadline(now) {
-                return conclude(conn, ctx, held, &reported, settle_at, now);
+            let charge = held.blame(conn)?;
+            if held.is_final(now) {
+                return conclude(conn, ctx, held, &reported, now);
             }
-            release_lease(conn, held, LeaseState::Faulted, backoff, &reported, now)?;
-            let remaining_attempts = requeue(conn, held, Charge::Count, held.min_tier, now)?;
+            release_lease(
+                conn,
+                held,
+                LeaseState::Faulted,
+                Bar::after_fault(held, ctx, now)?,
+                &reported,
+                now,
+            )?;
+            let remaining_attempts = requeue(conn, held, charge, held.min_tier, now)?;
             Ok(SubmitOutcome::Requeued { remaining_attempts })
         }
         WorkerReport::DraftPassed { detail } => {
@@ -1981,68 +2312,19 @@ fn apply_report(
                 failure_class: None,
                 detail: detail.as_deref(),
             };
-            conclude(conn, ctx, held, &reported, settle_at, now)
+            conclude(conn, ctx, held, &reported, now)
         }
         WorkerReport::KproofUploaded { sha256, size_bytes } => {
             if held.is_draft() {
                 return Err(StoreError::VerdictNotPermitted("job is a draft"));
-            }
-            if held.mode == VerificationMode::QuorumDas {
-                return Err(StoreError::VerdictNotPermitted("job needs quorum votes"));
             }
             let reported = Reported {
                 outcome: Some(Outcome::Passed),
                 ..Reported::default()
             };
             let kproof = Some((sha256.as_str(), int(*size_bytes)?));
-            hand_to_center(conn, held, &reported, kproof, settle_at, now)?;
+            hand_to_center(conn, held, &reported, kproof, now)?;
             Ok(SubmitOutcome::VerifyingCentral)
-        }
-        WorkerReport::QuorumReceipt {
-            evidence,
-            required,
-            max_votes,
-        } => {
-            if held.is_draft() || !held.escalation_allowed {
-                return Err(StoreError::VerdictNotPermitted("job may not use a quorum"));
-            }
-            let reported = Reported {
-                outcome: Some(Outcome::Passed),
-                ..Reported::default()
-            };
-            let kproof = Some((
-                evidence.kproof_sha256.as_str(),
-                int(evidence.kproof_size_bytes)?,
-            ));
-            let tally = quorum_repo::record_vote(
-                conn,
-                &quorum_repo::Voter {
-                    job_id: held.job_id,
-                    lease_id: &held.lease.lease_id,
-                    worker_id: &held.worker_id,
-                    member_id: &held.member_id,
-                    ip_prefix_16: &held.ip_prefix_16,
-                },
-                evidence,
-                (*required, *max_votes),
-                now,
-            )?;
-            if held.canary || tally.agreeing >= tally.required || tally.votes >= tally.max_votes {
-                hand_to_center(conn, held, &reported, kproof, settle_at, now)?;
-                return Ok(if tally.agreeing >= tally.required {
-                    SubmitOutcome::QuorumReached
-                } else if tally.votes >= tally.max_votes {
-                    SubmitOutcome::QuorumSplit
-                } else {
-                    SubmitOutcome::AwaitingQuorum { votes: tally.votes }
-                });
-            }
-            release_lease(conn, held, LeaseState::Submitted, 0, &reported, now)?;
-            conn.prepare_cached(
-                "UPDATE jobs SET state = 'awaiting_quorum', updated_at_ms = ?2 WHERE job_id = ?1",
-            )?
-            .execute(params![held.job_id, now])?;
-            Ok(SubmitOutcome::AwaitingQuorum { votes: tally.votes })
         }
     }
 }
@@ -2077,7 +2359,8 @@ impl Store {
     /// same receipt again answers `Replayed`, another one `AlreadySettled`.
     ///
     /// `worker_id` is the worker holding the lease. The receipt may name another one,
-    /// because specialized lanes report a canonical worker.
+    /// because specialized lanes report a canonical worker. Once a quorum was opened on
+    /// the lease, only `infra_fault` is accepted.
     pub fn complete(
         &self,
         lease: &LeaseRef,
@@ -2120,7 +2403,14 @@ impl Store {
                 Outcome::NotRun => {
                     return Err(StoreError::VerdictNotPermitted("not_run settles nothing"))
                 }
-                Outcome::Passed => check_pass_evidence(conn, &held)?,
+                Outcome::Passed if held.reported_outcome != Some(Outcome::Passed) => {
+                    return Err(StoreError::VerdictNotPermitted(
+                        "no certificate was submitted",
+                    ))
+                }
+                Outcome::Passed | Outcome::Failed if has_quorum(conn, &held.lease.lease_id)? => {
+                    return Err(StoreError::VerdictNotPermitted("a quorum proves nothing"))
+                }
                 _ => {}
             }
             conn.prepare_cached("UPDATE job_leases SET released_at_ms = ?2 WHERE lease_id = ?1")?
@@ -2138,10 +2428,10 @@ impl Store {
         })
     }
 
-    /// The certificate of a job in `verifying_central` proves nothing: it is damaged,
-    /// forged, or the central kernel could not process it. That does not refute the
-    /// statement, so the job goes back to the queue at no cost and this worker never
-    /// gets it again. A quorum vote cast with the lease is void.
+    /// The certificate of a job in `verifying_central` proves nothing: it is damaged or
+    /// forged. That does not refute the statement, so the job goes back to the queue at
+    /// no cost, and this member never gets it again. Not for trouble of the center
+    /// itself: then try again later with `begin_verification`.
     pub fn reject_evidence(
         &self,
         lease: &LeaseRef,
@@ -2154,100 +2444,145 @@ impl Store {
         let now = int(now_ms)?;
         let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
         self.write(Durability::Full, move |conn, _| {
-            let held = Held::fenced(conn, &lease, &worker_id)?;
-            if held.state != InternalJobState::VerifyingCentral || held.released {
-                return Err(StoreError::StaleLease("job is not awaiting a verdict"));
-            }
-            if held.canary {
-                return Err(StoreError::VerdictNotPermitted("job is a canary"));
-            }
+            let held = Held::awaiting_verdict(conn, &lease, &worker_id)?;
             let reported = Reported {
                 outcome: Some(Outcome::InfraFault),
                 failure_class: Some(FailureClass::Environment),
                 detail: Some(&detail),
             };
-            release_lease(conn, &held, LeaseState::Faulted, NEVER, &reported, now)?;
-            conn.prepare_cached("DELETE FROM quorum_votes WHERE lease_id = ?1")?
-                .execute([&held.lease.lease_id])?;
+            release_lease(
+                conn,
+                &held,
+                LeaseState::Faulted,
+                Bar::Member(NEVER),
+                &reported,
+                now,
+            )?;
+            conn.prepare_cached(
+                "UPDATE job_leases SET evidence_rejected_at_ms = ?2 WHERE lease_id = ?1",
+            )?
+            .execute(params![held.lease.lease_id, now])?;
             requeue(conn, &held, Charge::GiveBack, held.min_tier, now).map(drop)
         })
     }
 
-    /// Give the center more time for a job in `verifying_central`.
-    pub fn extend_verification(
+    /// Call right before each check of a submitted certificate, when the kernel is ready
+    /// to take it. Counted before the work, so a certificate that brings the center down
+    /// is counted too. After `max_central_attempts` the job gets `GaveUp`: its report
+    /// becomes `infra_fault/environment` and waits for a receipt like any other. That
+    /// is no fault of the worker.
+    pub fn begin_verification(
         &self,
         lease: &LeaseRef,
         worker_id: &str,
-        ttl_ms: u64,
         now_ms: u64,
-    ) -> Result<u64> {
+    ) -> Result<CentralAttempt> {
         check_lease(lease, worker_id)?;
-        check_ttl(ttl_ms)?;
-        let expires_at = after(now_ms, ttl_ms)?;
+        let now = int(now_ms)?;
         let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
-        self.write(Durability::Normal, move |conn, _| {
-            let held = Held::fenced(conn, &lease, &worker_id)?;
-            if held.state != InternalJobState::VerifyingCentral || held.released {
-                return Err(StoreError::StaleLease("job is not awaiting a verdict"));
+        self.write(Durability::Full, move |conn, ctx| {
+            let held = Held::awaiting_verdict(conn, &lease, &worker_id)?;
+            match held.reported_outcome {
+                Some(Outcome::Passed) => {}
+                Some(Outcome::InfraFault) => return Ok(CentralAttempt::GaveUp),
+                _ => {
+                    return Err(StoreError::VerdictNotPermitted(
+                        "no certificate was submitted",
+                    ))
+                }
             }
-            if held.canary {
-                return Err(StoreError::VerdictNotPermitted("job is a canary"));
+            if held.central_attempts < ctx.max_central_attempts {
+                let number = held.central_attempts + 1;
+                conn.prepare_cached(
+                    "UPDATE job_leases SET central_attempts = ?2 WHERE lease_id = ?1",
+                )?
+                .execute(params![held.lease.lease_id, number])?;
+                return Ok(CentralAttempt::Begun { number });
             }
-            conn.prepare_cached("UPDATE job_leases SET expires_at_ms = ?2 WHERE lease_id = ?1")?
-                .execute(params![held.lease.lease_id, expires_at])?;
-            Ok(uint(expires_at))
+            let reported = Reported {
+                outcome: Some(Outcome::InfraFault),
+                failure_class: Some(FailureClass::Environment),
+                detail: Some("central_verification_failed"),
+            };
+            conn.prepare_cached(
+                "UPDATE job_leases SET reported_outcome = ?2, reported_failure_class = ?3,
+                        reported_detail = ?4
+                 WHERE lease_id = ?1",
+            )?
+            .execute(params![
+                held.lease.lease_id,
+                reported.outcome.as_ref().map(enum_text).transpose()?,
+                reported.failure_class.as_ref().map(enum_text).transpose()?,
+                reported.detail,
+            ])?;
+            conn.prepare_cached("UPDATE jobs SET updated_at_ms = ?2 WHERE job_id = ?1")?
+                .execute([held.job_id, now])?;
+            Ok(CentralAttempt::GaveUp)
         })
     }
 
-    /// Real jobs in `verifying_central`, oldest first. After a restart, resume or extend
-    /// these before the first `reap_expired`.
-    pub fn pending_verifications(&self, limit: u32) -> Result<Vec<PendingVerification>> {
+    /// How many certificates of this member the center found worthless since the given
+    /// time, that is, calls of `reject_evidence`. For limits and alarms.
+    pub fn invalid_certificates(&self, member_id: &str, since_ms: u64) -> Result<u32> {
+        let since = int(since_ms)?;
+        self.read(|conn| {
+            let count = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM job_leases
+                     WHERE member_id = ?1 COLLATE NOCASE AND evidence_rejected_at_ms >= ?2",
+                )?
+                .query_row(params![member_id, since], |r| r.get(0))?;
+            Ok(small(count))
+        })
+    }
+
+    /// Real jobs in `verifying_central` by ascending lease ID, after the one given. Go
+    /// through all pages, or certificates still being checked hide verdicts that only
+    /// lack a signature. These jobs wait as long as it takes; nothing needs extending.
+    pub fn pending_verifications(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<PendingVerification>> {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {LEASE_COLUMNS}, j.lane_id, j.canary_kind IS NOT NULL, l.reported_outcome,
+                "SELECT {LEASE_COLUMNS}, j.lane_id, l.reported_outcome,
                         l.reported_failure_class, l.reported_detail, l.kproof_sha256,
-                        j.verification_mode
+                        j.verification_mode,
+                        EXISTS (SELECT 1 FROM quorums q WHERE q.lease_id = l.lease_id)
                  FROM job_leases l JOIN jobs j USING (job_id)
                  WHERE l.released_at_ms IS NULL AND l.lease_state = 'submitted'
-                   AND j.canary_kind IS NULL
-                 ORDER BY l.lease_id LIMIT ?1"
+                   AND l.reported_outcome IS NOT NULL
+                   AND j.canary_kind IS NULL AND l.lease_id > ?1
+                 ORDER BY l.lease_id LIMIT ?2"
             ))?;
-            let mut rows = stmt.query([limit])?;
+            let mut rows = stmt.query(params![after.unwrap_or(""), limit])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 out.push(PendingVerification {
                     lease: lease_from_row(r)?,
                     lane_id: r.get(7)?,
-                    canary: r.get(8)?,
-                    reported_outcome: parse_enum(r.get(9)?)?,
-                    reported_failure_class: optional_enum(r.get(10)?)?,
-                    reported_detail: r.get(11)?,
-                    kproof_sha256: r.get(12)?,
-                    mode: parse_enum(r.get(13)?)?,
+                    reported_outcome: parse_enum(r.get(8)?)?,
+                    reported_failure_class: optional_enum(r.get(9)?)?,
+                    reported_detail: r.get(10)?,
+                    kproof_sha256: r.get(11)?,
+                    mode: parse_enum(r.get(12)?)?,
+                    has_quorum: r.get(13)?,
                 });
             }
             Ok(out)
         })
     }
 
-    /// Return expired leases to the queue and end queued jobs whose deadline has
-    /// passed, at most `limit` of each per call. An execution
+    /// Return expired leases to the queue and end waiting jobs whose run budget is used
+    /// up, at most `limit` of each per call. Jobs that never started wait for as long as
+    /// it takes, see decision D29. An execution
     /// that had started counts as an attempt; after the last one the job is
     /// `exhausted`. A claim that never started costs the job nothing and is counted
     /// against the worker.
     pub fn reap_expired(&self, now_ms: u64, limit: u32) -> Result<ReapSummary> {
         let now = int(now_ms)?;
-        let overdue = move |conn: &Connection| -> Result<Vec<(i64, String, String, bool)>> {
-            let mut stmt = conn.prepare_cached(
-                "SELECT job_id, lane_id, request_id, canary_kind IS NOT NULL FROM jobs
-                 WHERE state IN ('queued', 'awaiting_quorum') AND deadline_ms <= ?1
-                 ORDER BY deadline_ms LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![now, limit], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        };
+        let overdue = move |conn: &Connection| overdue(conn, now, limit);
         let find = move |conn: &Connection| -> Result<Vec<String>> {
             let mut stmt = conn.prepare_cached(
                 "SELECT lease_id FROM job_leases
@@ -2266,22 +2601,22 @@ impl Store {
                 let Some(held) = Held::load(conn, &lease_id)? else {
                     continue;
                 };
-                if expire(conn, ctx, &held, now)? {
-                    summary.exhausted.push(held.key());
-                } else if !held.canary {
-                    summary.requeued.push(held.key());
+                let (key, canary) = (held.key(), held.canary);
+                let list = match expire(conn, ctx, held, now)? {
+                    Expired::Requeued => &mut summary.requeued,
+                    Expired::Exhausted => &mut summary.exhausted,
+                };
+                if !canary {
+                    list.push(key);
                 }
             }
-            for (job_id, lane_id, request_id, canary) in overdue(conn)? {
-                conn.prepare_cached(
-                    "UPDATE jobs SET state = 'exhausted', outcome = 'infra_fault',
-                            failure_class = 'timeout', detail = 'deadline_exceeded',
-                            updated_at_ms = ?2 WHERE job_id = ?1",
-                )?
-                .execute([job_id, now])?;
-                if !canary {
-                    ctx.unsettled = ctx.unsettled.saturating_sub(1);
-                    summary.exhausted.push((lane_id, request_id));
+            for end in overdue(conn)? {
+                // The verdict needs a lease to sign for.
+                let held =
+                    center_lease(conn, ctx, end.job_id, &end.worker_id, &end.member_id, now)?;
+                time_out(conn, ctx, &held, end.class, "deadline_exceeded", now)?;
+                if !held.canary {
+                    summary.timed_out.push(held.key());
                 }
             }
             Ok(summary)
@@ -2289,29 +2624,42 @@ impl Store {
     }
 }
 
-/// Returns whether the job is exhausted.
-fn expire(conn: &Connection, ctx: &mut WriterCtx, held: &Held, now: i64) -> Result<bool> {
-    let started = held.lease_state != LeaseState::Claimed;
-    let detail = match held.lease_state {
-        LeaseState::Claimed => "lease_expired_before_start",
-        LeaseState::Submitted => "central_verification_expired",
-        _ => "lease_expired",
+enum Expired {
+    Requeued,
+    Exhausted,
+}
+
+/// The worker of an unsubmitted lease did not come back in time.
+fn expire(conn: &Connection, ctx: &mut WriterCtx, held: Held, now: i64) -> Result<Expired> {
+    let started = held.lease_state == LeaseState::Started;
+    let detail = if started {
+        "lease_expired"
+    } else {
+        "lease_expired_before_start"
     };
-    let reported = Reported {
-        outcome: Some(Outcome::InfraFault),
-        failure_class: Some(FailureClass::Timeout),
-        detail: Some(detail),
-    };
-    let retry_at = after(uint(now), ctx.retry_backoff_ms)?;
-    release_lease(conn, held, LeaseState::Expired, retry_at, &reported, now)?;
     if !started {
         conn.prepare_cached(
             "UPDATE workers SET unstarted_leases = unstarted_leases + 1 WHERE worker_id = ?1",
         )?
         .execute([&held.worker_id])?;
     }
-    let out_of_attempts = started && held.attempts >= held.max_attempts;
-    if out_of_attempts || held.past_deadline(now) {
+    let charge = if started {
+        held.blame(conn)?
+    } else {
+        Charge::Keep
+    };
+    let reported = Reported {
+        outcome: Some(Outcome::InfraFault),
+        failure_class: Some(FailureClass::Timeout),
+        detail: Some(detail),
+    };
+    let bar = if started {
+        Bar::after_fault(&held, ctx, now)?
+    } else {
+        Bar::Worker(after(uint(now), ctx.retry_backoff_ms)?)
+    };
+    release_lease(conn, &held, LeaseState::Expired, bar, &reported, now)?;
+    if started && held.attempts >= held.max_attempts && held.is_final(now) {
         let verdict = DraftResult {
             outcome: Outcome::InfraFault,
             failure_class: Some(FailureClass::Timeout),
@@ -2321,17 +2669,140 @@ fn expire(conn: &Connection, ctx: &mut WriterCtx, held: &Held, now: i64) -> Resu
         settle(
             conn,
             ctx,
-            held,
+            &held,
             InternalJobState::Exhausted,
             &verdict,
             None,
             now,
         )?;
-        return Ok(!held.canary);
+        return Ok(Expired::Exhausted);
     }
-    let charge = if started { Charge::Count } else { Charge::Keep };
-    requeue(conn, held, charge, held.min_tier, now)?;
-    Ok(false)
+    requeue(conn, &held, charge, held.min_tier, now)?;
+    Ok(Expired::Requeued)
+}
+
+struct Overdue {
+    job_id: i64,
+    /// Of the last lease.
+    worker_id: String,
+    member_id: String,
+    class: FailureClass,
+}
+
+/// Waiting jobs that ran before and are to end now:
+/// - all of them at the limit for the whole job, for want of a usable environment;
+/// - with the run budget used up, drafts, and formal jobs for which two members lacked
+///   memory at the tier now required while no machine of the center is there to decide.
+fn overdue(conn: &Connection, now: i64, limit: u32) -> Result<Vec<Overdue>> {
+    const LAST_LEASE: &str = "SELECT j.job_id, l.worker_id, l.member_id, j.capability
+        FROM jobs j JOIN job_leases l ON l.job_id = j.job_id AND l.epoch = j.last_epoch
+        WHERE j.state = 'queued' AND NOT j.isolated";
+    let mut found = Vec::new();
+    let mut collect = |rest: &str, class: fn(String) -> FailureClass| -> Result<()> {
+        let mut stmt = conn.prepare_cached(&format!("{LAST_LEASE} {rest} LIMIT ?2"))?;
+        let mut rows = stmt.query(params![now, limit])?;
+        while let Some(r) = rows.next()? {
+            found.push(Overdue {
+                job_id: r.get(0)?,
+                worker_id: r.get(1)?,
+                member_id: r.get(2)?,
+                class: class(r.get(3)?),
+            });
+        }
+        Ok(())
+    };
+    collect("AND j.give_up_at_ms <= ?1 ORDER BY j.give_up_at_ms", |_| {
+        FailureClass::Environment
+    })?;
+    collect(
+        "AND j.deadline_ms <= ?1 AND j.give_up_at_ms > ?1
+         AND (j.capability = 'lean4:l1-draft' OR NOT j.trusted_only AND 2 <= (
+            SELECT COUNT(DISTINCT o.member_id COLLATE NOCASE) FROM job_leases o
+            WHERE o.job_id = j.job_id AND o.member_excluded
+              AND o.worker_tier >= j.min_memory_tier))
+         ORDER BY j.deadline_ms",
+        |capability| {
+            if capability == DRAFT_CAPABILITY {
+                FailureClass::Timeout
+            } else {
+                FailureClass::ResourceLimit
+            }
+        },
+    )?;
+    Ok(found)
+}
+
+/// End a job whose time is used up. The lease becomes, or stays, the one the
+/// receipt is signed for. It waits for the signature without a time limit.
+fn time_out(
+    conn: &Connection,
+    ctx: &mut WriterCtx,
+    held: &Held,
+    class: FailureClass,
+    detail: &str,
+    now: i64,
+) -> Result<()> {
+    let reported = Reported {
+        outcome: Some(Outcome::InfraFault),
+        failure_class: Some(class),
+        detail: Some(detail),
+    };
+    conclude(conn, ctx, held, &reported, now).map(drop)
+}
+
+/// Give the center a lease of its own on a queued job, to sign a verdict no worker
+/// reported. It runs nothing, so it uses an attempt only if there was none yet.
+pub(crate) fn center_lease(
+    conn: &Connection,
+    ctx: &mut WriterCtx,
+    job_id: i64,
+    worker_id: &str,
+    member_id: &str,
+    now: i64,
+) -> Result<Held> {
+    let lease_id = format_lease_id(ctx.take_lease_seq()?);
+    conn.prepare_cached(
+        "UPDATE jobs SET state = 'verifying_central', last_epoch = last_epoch + 1,
+                authoritative_attempts = MAX(authoritative_attempts, 1), updated_at_ms = ?2,
+                first_started_at_ms = COALESCE(first_started_at_ms, ?2)
+         WHERE job_id = ?1 AND state = 'queued'",
+    )?
+    .execute(params![job_id, now])?;
+    conn.prepare_cached(
+        "INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16, worker_tier,
+            memory_cap_mb, epoch, attempt_no, lease_state, acquired_at_ms, started_at_ms,
+            expires_at_ms)
+         SELECT ?2, job_id, ?3, ?4, 'center', min_memory_tier,
+                MAX(est_peak_ram_mb, 1), last_epoch,
+                authoritative_attempts, 'submitted', ?5, ?5, ?6
+         FROM jobs WHERE job_id = ?1 AND state = 'verifying_central'",
+    )?
+    .execute(params![job_id, lease_id, worker_id, member_id, now, NEVER])?;
+    Held::load(conn, &lease_id)?.ok_or(StoreError::UnknownJob)
+}
+
+/// Put a job the center holds back into the queue, at no cost.
+pub(crate) fn take_back(conn: &Connection, job_id: i64, now: i64) -> Result<()> {
+    let lease_id: Option<String> = conn
+        .prepare_cached(
+            "SELECT lease_id FROM job_leases WHERE job_id = ?1 AND released_at_ms IS NULL",
+        )?
+        .query_row([job_id], |r| r.get(0))
+        .optional()?;
+    let Some(lease_id) = lease_id else {
+        return Ok(());
+    };
+    let held = Held::load(conn, &lease_id)?.ok_or(StoreError::UnknownJob)?;
+    let none = Reported::default();
+    release_lease(
+        conn,
+        &held,
+        LeaseState::Revoked,
+        Bar::Worker(NEVER),
+        &none,
+        now,
+    )?;
+    requeue(conn, &held, Charge::GiveBack, held.min_tier, now).map(drop)
 }
 
 /// Take all running leases away from a worker. The jobs lose no attempt, so a
@@ -2352,7 +2823,7 @@ pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64)
             conn,
             &held,
             LeaseState::Revoked,
-            NEVER,
+            Bar::Worker(NEVER),
             &Reported::default(),
             now,
         )?;
@@ -2364,21 +2835,6 @@ pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64)
         revoked += 1;
     }
     Ok(revoked)
-}
-
-fn check_pass_evidence(conn: &Connection, held: &Held) -> Result<()> {
-    if held.reported_outcome != Some(Outcome::Passed) {
-        return Err(StoreError::VerdictNotPermitted(
-            "no certificate was submitted",
-        ));
-    }
-    if held.mode == VerificationMode::QuorumDas {
-        let tally = quorum_repo::tally(conn, held.job_id, &held.lease.lease_id)?;
-        if tally.agreeing < tally.required {
-            return Err(StoreError::VerdictNotPermitted("not enough equal votes"));
-        }
-    }
-    Ok(())
 }
 
 fn replay_completion(
@@ -2405,33 +2861,37 @@ impl Store {
     /// Delete jobs settled before `before_ms`, oldest first, at most `limit`, with
     /// their leases, receipts and unshared payloads. Nothing is ever deleted unless
     /// this is called: the host treats an unknown request as a permanent failure.
-    /// Jobs with a pending spot audit are kept.
     pub fn prune_settled(&self, before_ms: u64, limit: u32) -> Result<Vec<(String, String)>> {
         let before = int(before_ms)?;
-        let pruned = self.write(Durability::Normal, move |conn, _| {
+        let (pruned, files) = self.write(Durability::Normal, move |conn, _| {
             let rows: Vec<(i64, String, String, String)> = conn
                 .prepare_cached(
-                    "SELECT job_id, lane_id, request_id, payload_sha256 FROM jobs j
+                    "SELECT job_id, lane_id, request_id, payload_sha256 FROM jobs
                      WHERE state IN ('completed', 'exhausted') AND updated_at_ms < ?1
-                       AND NOT EXISTS (SELECT 1 FROM spot_audits a
-                                       WHERE a.job_id = j.job_id AND a.audit_state = 'pending')
                      ORDER BY updated_at_ms LIMIT ?2",
                 )?
                 .query_map(params![before, limit], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
+            let mut files = Vec::new();
             for row in &rows {
+                files.push(row.3.clone());
+                files.extend(texts(
+                    conn,
+                    "SELECT source_sha256 FROM dag_sources WHERE job_id = ?1",
+                    [row.0],
+                )?);
                 conn.prepare_cached("DELETE FROM jobs WHERE job_id = ?1")?
                     .execute([row.0])?;
             }
-            Ok(rows)
+            Ok((rows, files))
         })?;
-        self.remove_unused_payloads(pruned.iter().map(|row| row.3.clone()).collect())?;
+        self.remove_unused_payloads(files)?;
         Ok(pruned.into_iter().map(|row| (row.1, row.2)).collect())
     }
 
-    /// Remove payload files no job refers to, left behind by a crash between writing
+    /// Remove payload and DAG source files no job refers to, left behind by a crash between writing
     /// the file and committing the job. Returns how many were removed.
     pub fn sweep_payloads(&self) -> Result<usize> {
         self.remove_unused_payloads(self.inner.payloads.list()?)
@@ -2440,8 +2900,10 @@ impl Store {
     fn remove_unused_payloads(&self, digests: Vec<String>) -> Result<usize> {
         let _held = self.inner.payloads.hold_exclusive();
         self.read(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM jobs WHERE payload_sha256 = ?1)")?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE payload_sha256 = ?1)
+                     OR EXISTS (SELECT 1 FROM dag_sources WHERE source_sha256 = ?1)",
+            )?;
             let mut removed = 0;
             for sha256 in digests {
                 if !stmt.query_row([&sha256], |r| r.get::<_, bool>(0))? {
@@ -2473,16 +2935,14 @@ mod tests {
     fn dispatch_reads_one_ordered_index_range() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
-        for state in [InternalJobState::Queued, InternalJobState::AwaitingQuorum] {
-            let any = plan(&conn, &candidate_sql(state, false).unwrap());
-            let range =
-                "idx_jobs_dispatch (state=? AND lane_id=? AND capability=? AND min_memory_tier=?)";
-            assert!(any.contains(range), "{any}");
-            assert!(!any.contains("SCAN"), "{any}");
-            assert!(!any.contains("TEMP B-TREE"), "{any}");
-            let named = plan(&conn, &candidate_sql(state, true).unwrap());
-            assert!(named.contains("(lane_id=? AND request_id=?)"), "{named}");
-        }
+        let any = plan(&conn, &candidate_sql(false));
+        let range = "idx_jobs_dispatch (lane_id=? AND capability=? AND min_memory_tier=?)";
+        assert!(any.contains(range), "{any}");
+        assert!(!any.contains("SCAN j\n"), "{any}");
+        assert!(!any.contains("SCAN jobs"), "{any}");
+        assert!(!any.contains("TEMP B-TREE"), "{any}");
+        let named = plan(&conn, &candidate_sql(true));
+        assert!(named.contains("(lane_id=? AND request_id=?)"), "{named}");
     }
 
     #[test]
@@ -2504,7 +2964,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::configure(&conn).unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
-        let sql = candidate_sql(InternalJobState::Queued, false).unwrap();
+        let sql = candidate_sql(false);
         let mut stmt = conn.prepare(&sql).unwrap();
         for round in 0..3 {
             for i in 1..=stmt.parameter_count() {

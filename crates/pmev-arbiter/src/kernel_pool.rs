@@ -8,6 +8,8 @@ mod base;
 mod process;
 mod sieve;
 mod staging;
+#[cfg(test)]
+mod tests;
 mod workers;
 
 use std::fmt;
@@ -23,8 +25,8 @@ pub use base::{BaseError, BaseInventory, BaseRoot};
 pub(crate) use process::{clean_command, Fault, LineProcess, Watch, MAX_REQUEST_LINE};
 pub(crate) use staging::hash_file;
 pub use staging::{KProof, KProofError, StagedProof, Staging};
-pub use workers::{PoolLimits, PoolStatus};
 pub(crate) use workers::{Engine, Health, RunError, WorkerPool};
+pub use workers::{PoolLimits, PoolStatus};
 
 use crate::guard_v2::ALLOWED_AXIOMS;
 

@@ -1,0 +1,27 @@
+[Unit]
+Description=ProofMesh shadow relay in front of the previous verifier
+After=network.target
+
+[Service]
+User=proofmesh
+Group=proofmesh
+EnvironmentFile=/etc/proofmesh/pmev-shadow.env
+ExecStart=/opt/pmev/pmev-shadow serve
+# Host 的请求都经过这里，退出后要尽快恢复。
+Restart=always
+RestartSec=1
+TimeoutStopSec=60
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pmev-shadow
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=1G
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

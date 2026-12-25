@@ -2,6 +2,7 @@
 
 use pmev_server::app;
 use pmev_server::config::ServerConfig;
+use pmev_server::shutdown_signal;
 use std::process::ExitCode;
 use tokio::sync::watch;
 
@@ -31,38 +32,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (stop, shutdown) = watch::channel(false);
         // Installed first, so a signal during startup is not lost.
         let signal = shutdown_signal()?;
-        let server = app::start(config, shutdown).await?;
+        // Starting can take a while when verdicts have to be recovered first.
         tokio::spawn(async move {
             signal.await;
             tracing::info!("shutting down");
             let _ = stop.send(true);
         });
+        let server = app::start(config, shutdown).await?;
         server.wait().await?;
         Ok(())
-    })
-}
-
-#[cfg(unix)]
-fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
-}
-
-#[cfg(windows)]
-fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
-    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
-    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
-    Ok(async move {
-        tokio::select! {
-            _ = ctrl_c.recv() => {}
-            _ = ctrl_break.recv() => {}
-        }
     })
 }

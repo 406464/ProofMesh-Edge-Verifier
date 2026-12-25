@@ -32,14 +32,25 @@ pub enum StoreError {
     /// The verdict lacks the evidence its verification mode demands.
     #[error("verdict not permitted: {0}")]
     VerdictNotPermitted(&'static str),
+    /// The quorum or DAG has another revision than expected, or no quorum was opened.
+    #[error("state changed meanwhile")]
+    RevisionConflict,
     #[error("database is busy")]
     Busy,
     #[error("store directory is in use by another process")]
     AlreadyOpen,
     #[error("database schema {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
-    #[error("corrupt store: {0}")]
+    /// The stored content of one job is missing or damaged. The store works otherwise.
+    #[error("corrupt payload: {0}")]
     Corrupt(String),
+    /// One row has an impossible value. Not a reason to end the job, nor to stop.
+    #[error("invalid record: {0}")]
+    BadRecord(String),
+    /// The database itself is damaged. From then on every call returns this, see
+    /// `Store::is_damaged`. Do not end jobs one by one.
+    #[error("corrupt database: {0}")]
+    DatabaseCorrupt(String),
     #[error("I/O error: {0}")]
     Io(String),
     #[error("database error: {0}")]
@@ -56,7 +67,7 @@ impl From<rusqlite::Error> for StoreError {
         match err.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
-                Self::Corrupt(err.to_string())
+                Self::DatabaseCorrupt(err.to_string())
             }
             _ => Self::Sqlite(err.to_string()),
         }

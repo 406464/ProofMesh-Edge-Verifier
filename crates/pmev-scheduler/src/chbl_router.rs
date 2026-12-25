@@ -8,10 +8,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use pmev_contract::tier::MemoryTier;
 
-use crate::digest::NodeDigest;
+use crate::digest::{Baseline, BaselineOutcome, Delta, DeltaOutcome, DigestError, NodeDigest};
 use crate::mix64;
 
 pub const MAX_CLOSURE_MODULES: usize = 16_384;
@@ -35,6 +36,13 @@ const DEFER_GAIN_BYTES: u64 = 64 << 20;
 /// After this many urgent placements in a row, one ordinary job goes first.
 const URGENT_BURST: u32 = 7;
 const MAX_DEFERRALS_PER_CALL: usize = 64;
+/// Default heap memory for the digests of all nodes together.
+pub const DIGEST_BUDGET_BYTES: usize = 96 << 20;
+/// Untrusted nodes may use this share of the budget, so that a crowd of new accounts
+/// cannot push out the digests of trusted ones.
+const UNTRUSTED_BUDGET_PERCENT: usize = 75;
+/// Room that must be left before a node is asked for a baseline.
+const DIGEST_RESERVE_BYTES: usize = 64 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterError {
@@ -104,6 +112,15 @@ impl Closure {
         })
     }
 
+    /// Of a job whose needs are unknown. Placement then goes by load.
+    pub fn empty() -> Self {
+        Self {
+            sample: Vec::new(),
+            total_bytes: 0,
+            anchors: anchors(&[]),
+        }
+    }
+
     pub fn anchors(&self) -> [u64; ANCHORS] {
         self.anchors
     }
@@ -170,9 +187,37 @@ pub struct NodeSpec {
     pub trusted: bool,
 }
 
+/// What the open claim of a node can take. The center derives it; nothing here is taken
+/// from the node without a check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    /// Bit set of the job classes the node may run. The caller assigns the bits.
+    pub classes: u64,
+    pub memory_cap_mb: u32,
+    /// Bit set of the environments whose toolchain the node has.
+    pub environments: u64,
+}
+
+impl Default for Offer {
+    /// No restriction.
+    fn default() -> Self {
+        Self {
+            classes: u64::MAX,
+            memory_cap_mb: u32::MAX,
+            environments: u64::MAX,
+        }
+    }
+}
+
+fn names(list: &[String], member: &str) -> bool {
+    list.iter().any(|m| m.eq_ignore_ascii_case(member))
+}
+
 #[derive(Debug)]
 struct Node {
     spec: NodeSpec,
+    /// Of the latest claim, also while the node is busy.
+    offer: Offer,
     digest: NodeDigest,
     in_flight: u32,
     waiting: bool,
@@ -195,8 +240,16 @@ impl Node {
         self.active()
             && self.spec.tier >= job.min_tier
             && (self.spec.trusted || !job.trusted_only)
-            && job.submitter.as_deref() != Some(self.spec.member_id.as_str())
-            && !job.excluded_members.contains(&self.spec.member_id)
+            && self.offer.classes & job.classes != 0
+            && self.offer.environments & job.environments != 0
+            && self.offer.memory_cap_mb >= job.peak_ram_mb
+            && !job
+                .submitter
+                .as_ref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(&self.spec.member_id))
+            && (self.spec.trusted || !names(&job.excluded_members, &self.spec.member_id))
+            && !names(&job.spent_members, &self.spec.member_id)
+            && !job.barred_workers.contains(&self.spec.worker_id)
     }
 
     /// Stops early once the sum passes `limit`; the result is then a lower bound.
@@ -232,17 +285,47 @@ struct TierLoad {
 
 #[derive(Clone, Debug)]
 pub struct JobDemand {
-    pub closure: Closure,
+    pub closure: Arc<Closure>,
     pub min_tier: MemoryTier,
+    /// Bits of [`Offer::classes`], any of which admits the job.
+    pub classes: u64,
+    /// Bits of [`Offer::environments`], any of which admits the job.
+    pub environments: u64,
+    pub peak_ram_mb: u32,
     /// `None` when the Host does not name a submitter; self-verification then cannot be
     /// ruled out and [`Placement::submitter_unknown`] is set.
     pub submitter: Option<String>,
     pub trusted_only: bool,
+    /// Members whose resource reports were used up. Does not apply to trusted nodes.
     pub excluded_members: Vec<String>,
+    /// Members that reported a failure already. Applies to every node.
+    pub spent_members: Vec<String>,
+    /// Workers that may not have the job back yet.
+    pub barred_workers: Vec<String>,
     /// Glue checks: the Host waits about 20 s for them, so they go first and never wait
     /// for a better node.
     pub urgent: bool,
     pub queued_at_ms: u64,
+}
+
+impl JobDemand {
+    /// A job without restrictions, queued at time zero.
+    pub fn new(closure: Arc<Closure>, min_tier: MemoryTier) -> Self {
+        Self {
+            closure,
+            min_tier,
+            classes: u64::MAX,
+            environments: u64::MAX,
+            peak_ram_mb: 0,
+            submitter: None,
+            trusted_only: false,
+            excluded_members: Vec::new(),
+            spent_members: Vec::new(),
+            barred_workers: Vec::new(),
+            urgent: false,
+            queued_at_ms: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,7 +354,7 @@ struct RingPoint {
     node: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Router {
     nodes: Vec<Option<Node>>,
     free: Vec<u32>,
@@ -283,15 +366,41 @@ pub struct Router {
     seen: Vec<u64>,
     stamp: u64,
     urgent_streak: u32,
+    /// Heap memory of all digests, and the part held by untrusted nodes.
+    digest_bytes: usize,
+    untrusted_digest_bytes: usize,
+    digest_budget: usize,
 }
 
 fn tier_index(tier: MemoryTier) -> usize {
     usize::from(tier.as_u8() - 1)
 }
 
+impl Default for Router {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Router {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_digest_budget(DIGEST_BUDGET_BYTES)
+    }
+
+    pub fn with_digest_budget(digest_budget: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            rings: Default::default(),
+            load: Default::default(),
+            seen: Vec::new(),
+            stamp: 0,
+            urgent_streak: 0,
+            digest_bytes: 0,
+            untrusted_digest_bytes: 0,
+            digest_budget,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -335,6 +444,7 @@ impl Router {
         self.index.insert(spec.worker_id.clone(), id);
         self.nodes[id as usize] = Some(Node {
             spec,
+            offer: Offer::default(),
             digest: NodeDigest::new(),
             in_flight: 0,
             waiting: false,
@@ -347,7 +457,8 @@ impl Router {
     }
 
     pub fn remove(&mut self, worker_id: &str) -> bool {
-        // Take the node out of the load totals before dropping it.
+        // Take the node out of the totals before dropping it.
+        self.with_digest(worker_id, |d| *d = NodeDigest::new());
         if !self.mutate(worker_id, |n| n.quarantined = true) {
             return false;
         }
@@ -426,6 +537,37 @@ impl Router {
         self.mutate(worker_id, |n| n.waiting = waiting)
     }
 
+    /// Records an open claim together with its limits.
+    pub fn set_offer(&mut self, worker_id: &str, offer: Offer) -> bool {
+        self.mutate(worker_id, |n| {
+            n.offer = offer;
+            n.waiting = true;
+        })
+    }
+
+    /// Nodes that can take a job now.
+    pub fn ready(&self) -> usize {
+        self.totals(MemoryTier::T1_16G).ready as usize
+    }
+
+    /// Forgets all open claims. Call it before offering the current ones.
+    pub fn clear_waiting(&mut self) {
+        for node in self.nodes.iter_mut().flatten() {
+            Self::account(&mut self.load, node, false);
+            node.waiting = false;
+            Self::account(&mut self.load, node, true);
+        }
+    }
+
+    pub fn spec(&self, worker_id: &str) -> Option<&NodeSpec> {
+        Some(&self.node(*self.index.get(worker_id)?)?.spec)
+    }
+
+    /// Values outside `1..=MAX_SLOTS` are moved into that range.
+    pub fn set_slots(&mut self, worker_id: &str, slots: u32) -> bool {
+        self.mutate(worker_id, |n| n.spec.slots = slots.clamp(1, MAX_SLOTS))
+    }
+
     pub fn set_quarantined(&mut self, worker_id: &str, quarantined: bool) -> bool {
         self.mutate(worker_id, |n| n.quarantined = quarantined)
     }
@@ -457,9 +599,84 @@ impl Router {
         self.mutate(worker_id, |n| n.in_flight = n.in_flight.saturating_sub(1))
     }
 
-    pub fn digest_mut(&mut self, worker_id: &str) -> Option<&mut NodeDigest> {
+    pub fn digest(&self, worker_id: &str) -> Option<&NodeDigest> {
+        Some(&self.node(*self.index.get(worker_id)?)?.digest)
+    }
+
+    /// The only way a digest changes, so the memory totals cannot drift. A digest that no
+    /// longer fits the budget is dropped; the node then counts as holding nothing.
+    fn with_digest<T>(
+        &mut self,
+        worker_id: &str,
+        change: impl FnOnce(&mut NodeDigest) -> T,
+    ) -> Option<T> {
         let id = *self.index.get(worker_id)?;
-        Some(&mut self.nodes.get_mut(id as usize)?.as_mut()?.digest)
+        let node = self.nodes.get_mut(id as usize)?.as_mut()?;
+        let untrusted = !node.spec.trusted;
+        let mut digest = std::mem::replace(&mut node.digest, NodeDigest::new());
+        let before = digest.heap_bytes();
+        self.digest_bytes -= before;
+        self.untrusted_digest_bytes -= if untrusted { before } else { 0 };
+        let value = change(&mut digest);
+        let after = digest.heap_bytes();
+        if self.fits(untrusted, after) {
+            self.digest_bytes += after;
+            self.untrusted_digest_bytes += if untrusted { after } else { 0 };
+            self.nodes[id as usize].as_mut()?.digest = digest;
+        }
+        Some(value)
+    }
+
+    /// Whether `more` bytes fit on top of what the totals hold now.
+    fn fits(&self, untrusted: bool, more: usize) -> bool {
+        self.digest_bytes.saturating_add(more) <= self.digest_budget
+            && (!untrusted
+                || self.untrusted_digest_bytes.saturating_add(more)
+                    <= self.digest_budget / 100 * UNTRUSTED_BUDGET_PERCENT)
+    }
+
+    /// `None` for an unknown worker, as for the calls below.
+    pub fn apply_baseline(
+        &mut self,
+        worker_id: &str,
+        baseline: Baseline,
+    ) -> Option<Result<BaselineOutcome, DigestError>> {
+        self.with_digest(worker_id, |d| d.apply_baseline(baseline))
+    }
+
+    pub fn apply_delta(
+        &mut self,
+        worker_id: &str,
+        delta: Delta,
+    ) -> Option<Result<DeltaOutcome, DigestError>> {
+        self.with_digest(worker_id, |d| d.apply_delta(delta))
+    }
+
+    /// The node admitted that it does not hold this key.
+    pub fn mark_absent(&mut self, worker_id: &str, key: u64) -> bool {
+        self.with_digest(worker_id, |d| d.mark_absent(key))
+            .is_some()
+    }
+
+    /// Forgets everything the node claimed; it has to send a new baseline.
+    pub fn reset_digest(&mut self, worker_id: &str) -> bool {
+        self.with_digest(worker_id, |d| *d = NodeDigest::new())
+            .is_some()
+    }
+
+    /// Whether to ask the node for a baseline: it is needed and there is room for it.
+    pub fn wants_baseline(&self, worker_id: &str) -> bool {
+        self.index
+            .get(worker_id)
+            .and_then(|&id| self.node(id))
+            .is_some_and(|n| {
+                n.digest.needs_baseline() && self.fits(!n.spec.trusted, DIGEST_RESERVE_BYTES)
+            })
+    }
+
+    /// Heap memory of all digests.
+    pub fn digest_bytes(&self) -> usize {
+        self.digest_bytes
     }
 
     fn totals(&self, min_tier: MemoryTier) -> TierLoad {
@@ -610,37 +827,43 @@ impl Router {
         }
     }
 
-    /// Routes the first job that can run now and returns its index in `jobs`.
+    /// Places as many jobs as possible and records each placement as a lease. Returns
+    /// indices into `jobs` in the order of placement; a node gets at most one job.
     ///
-    /// Urgent jobs go first, then the oldest. After seven urgent placements in a
-    /// row the oldest ordinary job gets one turn. A job that no waiting node can take never
-    /// blocks the jobs behind it.
-    pub fn route_next(&mut self, jobs: &[&JobDemand], now_ms: u64) -> Option<(usize, Placement)> {
-        let ordinary_first = self.urgent_streak >= URGENT_BURST;
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
-        order.sort_by_key(|&i| (jobs[i].urgent == ordinary_first, jobs[i].queued_at_ms));
+    /// Urgent jobs go first, otherwise the order of `jobs` holds. After seven urgent
+    /// placements in a row an ordinary job gets one turn; the count carries over to the
+    /// next call. A job that no waiting node can take never blocks the jobs behind it.
+    pub fn route_all(&mut self, jobs: &[JobDemand], now_ms: u64) -> Vec<(usize, Placement)> {
+        let (urgent, ordinary): (Vec<usize>, Vec<usize>) =
+            (0..jobs.len()).partition(|&i| jobs[i].urgent);
+        let mut urgent = urgent.into_iter().peekable();
+        let mut ordinary = ordinary.into_iter().peekable();
+        let mut placed = Vec::new();
         let mut deferred = 0;
-        for i in order {
-            match self.route(jobs[i], now_ms) {
+        while self.totals(MemoryTier::T1_16G).ready > 0 && deferred < MAX_DEFERRALS_PER_CALL {
+            let ordinary_first = self.urgent_streak >= URGENT_BURST;
+            let next = if ordinary_first {
+                ordinary.next().or_else(|| urgent.next())
+            } else {
+                urgent.next().or_else(|| ordinary.next())
+            };
+            let Some(i) = next else { break };
+            match self.route(&jobs[i], now_ms) {
                 Route::Assigned(placement) => {
-                    let overtakes = jobs[i].urgent && jobs.iter().any(|j| !j.urgent);
+                    let overtakes = jobs[i].urgent && ordinary.peek().is_some();
                     self.urgent_streak = if overtakes {
                         self.urgent_streak.saturating_add(1)
                     } else {
                         0
                     };
-                    return Some((i, placement));
+                    self.commit(&placement.worker_id);
+                    placed.push((i, placement));
                 }
-                Route::Deferred => {
-                    deferred += 1;
-                    if deferred >= MAX_DEFERRALS_PER_CALL {
-                        return None;
-                    }
-                }
+                Route::Deferred => deferred += 1,
                 Route::NoCapacity => {}
             }
         }
-        None
+        placed
     }
 }
 

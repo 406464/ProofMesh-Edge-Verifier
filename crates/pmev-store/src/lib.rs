@@ -17,22 +17,31 @@
 //!   [`Store::active_leases`], [`Store::candidates`], [`Store::claim`],
 //!   [`Store::leased_payload`], [`Store::decline`], [`Store::start`], [`Store::renew`],
 //!   [`Store::submit`].
-//! - Center: [`Store::load_payload`], [`Store::abandon`], [`Store::complete`],
-//!   [`Store::reject_evidence`], [`Store::extend_verification`],
-//!   [`Store::pending_verifications`], [`Store::job`], [`Store::lease_history`],
-//!   [`Store::quorum_votes`], [`Store::open_spot_audit`], [`Store::resolve_spot_audit`],
+//! - Scheduler: [`Store::waiting_jobs`], [`Store::escalation`], [`Store::find_lease`].
+//! - Center: [`Store::load_payload`], [`Store::abandon`], [`Store::reject`],
+//!   [`Store::pending_verifications`], [`Store::begin_verification`],
+//!   [`Store::complete`], [`Store::reject_evidence`], [`Store::invalid_certificates`],
+//!   [`Store::job`], [`Store::lease_history`], [`Store::member_faults`],
 //!   [`Store::quarantine_worker`] and the outbox calls next to it.
+//! - Quorums, only for certificates beyond the center's measured limits:
+//!   [`Store::open_quorum`], [`Store::update_quorum`], [`Store::quorum`],
+//!   [`Store::open_quorums`].
+//! - DAGs: [`Store::enqueue_dag`], [`Store::dag_source`], [`Store::dag`],
+//!   [`Store::save_dag`], [`Store::open_dags`], then [`Store::settle_dag`] and `complete`.
 //! - Canaries: [`Store::insert_canary`], [`Store::ready_canaries`],
 //!   [`Store::outstanding_canary`], [`Store::assign_canary`], [`Store::member_saw_work`],
 //!   [`Store::reported_canaries`], [`Store::settle_canary`], [`Store::conclude_canary`],
 //!   [`Store::rescind_quarantine`], [`Store::canary_origins`], [`Store::update_trust`].
-//! - Housekeeping: [`Store::reap_expired`] about once a second. After a restart, resume
-//!   or extend `pending_verifications` first. [`Store::prune_settled`] only by explicit
+//! - Trouble of the center itself: [`Store::postpone`], [`Store::isolated_jobs`],
+//!   [`Store::isolated_count`], [`Store::release_isolated`], [`Store::is_damaged`].
+//! - Housekeeping: [`Store::reap_expired`] about once a second. After a restart, go
+//!   through `pending_verifications` first. [`Store::prune_settled`] only by explicit
 //!   configuration.
 #![forbid(unsafe_code)]
 
 mod canary_repo;
 mod convert;
+mod dag_repo;
 mod db;
 mod error;
 mod job_repo;
@@ -42,17 +51,19 @@ mod quorum_repo;
 mod worker_repo;
 
 pub use canary_repo::{NewCanary, ReportedCanary, RescindOutcome, StoredCanary};
+pub use dag_repo::{DagRecord, NewDag};
 pub use db::{Store, StoreOptions};
 pub use error::{Result, StoreError};
 pub use job_repo::{
-    ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate, JobLease, JobRecord, JobSchedule,
-    JobStatus, LaneStats, LeaseLookup, LeaseRecord, LeaseState, NewJob, PendingVerification,
-    QueueCounts, ReapSummary, Submission, SubmitOutcome, SubmitReply, Verdict, VerificationMode,
-    WorkerReport, PAYLOAD_FORMAT,
+    CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate, JobEscalation,
+    JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup, LeaseRecord, LeaseState,
+    MemberFaults, NewJob, PendingVerification, Postponed, QueueCounts, ReapSummary,
+    ResourceDecision, Submission, SubmitOutcome, SubmitReply, Verdict, VerificationMode,
+    WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT,
 };
 pub use module_repo::ModuleArtifact;
 pub use payload::MAX_PAYLOAD_BYTES;
-pub use quorum_repo::{AuditState, NewSpotAudit, QuorumVote, SpotAudit, VoteEvidence};
+pub use quorum_repo::StoredQuorum;
 pub use worker_repo::{
     QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord, WorkerTrust,
 };

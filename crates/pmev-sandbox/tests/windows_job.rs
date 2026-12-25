@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pmev_sandbox::limits::{ExecSpec, Limits, PressureLimit, GIB, MIB};
 use pmev_sandbox::outcome::{ExecReport, KillReason, SandboxError, Termination};
@@ -173,6 +173,66 @@ fn probe(mode: &str, arg: &str) -> i32 {
             std::thread::sleep(Duration::from_secs(60));
             0
         }
+        "burn" => {
+            // One busy thread per processor for a fixed time. Reports work done and the
+            // longest time any thread was kept from running.
+            let time = Duration::from_millis(arg.parse().unwrap());
+            let threads = std::thread::available_parallelism().unwrap().get();
+            let results: Vec<_> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads).map(|_| s.spawn(|| burn(time))).collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            say("work", results.iter().map(|r| r.0).sum::<u64>());
+            say("least", results.iter().map(|r| r.0).min().unwrap());
+            say(
+                "gap_ms",
+                results.iter().map(|r| r.1).max().unwrap().as_millis(),
+            );
+            0
+        }
+        "latency" => {
+            // An interactive program: short waits, a little work.
+            let end = Instant::now() + Duration::from_millis(arg.parse().unwrap());
+            let mut late = Vec::new();
+            while Instant::now() < end {
+                let due = Instant::now() + Duration::from_millis(5);
+                std::thread::sleep(Duration::from_millis(5));
+                late.push(due.elapsed().as_micros() as u64);
+                let work = Instant::now();
+                while work.elapsed() < Duration::from_micros(200) {}
+            }
+            late.sort_unstable();
+            say("n", late.len());
+            say("p50", late[late.len() / 2]);
+            say("p99", late[late.len() * 99 / 100]);
+            say("max", late[late.len() - 1]);
+            0
+        }
+        "affinity" => {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask,
+                SetProcessAffinityMask, SetThreadAffinityMask,
+            };
+            let mask = || {
+                let (mut own, mut system) = (0usize, 0usize);
+                // SAFETY: both pointers refer to live integers.
+                unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut system) };
+                (own, system)
+            };
+            let (before, system) = mask();
+            say("before", before);
+            // SAFETY: the pseudo handles are always valid.
+            unsafe {
+                SetProcessAffinityMask(GetCurrentProcess(), system);
+                SetThreadAffinityMask(GetCurrentThread(), system);
+            }
+            say("after", mask().0);
+            // SAFETY: as above. Returns the previous mask, which is what the thread really had.
+            say("thread", unsafe {
+                SetThreadAffinityMask(GetCurrentThread(), before)
+            });
+            0
+        }
         "sleep_tree" => {
             let _child = respawn("sleep", "");
             std::thread::sleep(Duration::from_secs(60));
@@ -317,6 +377,21 @@ fn close_dir(path: &str) -> u32 {
     }
 }
 
+fn burn(time: Duration) -> (u64, Duration) {
+    let start = Instant::now();
+    let (mut rounds, mut last, mut gap) = (0, start, Duration::ZERO);
+    while last - start < time {
+        for i in 0..2000u64 {
+            std::hint::black_box(i);
+        }
+        rounds += 1;
+        let now = Instant::now();
+        gap = gap.max(now - last);
+        last = now;
+    }
+    (rounds, gap)
+}
+
 fn cwd() -> String {
     std::env::current_dir().unwrap().display().to_string()
 }
@@ -325,13 +400,31 @@ fn cwd() -> String {
 
 fn fresh_dir(name: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "wj-{name}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    static RUN: OnceLock<u128> = OnceLock::new();
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    // Process ids are reused, so they do not identify a run.
+    let run = RUN.get_or_init(|| {
+        remove_old_runs(root);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        now.as_nanos()
+    });
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("wj-{name}-{run}-{next}"));
+    fs::create_dir(&dir).unwrap();
     dir
+}
+
+/// Directories are kept after a run for inspection. Runs in progress are younger.
+fn remove_old_runs(root: &Path) {
+    for entry in fs::read_dir(root).unwrap().flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+        if old && entry.file_name().to_string_lossy().starts_with("wj-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// The probe binary in a directory the sandbox may read.
@@ -618,6 +711,7 @@ fn process_count_is_bounded() {
 
 #[test]
 fn timeout_and_cancel_end_the_whole_tree() {
+    let program = probe_program();
     let started = Instant::now();
     let run = run_with("sleep_tree", "", |_, limits| {
         limits.wall_time = Duration::from_millis(700);
@@ -627,14 +721,15 @@ fn timeout_and_cancel_end_the_whole_tree() {
         run.report.termination,
         Termination::Killed(KillReason::WallTimeout)
     );
+    let total = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
+        total < Duration::from_secs(3),
+        "{total:?}, of which running {:?}",
+        run.report.wall_time
     );
 
     let scratch = fresh_dir("cancel");
-    let spec = spec_for(probe_program(), &scratch, "sleep", "");
+    let spec = spec_for(program, &scratch, "sleep", "");
     let cancel = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -840,4 +935,72 @@ fn unenforceable_or_invalid_requests_are_refused() {
         .err()
         .unwrap();
     assert!(matches!(small, SandboxError::InsufficientMemory { .. }));
+}
+
+#[test]
+fn programs_stay_on_their_share_of_the_processors() {
+    let share = |percent| {
+        let scratch = fresh_dir("scratch");
+        let spec = spec_for(probe_program(), &scratch, "affinity", "");
+        let report = Sandbox::with_cpu_percent(percent)
+            .and_then(|s| s.run(&spec, &limits(), &AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(report.termination, Termination::Exited(0));
+        let said = parse(&report.stdout.bytes);
+        println!("{percent}%: {said:?}");
+        let before: usize = said["before"].parse().unwrap();
+        for later in ["after", "thread"] {
+            let mask: usize = said[later].parse().unwrap();
+            assert_eq!(mask & !before, 0, "{later}: {said:?}");
+        }
+        before
+    };
+    let host: usize = outside("affinity", "")["after"].parse().unwrap();
+    let (one, half, all) = (share(1), share(50), share(100));
+    assert_eq!(one.count_ones(), 1);
+    assert_eq!(half.count_ones(), (all.count_ones() / 2).max(1));
+    assert_eq!((one & !half, half & !all, all & !host), (0, 0, 0));
+    for percent in [0, 101, u32::MAX] {
+        assert!(matches!(
+            Sandbox::with_cpu_percent(percent),
+            Err(SandboxError::InvalidRequest(_))
+        ));
+    }
+}
+
+/// Measures how much a busy sandbox delays an interactive program outside of it.
+/// Run alone: `cargo test -p pmev-sandbox --test windows_job -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes minutes and loads every processor"]
+fn foreground_latency_under_load() {
+    let rounds: u32 = std::env::var("PMEV_ROUNDS").map_or(3, |v| v.parse().unwrap());
+    let modes = [
+        ("idle", None),
+        ("unlimited", None),
+        ("share 25%", Some(25)),
+        ("share 50%", Some(50)),
+        ("share 100%", Some(100)),
+    ];
+    for round in 1..=rounds {
+        for (name, percent) in modes {
+            let load = std::thread::spawn(move || match (name, percent) {
+                ("idle", _) => BTreeMap::new(),
+                // The same program at normal priority without a job limit.
+                (_, None) => outside("burn", "5000"),
+                (_, Some(percent)) => {
+                    let scratch = fresh_dir("scratch");
+                    let spec = spec_for(probe_program(), &scratch, "burn", "5000");
+                    let report = Sandbox::with_cpu_percent(percent)
+                        .and_then(|s| s.run(&spec, &limits(), &AtomicBool::new(false)))
+                        .unwrap();
+                    assert_eq!(report.termination, Termination::Exited(0), "{name}");
+                    parse(&report.stdout.bytes)
+                }
+            });
+            std::thread::sleep(Duration::from_millis(800));
+            let seen = outside("latency", "3500");
+            let load = load.join().unwrap();
+            println!("ROUND {round} {name}: late us {seen:?} load {load:?}");
+        }
+    }
 }

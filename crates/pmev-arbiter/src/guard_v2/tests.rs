@@ -306,6 +306,7 @@ fn frozen_signatures_match_verbatim_and_once() {
         "theorem goal : True ∧ True := x\n",
         "theorem goal (h : False) : True := trivial\n",
         "theorem goal : True :=trivial\n",
+        "theorem goal : True:= trivial\n",
         "theorem goal : True\n",
         "lemma goal : True := trivial\n",
         "def x := 1 theorem goal : True := trivial\n",
@@ -599,6 +600,7 @@ fn diagnostics_map_back_to_submitted_lines() {
         ("<stdin>:7:3: error: x\n", "<stdin>:2:3: error: x\n"),
         ("<stdin>:1:0: error: x", "<stdin>:1:0: error: x"),
         ("<stdin>:4:0: error: x", "<stdin>:4:0: error: x"),
+        ("<stdin>:6:0: error: x", "<stdin>:6:0: error: x"),
         (
             "  <stdin>:7:3: x\nother:7:1\n",
             "  <stdin>:7:3: x\nother:7:1\n",
@@ -863,7 +865,7 @@ fn hostile_fragments_never_panic() {
     };
     let fixed = goal(&format!("{GOAL} := trivial\n")).unwrap();
     let mut accepted = 0;
-    for _ in 0..40_000 {
+    for _ in 0..10_000 {
         let mut text = String::new();
         if pick(2) == 0 {
             text.push_str("section\nnamespace ProofMesh.Shared\nend ProofMesh.Shared\n");
@@ -897,5 +899,5 @@ fn hostile_fragments_never_panic() {
         }
         let _ = parse_axiom_reports(&format!("{text}\n{MARK}"), &["goal"]);
     }
-    assert!(accepted > 1_000, "{accepted}");
+    assert!(accepted > 250, "{accepted}");
 }

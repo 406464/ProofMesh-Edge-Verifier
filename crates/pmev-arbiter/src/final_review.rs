@@ -14,69 +14,81 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use pmev_contract::kproof_meta::SUBMISSION_MODULE;
 use pmev_contract::pm_v1::{
     sanitize_detail, ExecutionLease, FailureClass, LeanPayload, Outcome, Receipt, Request,
     SignedReceipt, DRAFT_CAPABILITY,
 };
 use serde_json::json;
 
-use crate::guard_v2::{guard, GuardInput, GuardedSource};
+use crate::guard_v2::{guard, FrozenStatement, GuardInput, GuardedSource};
 use crate::kernel_pool::{
     KProof, KProofError, KernelAccepted, KernelFailure, KernelFailureKind, KernelPool, StagedProof,
     Staging,
 };
 use crate::official_replay::{ReplayAccepted, ReplayFailure, ReplayPool};
 use crate::receipt_signer::{receipt_worker_id, ReceiptSigner, SignerError};
+use crate::statement_lock::{Frozen, LockError};
 
 /// Samples are up to 256 MiB each and come from strangers.
 const MAX_SAVED_SAMPLES: usize = 32;
 
 /// What the statement lock hands to the kernels.
 #[derive(Debug, Clone)]
-pub struct LockedInput {
+struct LockedInput {
     source_sha256: String,
     kernel: KProof,
     roots: Vec<String>,
     foreign_inductives: Vec<String>,
 }
 
-impl LockedInput {
-    /// `kernel` holds the declarations of the proof with the digest `source_sha256` plus the
-    /// witnesses of the lock; `roots` are the targets and those witnesses. Only the statement
-    /// lock of this crate may vouch for that.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(
-        source_sha256: String,
-        kernel: KProof,
-        roots: Vec<String>,
-        foreign_inductives: Vec<String>,
-    ) -> Self {
-        Self {
-            source_sha256,
-            kernel,
-            roots,
-            foreign_inductives,
-        }
-    }
+/// Compiles frozen statements at the center. The result is trusted, so implementations read it
+/// from nowhere else: not from an edge worker and not from a cache others can write.
+pub trait StatementCompiler: Send + Sync {
+    /// Compiles `frozen.source` as `module`, cut off from the network, and exports it as a
+    /// `.kproof`. An error says that there is no answer, never that a proof is wrong.
+    fn compile(
+        &self,
+        environment_id: &str,
+        module: &str,
+        frozen: &FrozenStatement,
+    ) -> Result<KProof, String>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GateFailure {
-    /// The proof does not fit the frozen statements. This speaks against the worker, not
-    /// against the submission.
-    Refused(String),
-    /// The lock could not be evaluated.
-    Unconfirmed(String),
-}
-
-/// The locks of D16. Blocks while the center compiles the frozen statements.
-pub trait StatementGate: Send + Sync {
+/// The locks of D16. Private, so that no caller can replace them by something weaker.
+trait StatementGate: Send + Sync {
     fn lock(
         &self,
-        payload: &LeanPayload,
-        guarded: &GuardedSource,
+        environment_id: &str,
+        frozen: &FrozenStatement,
         proof: &KProof,
-    ) -> Result<LockedInput, GateFailure>;
+    ) -> Result<LockedInput, LockError>;
+}
+
+/// Blocks while the center compiles the frozen statements.
+struct CompiledStatements(Arc<dyn StatementCompiler>);
+
+impl StatementGate for CompiledStatements {
+    fn lock(
+        &self,
+        environment_id: &str,
+        frozen: &FrozenStatement,
+        proof: &KProof,
+    ) -> Result<LockedInput, LockError> {
+        let central = self
+            .0
+            .compile(environment_id, SUBMISSION_MODULE, frozen)
+            .map_err(LockError::Unconfirmed)?;
+        let locked = Frozen::from_kproof(central.bytes(), &frozen.targets)?.lock(proof.bytes())?;
+        let kernel = KProof::from_bytes(locked.kernel_bytes)
+            .map_err(|err| LockError::Unconfirmed(format!("the locked proof: {err}")))?;
+        Ok(LockedInput {
+            source_sha256: hex::encode(locked.source_sha256),
+            kernel,
+            roots: locked.roots,
+            foreign_inductives: locked.foreign_inductives,
+        })
+    }
 }
 
 /// Both kernels, so that the tests can replace them. The results carry private fields, hence
@@ -306,6 +318,24 @@ impl Review {
         }
     }
 
+    /// Whether the `.kproof` itself is certainly bad, so that its member must not get this job
+    /// again (D33). False for everything that a slow, small or broken center could cause, and
+    /// for proofs on which only one kernel has an opinion.
+    pub fn certificate_is_invalid(&self) -> bool {
+        self.refusal().is_some_and(|refusal| match refusal.basis {
+            Basis::Evidence | Basis::Statement => true,
+            Basis::Kernels => refusal.class == FailureClass::ProofRejected,
+            Basis::Guard | Basis::Disagreement | Basis::Infrastructure => false,
+        })
+    }
+
+    /// Whether one kernel accepted what the other refused. The bytes are kept and an operator
+    /// was told; this does not settle who is wrong.
+    pub fn kernels_disagree(&self) -> bool {
+        self.refusal()
+            .is_some_and(|refusal| refusal.basis == Basis::Disagreement)
+    }
+
     /// Whether the rejection rests on bytes that a dishonest worker could have made up.
     pub fn needs_confirmation(&self) -> bool {
         !self.confirmed
@@ -314,18 +344,18 @@ impl Review {
             })
     }
 
-    /// Combines two rejections of one request from different workers. The result still belongs
-    /// to the worker of `self`.
-    pub fn confirm(mut self, other: &Review) -> Result<Review, Review> {
+    /// Lets a rejection of the same request from another worker confirm this one. False, and
+    /// without effect, when `other` is anything else.
+    pub fn confirm(&mut self, other: &Review) -> bool {
         if self.needs_confirmation()
             && other.needs_confirmation()
             && self.request == other.request
             && self.worker_id != other.worker_id
         {
             self.confirmed = true;
-            return Ok(self);
+            return true;
         }
-        Err(self)
+        false
     }
 
     /// Writes and signs the receipt. An `infra_fault` ends the job, so the caller signs one
@@ -346,7 +376,11 @@ impl Review {
             Verdict::Passed(_) => (Outcome::Passed, None, true, None),
             Verdict::Refused(refusal) => {
                 let rejected = refusal.class == FailureClass::ProofRejected;
-                let outcome = if rejected { Outcome::Failed } else { Outcome::InfraFault };
+                let outcome = if rejected {
+                    Outcome::Failed
+                } else {
+                    Outcome::InfraFault
+                };
                 let detail = Some(refusal.detail.clone());
                 (outcome, Some(refusal.class), rejected, detail)
             }
@@ -355,14 +389,8 @@ impl Review {
         lease.worker_id =
             receipt_worker_id(&self.request.capability, &lease.worker_id, canonical_worker)
                 .to_owned();
-        let receipt = Receipt::from_request_and_lease(
-            &self.request,
-            &lease,
-            outcome,
-            class,
-            trusted,
-            detail,
-        );
+        let receipt =
+            Receipt::from_request_and_lease(&self.request, &lease, outcome, class, trusted, detail);
         signer.sign(&receipt).map_err(SignError::Signer)
     }
 }
@@ -378,7 +406,7 @@ type Alert = Box<dyn Fn(&Disagreement) + Send + Sync>;
 
 pub struct FinalReviewer {
     config: ReviewerConfig,
-    gate: Arc<dyn StatementGate>,
+    gate: Box<dyn StatementGate>,
     kernels: Box<dyn Kernels>,
     staging: Arc<Staging>,
     alert: Alert,
@@ -390,19 +418,20 @@ impl FinalReviewer {
     /// every disagreement between the kernels.
     pub fn new(
         config: ReviewerConfig,
-        gate: Arc<dyn StatementGate>,
+        compiler: Arc<dyn StatementCompiler>,
         sieve: Arc<KernelPool>,
         official: Arc<ReplayPool>,
         staging: Arc<Staging>,
         alert: impl Fn(&Disagreement) + Send + Sync + 'static,
     ) -> Self {
+        let gate = Box::new(CompiledStatements(compiler));
         let kernels = Box::new(Pools { sieve, official });
         Self::with_kernels(config, gate, kernels, staging, Box::new(alert))
     }
 
     fn with_kernels(
         config: ReviewerConfig,
-        gate: Arc<dyn StatementGate>,
+        gate: Box<dyn StatementGate>,
         kernels: Box<dyn Kernels>,
         staging: Arc<Staging>,
         alert: Alert,
@@ -445,24 +474,32 @@ impl FinalReviewer {
         let guarded = guard(&GuardInput::from_payload(payload))
             .map_err(|err| Refusal::new(Basis::Guard, err.class, &err.detail))?;
 
+        // Without frozen statements no lock could hold (D29).
+        let frozen = guarded.frozen_statement().map_err(|err| {
+            infrastructure(&format!("the statements cannot be frozen: {}", err.detail))
+        })?;
+
         let proof = KProof::open(&job.kproof_path, &job.kproof_sha256).map_err(|err| {
             let basis = match err {
-                KProofError::Io(_) => Basis::Infrastructure,
-                KProofError::Malformed(_) | KProofError::WrongDigest => Basis::Evidence,
+                KProofError::Malformed(_) => Basis::Evidence,
+                // The digest was right when the worker handed the file in.
+                KProofError::Io(..) | KProofError::WrongDigest => Basis::Infrastructure,
             };
             Refusal::environment(basis, &err.to_string())
         })?;
         let locked = self
             .gate
-            .lock(payload, &guarded, &proof)
+            .lock(&payload.request.environment_id, frozen, &proof)
             .map_err(|err| match err {
-                GateFailure::Refused(why) => Refusal::environment(Basis::Statement, &why),
-                GateFailure::Unconfirmed(why) => infrastructure(&why),
+                LockError::Refused(why) => Refusal::environment(Basis::Statement, &why),
+                LockError::Unconfirmed(why) => infrastructure(&why),
             })?;
         if locked.source_sha256 != proof.sha256()
             || !covers(&locked.roots, &guarded.target_constants)
         {
-            return Err(infrastructure("the statement lock answered for another proof"));
+            return Err(infrastructure(
+                "the statement lock answered for another proof",
+            ));
         }
         drop(proof);
         let staged = self
@@ -503,9 +540,7 @@ impl FinalReviewer {
                 return Err(inconclusive("sieve", failure));
             }
         }
-        let official = self
-            .kernels
-            .replay(staged, &locked.roots, &guarded.imports);
+        let official = self.kernels.replay(staged, &locked.roots, &guarded.imports);
         match (&sieve, &official) {
             (_, Err(ReplayFailure::NotChecked(failure))) => Err(inconclusive("official", failure)),
             (Ok(first), Ok(second)) => PassedEvidence::new(guarded, locked, first, second)
@@ -530,7 +565,13 @@ impl FinalReviewer {
         }
     }
 
-    fn disagree(&self, job: &ReviewJob, locked: &LockedInput, sieve: &str, official: &str) -> Refusal {
+    fn disagree(
+        &self,
+        job: &ReviewJob,
+        locked: &LockedInput,
+        sieve: &str,
+        official: &str,
+    ) -> Refusal {
         let mut report = Disagreement {
             request_id: job.payload.request.request_id.clone(),
             worker_id: job.worker_id.clone(),
@@ -547,7 +588,10 @@ impl FinalReviewer {
 
     fn save(&self, proof: &KProof, report: &Disagreement) -> Result<PathBuf, String> {
         let _turn = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = self.config.samples.join(format!("{}.kproof", proof.sha256()));
+        let path = self
+            .config
+            .samples
+            .join(format!("{}.kproof", proof.sha256()));
         if fs::symlink_metadata(&path).is_ok() {
             return Ok(path);
         }
@@ -579,6 +623,9 @@ impl FinalReviewer {
 }
 
 /// Runs reviews on its own threads, so that no server thread waits for a kernel (D5).
+///
+/// A proof may bring the process down. Count the attempt in the store before [`Self::submit`],
+/// or a restart runs into the same proof for ever (D33).
 ///
 /// Jobs that are still queued when the service is dropped are not reported. They remain
 /// pending in the store, which hands them out again after a restart.
@@ -650,10 +697,11 @@ fn work(
         }
         // A panic must cost one job, not the thread. No state is shared between reviews
         // except the pools, which guard their own.
-        let review = catch_unwind(AssertUnwindSafe(|| reviewer.review(&job))).unwrap_or_else(|_| {
-            let refusal = Refusal::environment(Basis::Infrastructure, "the review panicked");
-            Review::refused(&job, refusal)
-        });
+        let review =
+            catch_unwind(AssertUnwindSafe(|| reviewer.review(&job))).unwrap_or_else(|_| {
+                let refusal = Refusal::environment(Basis::Infrastructure, "the review panicked");
+                Review::refused(&job, refusal)
+            });
         let _ = catch_unwind(AssertUnwindSafe(|| done(job, review)));
     }
 }

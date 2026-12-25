@@ -4,8 +4,8 @@ https://github.com/OurGoldbachProofs/goldbach-proofs, licensed under Apache-2.0
 (see LICENSE-APACHE in this directory).
 
 Changes: the literal limit is lowered to the one the kernel service enforces, the decoder
-refuses bound variable indices and definition heights that Lean cannot represent, and the
-surrounding checker was left out.
+refuses bound variable indices and definition heights that Lean cannot represent, it
+reports how deeply the entries nest, long literals are read in chunks, and the surrounding checker was left out.
 -/
 import Lean
 
@@ -293,6 +293,8 @@ structure DecodedModule where
   module : Name
   extras : Array Name
   constants : Array ConstantInfo
+  /-- Nesting of the deepest name, level or expression. -/
+  depth : Nat
 
 abbrev DecodeM := StateT Nat (Except String)
 
@@ -327,8 +329,31 @@ def readCount (bs : ByteArray) (limit : Nat) : DecodeM Nat := do
     throw s!"kproof count {n} exceeds limit {limit}"
   return n
 
-def readBigNat (bs : ByteArray) : DecodeM Nat :=
-  readVarNatBounded bs maxBigNatBytes
+/-- Reads eight groups at a time and joins neighbours, so long literals take no quadratic time. -/
+def readBigNat (bs : ByteArray) : DecodeM Nat := do
+  let mut parts : Array Nat := #[]
+  let mut part : UInt64 := 0
+  let mut groups : UInt64 := 0
+  let mut more := true
+  for _ in [0:maxBigNatBytes] do
+    let byte ← readByte bs
+    part := part ||| ((byte &&& 0x7f).toUInt64 <<< (7 * groups))
+    groups := groups + 1
+    more := (byte &&& 0x80) != 0
+    if groups == 8 || !more then
+      parts := parts.push part.toNat
+      part := 0
+      groups := 0
+    if !more then break
+  if more then throw "literal exceeds byte limit in kproof"
+  let mut width := 56
+  while parts.size > 1 do
+    let mut joined : Array Nat := Array.mkEmpty (parts.size / 2 + 1)
+    for i in [0:(parts.size + 1) / 2] do
+      joined := joined.push (parts[2 * i]! + (parts.getD (2 * i + 1) 0 <<< width))
+    parts := joined
+    width := 2 * width
+  return parts.getD 0 0
 
 def readStr (bs : ByteArray) : DecodeM String := do
   let len ← readCount bs maxStrBytes
@@ -363,10 +388,14 @@ def decodeModule (bs : ByteArray) : Except String DecodedModule := do
     if nNames < 1 then throw "kproof name table must include anonymous root"
     let mut names : Array Name := Array.mkEmpty nNames
     names := names.push .anonymous
+    let mut nameDepths : Array Nat := #[0]
+    let mut deepest := 0
     for _ in [1:nNames] do
       let tag ← readByte bs
       let pidx ← readVarNatBounded bs 10
       let parent ← getAt names pidx "name parent"
+      nameDepths := nameDepths.push (nameDepths[pidx]! + 1)
+      deepest := max deepest nameDepths.back!
       match tag with
       | 1 => names := names.push (.str parent (← readStr bs))
       | 2 => names := names.push (.num parent (← readBigNat bs))
@@ -376,24 +405,38 @@ def decodeModule (bs : ByteArray) : Except String DecodedModule := do
     if nLevels < 1 then throw "kproof level table must include zero root"
     let mut levels : Array Level := Array.mkEmpty nLevels
     levels := levels.push .zero
+    let mut levelDepths : Array Nat := #[0]
     for _ in [1:nLevels] do
       let tag ← readByte bs
+      let mut below := 0
       match tag with
       | 1 =>
-        let u ← getAt levels (← readVarNatBounded bs 10) "level"
+        let i ← readVarNatBounded bs 10
+        let u ← getAt levels i "level"
+        below := max below levelDepths[i]!
         levels := levels.push (.succ u)
       | 2 =>
-        let u ← getAt levels (← readVarNatBounded bs 10) "level"
-        let v ← getAt levels (← readVarNatBounded bs 10) "level"
+        let i ← readVarNatBounded bs 10
+        let u ← getAt levels i "level"
+        below := max below levelDepths[i]!
+        let i ← readVarNatBounded bs 10
+        let v ← getAt levels i "level"
+        below := max below levelDepths[i]!
         levels := levels.push (.max u v)
       | 3 =>
-        let u ← getAt levels (← readVarNatBounded bs 10) "level"
-        let v ← getAt levels (← readVarNatBounded bs 10) "level"
+        let i ← readVarNatBounded bs 10
+        let u ← getAt levels i "level"
+        below := max below levelDepths[i]!
+        let i ← readVarNatBounded bs 10
+        let v ← getAt levels i "level"
+        below := max below levelDepths[i]!
         levels := levels.push (.imax u v)
       | 4 =>
         let nm ← getAt names (← readVarNatBounded bs 10) "level param name"
         levels := levels.push (.param nm)
       | _ => throw s!"invalid level tag {tag}"
+      levelDepths := levelDepths.push (below + 1)
+      deepest := max deepest (below + 1)
 
     let decodeBI (b : UInt8) : DecodeM BinderInfo :=
       match b with
@@ -405,8 +448,10 @@ def decodeModule (bs : ByteArray) : Except String DecodedModule := do
 
     let nExprs ← readCount bs maxExprs
     let mut exprs : Array Expr := Array.mkEmpty nExprs
+    let mut depths : Array Nat := Array.mkEmpty nExprs
     for _ in [0:nExprs] do
       let tag ← readByte bs
+      let mut below := 0
       match tag with
       | 0 =>
         let idx ← readVarNatBounded bs 10
@@ -418,26 +463,44 @@ def decodeModule (bs : ByteArray) : Except String DecodedModule := do
         let us ← readIndexedList bs levels "const level"
         exprs := exprs.push (.const nm us)
       | 3 =>
-        let f ← getAt exprs (← readVarNatBounded bs 10) "app fn"
-        let a ← getAt exprs (← readVarNatBounded bs 10) "app arg"
+        let i ← readVarNatBounded bs 10
+        let f ← getAt exprs i "app fn"
+        below := max below depths[i]!
+        let i ← readVarNatBounded bs 10
+        let a ← getAt exprs i "app arg"
+        below := max below depths[i]!
         exprs := exprs.push (.app f a)
       | 4 =>
         let nm ← getAt names (← readVarNatBounded bs 10) "lam binder"
-        let ty ← getAt exprs (← readVarNatBounded bs 10) "lam type"
-        let bd ← getAt exprs (← readVarNatBounded bs 10) "lam body"
+        let i ← readVarNatBounded bs 10
+        let ty ← getAt exprs i "lam type"
+        below := max below depths[i]!
+        let i ← readVarNatBounded bs 10
+        let bd ← getAt exprs i "lam body"
+        below := max below depths[i]!
         let bi ← decodeBI (← readByte bs)
         exprs := exprs.push (.lam nm ty bd bi)
       | 5 =>
         let nm ← getAt names (← readVarNatBounded bs 10) "forall binder"
-        let ty ← getAt exprs (← readVarNatBounded bs 10) "forall type"
-        let bd ← getAt exprs (← readVarNatBounded bs 10) "forall body"
+        let i ← readVarNatBounded bs 10
+        let ty ← getAt exprs i "forall type"
+        below := max below depths[i]!
+        let i ← readVarNatBounded bs 10
+        let bd ← getAt exprs i "forall body"
+        below := max below depths[i]!
         let bi ← decodeBI (← readByte bs)
         exprs := exprs.push (.forallE nm ty bd bi)
       | 6 =>
         let nm ← getAt names (← readVarNatBounded bs 10) "let binder"
-        let ty ← getAt exprs (← readVarNatBounded bs 10) "let type"
-        let vl ← getAt exprs (← readVarNatBounded bs 10) "let val"
-        let bd ← getAt exprs (← readVarNatBounded bs 10) "let body"
+        let i ← readVarNatBounded bs 10
+        let ty ← getAt exprs i "let type"
+        below := max below depths[i]!
+        let i ← readVarNatBounded bs 10
+        let vl ← getAt exprs i "let val"
+        below := max below depths[i]!
+        let i ← readVarNatBounded bs 10
+        let bd ← getAt exprs i "let body"
+        below := max below depths[i]!
         let nd ← readBool bs
         exprs := exprs.push (.letE nm ty vl bd nd)
       | 7 => exprs := exprs.push (.lit (.natVal (← readBigNat bs)))
@@ -445,9 +508,13 @@ def decodeModule (bs : ByteArray) : Except String DecodedModule := do
       | 9 =>
         let tn ← getAt names (← readVarNatBounded bs 10) "proj type"
         let idx ← readVarNatBounded bs 10
-        let st ← getAt exprs (← readVarNatBounded bs 10) "proj struct"
+        let i ← readVarNatBounded bs 10
+        let st ← getAt exprs i "proj struct"
+        below := max below depths[i]!
         exprs := exprs.push (.proj tn idx st)
       | _ => throw s!"invalid expr tag {tag}"
+      depths := depths.push (below + 1)
+      deepest := max deepest (below + 1)
 
     let mod ← getAt names (← readVarNatBounded bs 10) "module name"
     let extrasList ← readIndexedList bs names "module extra"
@@ -532,7 +599,7 @@ def decodeModule (bs : ByteArray) : Except String DecodedModule := do
     let endPos ← get
     if endPos != bs.size then
       throw s!"trailing bytes in kproof ({bs.size - endPos} extra bytes)"
-    return { module := mod, extras := extrasList.toArray, constants := consts }
+    return { module := mod, extras := extrasList.toArray, constants := consts, depth := deepest }
   (action.run magic.size).map Prod.fst
 
 end KProof

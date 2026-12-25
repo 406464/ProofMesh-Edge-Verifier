@@ -137,7 +137,7 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
 
 
 def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 19,
-         raw_limit: int = 256 << 20, jobs: int = 4) -> Path:
+         raw_limit: int = 176 << 20, jobs: int = 4) -> Path:
     """Pack and sign the files of an earlier cook() into cooked/packs."""
     lib = cooked / "lib/lean"
     groups, (version, _) = discover([lib], [])

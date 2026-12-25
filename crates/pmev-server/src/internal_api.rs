@@ -19,10 +19,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use pmev_contract::edge_v2::TrustState;
+use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{
     is_valid_identifier, EnqueueAck, EnqueueStatus, LeanPayload, LeanPlan, Request, StatusRequest,
     DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES, MAX_RESPONSE_BYTES,
 };
+use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
 use pmev_store::{JobSchedule, LaneStats, NewJob, Store, StoreError, WorkerRecord};
 use serde::Serialize;
 use std::sync::Arc;
@@ -134,13 +136,14 @@ impl LaneState {
 /// they go first and never move to larger tiers. It marks them by the bench, also
 /// on plain `lean4:l1` lanes.
 ///
-/// There is no deadline: the store ends overdue queued jobs as `exhausted`, which the
-/// Host records as a permanent fault, while it keeps polling a queued job.
+/// The budget counts from the first start and ends in a signed `infra_fault`. A job
+/// nobody started keeps waiting (D29).
 fn schedule(request: &Request) -> JobSchedule {
     let glue = request.capability == "lean4:l1-glue" || request.bench_id == "lean4-glue";
     JobSchedule {
         priority: if glue { GLUE_PRIORITY } else { 0 },
         escalation_allowed: !glue,
+        run_budget_ms: Some(if glue { GLUE_BUDGET_MS } else { LEAF_BUDGET_MS }),
         ..JobSchedule::default()
     }
 }
@@ -154,7 +157,9 @@ pub fn store_error(error: StoreError) -> ApiError {
         StoreError::Busy | StoreError::Closed => ApiError::BUSY,
         StoreError::Invalid(_) => ApiError::INVALID,
         StoreError::UnknownJob | StoreError::UnknownWorker => ApiError::NOT_FOUND,
-        StoreError::Corrupt(_) => {
+        // Reported once by the reaper. The Host asks again later.
+        StoreError::DatabaseCorrupt(_) => ApiError::BUSY,
+        StoreError::Corrupt(_) | StoreError::BadRecord(_) => {
             tracing::error!("store content is corrupt");
             ApiError::INTERNAL
         }
@@ -210,8 +215,11 @@ async fn count(State(lane): State<Lane>, request: HttpRequest, next: Next) -> Re
     response
 }
 
-/// Liveness only. It does not touch the store and reveals nothing.
-async fn healthz() -> Response {
+/// Whether requests can be served. It does not touch the store and reveals nothing.
+async fn healthz(State(lane): State<Lane>) -> Response {
+    if lane.store.is_damaged() {
+        return raw_json(StatusCode::SERVICE_UNAVAILABLE, b"{\"ok\":false}".to_vec());
+    }
     raw_json(StatusCode::OK, b"{\"ok\":true}".to_vec())
 }
 
@@ -229,7 +237,14 @@ async fn enqueue_lean(State(lane): State<Lane>, body: Body) -> Result<Response, 
         .run(move || {
             let payload: LeanPayload = parse_json(&bytes)?;
             payload.validate().map_err(|_| ApiError::INVALID)?;
-            if !worker.serves(&payload.request, true) {
+            let request = &payload.request;
+            // Known to the contract, but as unsupported here as an unknown capability.
+            if LeanLane::from_scope(&request.capability, &request.environment_id)
+                .is_some_and(LeanLane::is_dag)
+            {
+                return Err(ApiError::INVALID);
+            }
+            if !worker.serves(request, true) {
                 return Err(ApiError::SCOPE);
             }
             worker.enqueue(envelope(&payload.request)?, payload)

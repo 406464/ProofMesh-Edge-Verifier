@@ -16,7 +16,7 @@ use crate::{
     db::{Durability, Store},
     error::{Result, StoreError},
     job_repo::{
-        claimant, insert_job, prepare_job, release_lease, settle, Held, LeaseState, NewJob,
+        claimant, insert_job, prepare_job, release_lease, settle, Bar, Held, LeaseState, NewJob,
         Reported,
     },
     payload::MAX_PAYLOAD_BYTES,
@@ -247,7 +247,7 @@ impl Store {
             }
             if let Some(held) = held {
                 let none = Reported::default();
-                release_lease(conn, &held, LeaseState::Revoked, 0, &none, now)?;
+                release_lease(conn, &held, LeaseState::Revoked, Bar::Nobody, &none, now)?;
             }
             end_canary(conn, job_id, now)?;
             Ok(true)
@@ -333,7 +333,7 @@ impl Store {
                 .ok_or(StoreError::VerdictNotPermitted("canary has no result yet"))?;
             let outcome = held
                 .reported_outcome
-                .ok_or_else(|| StoreError::Corrupt("canary report is missing".into()))?;
+                .ok_or_else(|| StoreError::BadRecord("canary report is missing".into()))?;
             conn.prepare_cached("UPDATE job_leases SET released_at_ms = ?2 WHERE lease_id = ?1")?
                 .execute(params![held.lease.lease_id, now])?;
             let verdict = DraftResult {

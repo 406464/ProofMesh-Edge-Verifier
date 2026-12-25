@@ -1,10 +1,14 @@
 //! Process counters. Labels are lane names and fixed endpoint names only, so no
 //! member, worker, request or credential can appear in them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// A node counts this long after its last request.
+const NODE_SEEN: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub struct Counter(AtomicU64);
@@ -31,6 +35,28 @@ pub struct Metrics {
     /// Results without meaning, because the central environment changed meanwhile.
     pub canaries_void: Counter,
     canary_lanes: Mutex<BTreeMap<String, CanaryLane>>,
+    toolchains: Mutex<BTreeMap<String, HashMap<String, Instant>>>,
+    formal_limits: Mutex<HashMap<(FormalLimit, String), Instant>>,
+    /// Members whose machines count as the center. Set once at the start.
+    pub central_members: Counter,
+}
+
+/// Why a member gets no formal jobs for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FormalLimit {
+    /// It sent several invalid certificates.
+    Certificates,
+    /// Too many of its runs ended without a result.
+    Faults,
+}
+
+impl FormalLimit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Certificates => "invalid_certificates",
+            Self::Faults => "faults",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +80,48 @@ impl Metrics {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(lane.to_owned(), state);
+    }
+
+    /// A toolchain some configured environment needs. Reported even without any node.
+    pub fn toolchain(&self, name: &str) {
+        let mut toolchains = self
+            .toolchains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        toolchains.entry(name.to_owned()).or_default();
+    }
+
+    /// What a trusted node says it can run. `None` only confirms that it is still there:
+    /// a busy node does not ask for jobs.
+    pub fn node_toolchains(&self, worker_id: &str, offered: Option<&BTreeSet<String>>) {
+        let now = Instant::now();
+        let mut toolchains = self
+            .toolchains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (name, nodes) in toolchains.iter_mut() {
+            if offered.map_or(nodes.contains_key(worker_id), |all| all.contains(name)) {
+                nodes.insert(worker_id.to_owned(), now);
+            } else {
+                nodes.remove(worker_id);
+            }
+        }
+    }
+
+    /// Whether the member is kept from formal jobs for this reason. True when that is
+    /// news, which is worth a warning. The members are only counted.
+    pub fn formal_limit(&self, reason: FormalLimit, member_id: &str, limited: bool) -> bool {
+        let mut members = self
+            .formal_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (reason, member_id.to_owned());
+        if limited {
+            members.insert(key, Instant::now()).is_none()
+        } else {
+            members.remove(&key);
+            false
+        }
     }
 
     /// Prometheus text format.
@@ -140,6 +208,52 @@ impl Metrics {
                 out,
                 "pmev_canaries_ready{{lane=\"{lane}\"}} {}",
                 state.ready
+            );
+        }
+        drop(lanes);
+        header(
+            out,
+            "pmev_toolchain_nodes",
+            "gauge",
+            "Trusted nodes that offer the toolchain. At 0 its jobs find no node.",
+        );
+        let mut toolchains = self
+            .toolchains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (name, nodes) in toolchains.iter_mut() {
+            nodes.retain(|_, seen| seen.elapsed() < NODE_SEEN);
+            let _ = writeln!(
+                out,
+                "pmev_toolchain_nodes{{toolchain=\"{name}\"}} {}",
+                nodes.len()
+            );
+        }
+        drop(toolchains);
+        header(
+            out,
+            "pmev_central_members",
+            "gauge",
+            "Configured members whose nodes count as machines of the center.",
+        );
+        let _ = writeln!(out, "pmev_central_members {}", self.central_members.get());
+        header(
+            out,
+            "pmev_members_without_formal_jobs",
+            "gauge",
+            "Members that get no formal jobs for a while, by reason.",
+        );
+        let mut limited = self
+            .formal_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        limited.retain(|_, seen| seen.elapsed() < NODE_SEEN);
+        for reason in [FormalLimit::Certificates, FormalLimit::Faults] {
+            let members = limited.keys().filter(|(of, _)| *of == reason).count();
+            let _ = writeln!(
+                out,
+                "pmev_members_without_formal_jobs{{reason=\"{}\"}} {members}",
+                reason.as_str()
             );
         }
     }

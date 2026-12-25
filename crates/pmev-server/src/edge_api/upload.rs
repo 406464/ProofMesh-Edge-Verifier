@@ -1,4 +1,5 @@
-//! Receives the multipart body of `submit-result` without buffering attachments.
+//! Receives the multipart bodies of `submit-result` and `kproof-chunk` without buffering
+//! attachments.
 //!
 //! The announcement (`meta`) must come first. Until the caller has checked it, the
 //! client can send no more than it may contain; afterwards the budget grows by the
@@ -10,12 +11,12 @@ use axum::http::{header, HeaderMap};
 use futures_util::StreamExt;
 use multer::{Field, Multipart};
 use pmev_contract::edge_v2::{
-    BlobEncoding, EdgeResult, MAX_DIRECT_KPROOF_BYTES, MAX_PUBLIC_OLEAN_BYTES, PART_KPROOF,
-    PART_META, PART_PUBLIC_OLEAN,
+    BlobEncoding, KproofReport, MAX_DIRECT_KPROOF_BYTES, PART_CHUNK, PART_KPROOF, PART_META,
 };
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,17 +29,13 @@ use tokio::time::{timeout, timeout_at, Instant};
 pub const MAX_META_BYTES: usize = 64 * 1024;
 /// Boundary, part headers and line breaks around one part.
 const PART_OVERHEAD: u64 = 4 * 1024;
-/// A result carries a certificate or a module, never both.
-const MAX_UPLOAD_BYTES: u64 = 128 * 1024
-    + if MAX_DIRECT_KPROOF_BYTES > MAX_PUBLIC_OLEAN_BYTES {
-        MAX_DIRECT_KPROOF_BYTES
-    } else {
-        MAX_PUBLIC_OLEAN_BYTES
-    };
+const DISCARD_WAIT: Duration = Duration::from_secs(20);
+const MAX_UPLOAD_BYTES: u64 = 128 * 1024 + MAX_DIRECT_KPROOF_BYTES;
 /// Large enough for every level up to 19 and far below what a hostile frame can ask for.
 const MAX_ZSTD_WINDOW_LOG: u32 = 24;
 const TEMP_PREFIX: &str = ".upload-";
 pub const HEAD_BYTES: usize = 16;
+const COPY_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadError {
@@ -71,21 +68,17 @@ impl PartSpec {
         }
     }
 
-    /// Attachments a result announces, in the order they must arrive.
-    pub fn announced_by(result: &EdgeResult) -> Vec<Self> {
-        match result {
-            EdgeResult::KproofUploaded(r) => vec![Self {
-                encoding: r.encoding,
-                encoded_size: r.encoded_size_bytes,
-                ..Self::plain(PART_KPROOF, &r.kproof_sha256, r.kproof_size_bytes)
-            }],
-            EdgeResult::QuorumReceipt(r) => vec![Self::plain(
-                PART_PUBLIC_OLEAN,
-                &r.public_olean_sha256,
-                r.public_olean_size_bytes,
-            )],
-            _ => Vec::new(),
+    pub fn kproof(report: &KproofReport) -> Self {
+        Self {
+            encoding: report.encoding,
+            encoded_size: report.encoded_size_bytes,
+            ..Self::plain(PART_KPROOF, &report.kproof_sha256, report.kproof_size_bytes)
         }
+    }
+
+    /// A chunk is stored as it was sent.
+    pub fn chunk(sha256: &str, size: u64) -> Self {
+        Self::plain(PART_CHUNK, sha256, size)
     }
 }
 
@@ -93,7 +86,6 @@ impl PartSpec {
 /// deletes the file.
 #[derive(Debug)]
 pub struct StoredPart {
-    pub name: &'static str,
     pub file: NamedTempFile,
     /// The first bytes, up to [`HEAD_BYTES`].
     pub head: Vec<u8>,
@@ -212,6 +204,18 @@ impl Upload {
         specs: Vec<PartSpec>,
         dir: &Path,
     ) -> Result<Vec<StoredPart>, UploadError> {
+        let result = self.receive_parts(specs, dir).await;
+        if result.is_err() {
+            self.discard().await;
+        }
+        result
+    }
+
+    async fn receive_parts(
+        &mut self,
+        specs: Vec<PartSpec>,
+        dir: &Path,
+    ) -> Result<Vec<StoredPart>, UploadError> {
         let budget = specs
             .iter()
             .fold(PART_OVERHEAD, |sum, spec| {
@@ -225,7 +229,10 @@ impl Upload {
             let mut field = self.expect_part(spec.name).await?;
             let (chunks, input) = mpsc::channel(4);
             let dir = dir.to_owned();
-            let writer = tokio::task::spawn_blocking(move || store_part(input, spec, &dir));
+            let writer = tokio::task::spawn_blocking(move || {
+                let mut input = input;
+                store_part(|| input.blocking_recv().map(Ok), spec, &dir)
+            });
             // The writer sees the channel close when feeding ends, for whatever reason
             // and even if this future is dropped, and then removes an incomplete file.
             let fed = self.feed(&mut field, chunks).await;
@@ -242,9 +249,9 @@ impl Upload {
 
     /// Read and discard the rest of the body, within limits. Answering while the
     /// client still sends could reset the connection and lose the answer.
-    pub async fn discard(mut self, wait: Duration) {
+    pub async fn discard(mut self) {
         self.meter.grant(MAX_UPLOAD_BYTES);
-        let _ = timeout(wait, async {
+        let _ = timeout(DISCARD_WAIT, async {
             while let Ok(Some(_)) = self.multipart.next_field().await {}
         })
         .await;
@@ -353,8 +360,26 @@ impl Unpack {
     }
 }
 
+/// Unpack and check an attachment that arrived in several files.
+pub fn join(files: Vec<File>, spec: PartSpec, dir: &Path) -> Result<StoredPart, UploadError> {
+    let mut files = files.into_iter();
+    let mut current = files.next();
+    let next = || loop {
+        let mut piece = Vec::with_capacity(COPY_BYTES);
+        let read = current
+            .as_mut()?
+            .take(COPY_BYTES as u64)
+            .read_to_end(&mut piece);
+        match read {
+            Ok(0) => current = files.next(),
+            read => return Some(read.map(|_| Bytes::from(piece))),
+        }
+    };
+    store_part(next, spec, dir)
+}
+
 fn store_part(
-    mut input: mpsc::Receiver<Bytes>,
+    mut next: impl FnMut() -> Option<io::Result<Bytes>>,
     spec: PartSpec,
     dir: &Path,
 ) -> Result<StoredPart, UploadError> {
@@ -377,7 +402,8 @@ fn store_part(
     let mut unpack = Unpack::new(spec.encoding, sink).map_err(disk)?;
     let mut received: u64 = 0;
     let mut unpacked = Ok(());
-    while let Some(chunk) = input.blocking_recv() {
+    while let Some(chunk) = next() {
+        let chunk = chunk.map_err(disk)?;
         received += chunk.len() as u64;
         if received > spec.encoded_size {
             return Err(UploadError::Invalid);
@@ -406,7 +432,6 @@ fn store_part(
     }
     sink.file.as_file().sync_all().map_err(disk)?;
     Ok(StoredPart {
-        name: spec.name,
         file: sink.file,
         head: sink.head,
     })
@@ -420,7 +445,6 @@ fn hex_matches(digest: &[u8], expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pmev_contract::edge_v2::KproofReport;
 
     const TIMEOUTS: UploadTimeouts = UploadTimeouts {
         idle: Duration::from_millis(300),
@@ -435,13 +459,12 @@ mod tests {
     }
 
     fn spec(plain: &[u8], encoded: &[u8], encoding: BlobEncoding) -> PartSpec {
-        PartSpec::announced_by(&EdgeResult::KproofUploaded(KproofReport {
+        PartSpec::kproof(&KproofReport {
             kproof_sha256: hex(plain),
             kproof_size_bytes: plain.len() as u64,
             encoding,
             encoded_size_bytes: encoded.len() as u64,
-        }))
-        .remove(0)
+        })
     }
 
     fn part(name: &str, bytes: &[u8]) -> Vec<u8> {

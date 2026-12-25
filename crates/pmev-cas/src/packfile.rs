@@ -762,6 +762,12 @@ impl Manifest {
         out
     }
 
+    /// 不验签直接解析已签名的清单，只能用于统计，不得据此信任内容。
+    pub(crate) fn decode_unverified(signed: &[u8]) -> Result<Self, PackError> {
+        let (_, body) = open_envelope(TOC_MAGIC, signed, MAX_TOC_LEN)?;
+        Self::decode(body)
+    }
+
     fn decode(body: &[u8]) -> Result<Self, PackError> {
         let mut reader = Reader(body);
         let len = usize::from(reader.u8()?);

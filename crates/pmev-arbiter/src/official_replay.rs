@@ -4,9 +4,11 @@
 //! passes without this second verdict (docs/DECISIONS.md D18). The tool and its protocol are
 //! in `tools/kproof-export/Replay.lean`.
 //!
-//! Every process has to show, before it serves anyone, that it refuses the known
-//! counterexamples and accepts their controls.
+//! An earlier build of the tool let one request influence the next and then accepted 1 = 2
+//! (D27). So every process has to refuse the known counterexamples in a row, and accept their
+//! controls, before it serves anything, and it only serves a limited number of proofs (D34).
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,7 +36,7 @@ struct SampleFile {
 }
 
 macro_rules! sample {
-    ($name:literal, $root:literal, $accepted:literal) => {
+    ($name:literal, $root:literal, $accepted:expr) => {
         SampleFile {
             name: $name,
             bytes: include_bytes!(concat!("official_replay/samples/", $name, ".kproof.bin")),
@@ -45,13 +47,17 @@ macro_rules! sample {
 }
 
 /// The `Gap` files come from `samples/NestedIndexGap.lean`, which names its upstream source
-/// and licence, the `Forge` files from `tools/kproof-export/Forge.lean`.
-const SAMPLES: [SampleFile; 5] = [
+/// and licence, the `Forge` files from `tools/kproof-export/Forge.lean`. The last two are the
+/// attack of D27: an inductive type that does not list its recursor, then a file that
+/// declares that recursor as a theorem of 1 = 2. They only work in this order.
+const SAMPLES: [SampleFile; 7] = [
     sample!("nested_index_control", "Gap.goal", true),
     sample!("nested_index_full", "Gap.goal", false),
     sample!("good_nested", "Forge.goal", true),
     sample!("swapped_recursor", "Forge.goal", false),
     sample!("one_eq_two", "Forge.goal", false),
+    sample!("unlisted_recursor", "Forge.goal", false),
+    sample!("fake_recursor", "Forge.goal", false),
 ];
 
 #[derive(Debug, Clone)]
@@ -62,6 +68,8 @@ pub struct ReplayConfig {
     /// The Lean installation. Its `lib/lean` must be one of the roots of the base.
     pub toolchain: PathBuf,
     pub preload: Vec<String>,
+    /// A process is replaced after this many proofs, and after one that it could not finish.
+    pub proofs_per_process: NonZeroU32,
     pub limits: PoolLimits,
 }
 
@@ -158,6 +166,37 @@ impl Replay {
         format!("{what}-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
+    fn verify_files(&self, stop: &AtomicBool) -> Result<(), Fault> {
+        verify_program(&self.config.program, &self.config.program_sha256)?;
+        self.base.verify(stop).map_err(|err| match err {
+            BaseError::Stopped => Fault::Stopped,
+            other => Fault::Io(other.to_string()),
+        })
+    }
+
+    /// Sends all samples, before the process sees anything else.
+    fn prove(&self, process: &mut LineProcess, watch: Watch<'_>) -> Result<(), Fault> {
+        let mut misjudged = Vec::new();
+        for sample in &self.samples {
+            let right = match self.replay(process, &sample.proof, &sample.root, watch)? {
+                Reply::Accepted => sample.accepted,
+                Reply::Rejected(_) => !sample.accepted,
+                // A tool that cannot read files must not look strict.
+                Reply::Error(_) => false,
+            };
+            if !right {
+                misjudged.push(sample.name);
+            }
+        }
+        if misjudged.is_empty() {
+            return Ok(());
+        }
+        let names = misjudged.join(", ");
+        Err(Fault::Protocol(format!(
+            "the replay tool misjudged {names}"
+        )))
+    }
+
     fn extra_modules(&self, imports: &[String]) -> Vec<String> {
         extra_modules(&self.config.preload, &self.base, imports)
     }
@@ -165,11 +204,7 @@ impl Replay {
 
 impl Engine for Replay {
     fn prepare(&self, stop: &AtomicBool) -> Result<(), Fault> {
-        verify_program(&self.config.program, &self.config.program_sha256)?;
-        self.base.verify(stop).map_err(|err| match err {
-            BaseError::Stopped => Fault::Stopped,
-            other => Fault::Io(other.to_string()),
-        })
+        self.verify_files(stop)
     }
 
     fn command(&self) -> Command {
@@ -183,21 +218,7 @@ impl Engine for Replay {
         watch: Watch<'_>,
     ) -> Result<(), Fault> {
         read_ready(&process.next_line(timeout, watch)?)?;
-        for sample in &self.samples {
-            // An error is neither: a tool that cannot read files must not look strict.
-            let as_expected = match self.replay(process, &sample.proof, &sample.root, watch)? {
-                Reply::Accepted => sample.accepted,
-                Reply::Rejected(_) => !sample.accepted,
-                Reply::Error(_) => false,
-            };
-            if !as_expected {
-                return Err(Fault::Protocol(format!(
-                    "the replay tool misjudged the sample {}",
-                    sample.name
-                )));
-            }
-        }
-        Ok(())
+        self.prove(process, watch)
     }
 
     fn ping(
@@ -265,7 +286,7 @@ impl ReplayPool {
             samples,
             next_id: AtomicU64::new(0),
         };
-        engine.prepare(&AtomicBool::new(false))?;
+        engine.verify_files(&AtomicBool::new(false))?;
         let pool = WorkerPool::start(engine, limits)
             .map_err(|why| KernelFailure::new(KernelFailureKind::Unavailable, why))?;
         Ok(Self {
@@ -291,7 +312,11 @@ impl ReplayPool {
         check_request(roots)?;
         let engine = self.pool.engine();
         let reply = self.pool.run(|process, watch| {
-            Ok((engine.replay(process, proof, roots, watch)?, Health::Good))
+            process.proofs += 1;
+            let reply = engine.replay(process, proof, roots, watch)?;
+            let spent = process.proofs >= engine.config.proofs_per_process.get()
+                || matches!(reply, Reply::Error(_));
+            Ok((reply, if spent { Health::Spent } else { Health::Good }))
         })?;
         conclude(reply, proof, roots)
     }
@@ -373,8 +398,7 @@ fn parse(line: &[u8]) -> Result<Value, Fault> {
 
 fn read_ready(line: &[u8]) -> Result<(), Fault> {
     let value = parse(line)?;
-    if value["ready"] != true || value["lean"] != LEAN_VERSION || value["githash"] != LEAN_GITHASH
-    {
+    if value["ready"] != true || value["lean"] != LEAN_VERSION || value["githash"] != LEAN_GITHASH {
         return Err(Fault::Protocol(format!(
             "the replay tool is not built with Lean {LEAN_VERSION}"
         )));
@@ -394,6 +418,8 @@ fn read_reply(line: &[u8], id: &str) -> Result<Reply, Fault> {
         Some("rejected") => {
             // A missing or unknown kind says nothing about the proof (D22).
             let kind = match value["kind"].as_str() {
+                // The tool gave up, so it does not contradict a kernel that went further.
+                Some("limit") => return Ok(Reply::Error(failure(KernelFailureKind::NotChecked))),
                 Some("invalid") => KernelFailureKind::ProofRejected,
                 Some("not_allowed") => KernelFailureKind::NotAllowed,
                 Some("missing") => KernelFailureKind::MissingDependency,
@@ -418,7 +444,143 @@ fn read_reply(line: &[u8], id: &str) -> Result<Reply, Fault> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::kernel_pool::BaseRoot;
+    use crate::test_support::{eventually, limits, sign_tree, FakeKernel, TOOLCHAIN};
+
+    struct Fixture {
+        fake: FakeKernel,
+        toolchain: tempfile::TempDir,
+        staging: Arc<Staging>,
+        _staging_dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let toolchain = tempfile::tempdir().unwrap();
+            let library = toolchain.path().join("lib").join("lean");
+            fs::create_dir_all(&library).unwrap();
+            for module in ["Init", "Extra"] {
+                fs::write(library.join(format!("{module}.olean")), module).unwrap();
+            }
+            let staging_dir = tempfile::tempdir().unwrap();
+            Self {
+                fake: FakeKernel::new(),
+                toolchain,
+                staging: Staging::open(staging_dir.path()).unwrap(),
+                _staging_dir: staging_dir,
+            }
+        }
+
+        fn start(&self, toolchain: PathBuf) -> Result<ReplayPool, KernelFailure> {
+            let library = self.toolchain.path().join("lib").join("lean");
+            let root = BaseRoot {
+                packs: sign_tree(&library),
+                dir: library,
+            };
+            let config = ReplayConfig {
+                program: self.fake.program.clone(),
+                program_sha256: self.fake.sha256.clone(),
+                toolchain,
+                preload: vec!["Init".into()],
+                proofs_per_process: NonZeroU32::new(2).unwrap(),
+                limits: limits(),
+            };
+            let base = BaseInventory::new(TOOLCHAIN, vec![root]).unwrap();
+            ReplayPool::start(config, Arc::new(base), &self.staging)
+        }
+    }
+
+    #[test]
+    fn verdicts_of_the_tool_are_sorted() {
+        let fixture = Fixture::new();
+        let pool = fixture.start(fixture.toolchain.path().into()).unwrap();
+        let bytes = include_bytes!("official_replay/samples/good_nested.kproof.bin");
+        let proof = KProof::from_bytes(bytes.to_vec()).unwrap();
+        let proof = fixture.staging.stage(&proof).unwrap();
+        let replay = |root: &str| pool.replay(&proof, &[format!("Proof.{root}")]);
+        let accepted = replay("goal").unwrap();
+        assert_eq!(accepted.sha256(), proof.sha256());
+        assert_eq!(accepted.roots(), ["Proof.goal"]);
+        for (root, kind) in [
+            ("bad", KernelFailureKind::ProofRejected),
+            ("sorry", KernelFailureKind::NotAllowed),
+            ("missing", KernelFailureKind::MissingDependency),
+            ("novel", KernelFailureKind::NotChecked),
+        ] {
+            let Err(ReplayFailure::Refused(failure)) = replay(root) else {
+                panic!("{root}");
+            };
+            assert_eq!(failure.kind, kind, "{root}");
+        }
+        assert_eq!(pool.status().last_error, None);
+        for root in ["crash", "garbage", "huge"] {
+            let result = replay(root);
+            assert!(
+                matches!(result, Err(ReplayFailure::NotChecked(_))),
+                "{root}"
+            );
+            replay("goal").unwrap();
+        }
+        assert!(pool.needs_oneshot(&["Extra".into()]));
+        pool.replay_oneshot(&proof, &["Proof.goal".into()], &["Extra".into()])
+            .unwrap();
+        assert!(fixture.fake.starts().contains(&"Init Extra".to_owned()));
+    }
+
+    #[test]
+    fn a_process_serves_a_limited_number_of_proofs() {
+        let fixture = Fixture::new();
+        let pool = fixture.start(fixture.toolchain.path().into()).unwrap();
+        let bytes = include_bytes!("official_replay/samples/good_nested.kproof.bin");
+        let proof = KProof::from_bytes(bytes.to_vec()).unwrap();
+        let proof = fixture.staging.stage(&proof).unwrap();
+        let ready = || assert!(pool.wait_ready(Duration::from_secs(60)));
+        for starts in [1, 1, 2, 2] {
+            ready();
+            pool.replay(&proof, &["Proof.goal".into()]).unwrap();
+            assert_eq!(pool.status().starts, starts);
+        }
+        // A new process, which gives up on its first proof.
+        for starts in [4, 5] {
+            ready();
+            assert_eq!(pool.status().starts, starts - 1);
+            let result = pool.replay(&proof, &["Proof.limit".into()]);
+            assert!(matches!(result, Err(ReplayFailure::NotChecked(_))));
+            ready();
+            assert_eq!(pool.status().starts, starts);
+        }
+    }
+
+    #[test]
+    fn a_tool_that_approves_a_counterexample_never_serves() {
+        for (flaw, error) in [
+            (
+                "approve_all",
+                "misjudged nested_index_full, swapped_recursor",
+            ),
+            ("other_lean", "not built with Lean"),
+        ] {
+            let fixture = Fixture::new();
+            fixture.fake.set(flaw, true);
+            let pool = fixture.start(fixture.toolchain.path().into()).unwrap();
+            eventually(flaw, || {
+                let status = pool.status();
+                assert_eq!(status.starts, 0);
+                status.last_error.is_some_and(|why| why.contains(error))
+            });
+        }
+    }
+
+    #[test]
+    fn the_library_of_the_toolchain_must_be_verified() {
+        let fixture = Fixture::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let failure = fixture.start(elsewhere.path().into()).err().unwrap();
+        assert!(failure.detail.contains("not part of the verified base"));
+    }
 
     fn accepted() -> Value {
         json!({"id": "a", "outcome": "accepted", "declarations": 4, "axioms": ["propext"], "error": null})
@@ -462,7 +624,6 @@ mod tests {
             (json!("invalid"), KernelFailureKind::ProofRejected),
             (json!("not_allowed"), KernelFailureKind::NotAllowed),
             (json!("missing"), KernelFailureKind::MissingDependency),
-            (json!("limit"), KernelFailureKind::NotChecked),
             (json!("malformed"), KernelFailureKind::NotChecked),
             (json!("brand_new"), KernelFailureKind::NotChecked),
             (Value::Null, KernelFailureKind::NotChecked),
@@ -473,16 +634,19 @@ mod tests {
             };
             assert_eq!(failure.kind, expected, "{kind}");
         }
-        let value = json!({"id": "a", "outcome": "error", "kind": "invalid", "error": "x"});
-        let Ok(Reply::Error(failure)) = read(&value) else {
-            panic!("an error is not a rejection");
-        };
-        assert_eq!(failure.kind, KernelFailureKind::NotChecked);
+        for (outcome, kind) in [("error", "invalid"), ("rejected", "limit")] {
+            let value = json!({"id": "a", "outcome": outcome, "kind": kind, "error": "x"});
+            let Ok(Reply::Error(failure)) = read(&value) else {
+                panic!("{outcome} {kind} says nothing about the proof");
+            };
+            assert_eq!(failure.kind, KernelFailureKind::NotChecked);
+        }
     }
 
     #[test]
     fn another_lean_is_refused() {
-        let ready = json!({"ready": true, "lean": LEAN_VERSION, "githash": LEAN_GITHASH, "modules": 1});
+        let ready =
+            json!({"ready": true, "lean": LEAN_VERSION, "githash": LEAN_GITHASH, "modules": 1});
         assert!(read_ready(ready.to_string().as_bytes()).is_ok());
         for field in ["ready", "lean", "githash"] {
             let mut other = ready.clone();

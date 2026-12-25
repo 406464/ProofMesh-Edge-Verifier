@@ -4,6 +4,7 @@ use super::*;
 use crate::config::Token;
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_contract::tier::MemoryTier;
+use sha2::Digest as _;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -22,6 +23,8 @@ pub(crate) struct Inner {
     pub heartbeats: Vec<HeartbeatRequest>,
     pub claims: Vec<ClaimRequest>,
     pub starts: Vec<LeaseRef>,
+    /// 记下开工之后、答复之前等待的时间。
+    pub start_delay: Duration,
     pub renews: Vec<ExecutionPhase>,
     pub declines: Vec<DeclineReason>,
     /// 原始请求体与解出的元数据。
@@ -37,7 +40,24 @@ pub(crate) struct Inner {
     pub custody: Option<CustodyChallenge>,
     pub lease_ms: u64,
     pub poll_ms: u64,
+    /// 收到的凭证块，以及每次分块请求带的序号。
+    pub chunks: HashMap<u32, Vec<u8>>,
+    pub chunk_requests: Vec<Option<u32>>,
+    /// 收下块却当作没收到。
+    pub drop_chunks: bool,
+    /// 声称收齐，提交时却丢了第 0 块，发生这么多次。
+    pub lose_at_submit: usize,
+    /// 每一块都对，但拼起来与声明不符。
+    pub reject_whole: bool,
     started: HashSet<String>,
+}
+
+impl Inner {
+    fn missing(&self, report: &KproofReport) -> Vec<u32> {
+        (0..report.chunk_count())
+            .filter(|index| !self.chunks.contains_key(index))
+            .collect()
+    }
 }
 
 pub(crate) struct Center {
@@ -94,7 +114,13 @@ impl Center {
     }
 
     fn results(&self) -> Vec<EdgeResult> {
-        self.with(|inner| inner.submissions.iter().map(|(_, meta)| meta.result.clone()).collect())
+        self.with(|inner| {
+            inner
+                .submissions
+                .iter()
+                .map(|(_, meta)| meta.result.clone())
+                .collect()
+        })
     }
 }
 
@@ -123,7 +149,8 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let header = |name: &str| {
         text.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
         })
     };
     let length: usize = header("content-length")?.parse().ok()?;
@@ -157,9 +184,14 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
             let status = match code {
                 EdgeErrorCode::Unauthorized => 401,
                 EdgeErrorCode::ServerBusy => 503,
+                EdgeErrorCode::InvalidRequest => 400,
+                EdgeErrorCode::PayloadTooLarge => 413,
                 _ => 409,
             };
-            (status, serde_json::to_vec(&EdgeErrorBody { error: code }).unwrap())
+            (
+                status,
+                serde_json::to_vec(&EdgeErrorBody { error: code }).unwrap(),
+            )
         }
     };
     if let Some(left) = lock(inner).lost_replies.get_mut(path.as_str()) {
@@ -185,13 +217,15 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
     let expires_at_ms = now + state.lease_ms;
     let encoded = match path {
         PATH_HEARTBEAT => {
-            state.heartbeats.push(HeartbeatRequest::decode(body).unwrap());
+            state
+                .heartbeats
+                .push(HeartbeatRequest::decode(body).unwrap());
             HeartbeatResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 drain: state.drain,
                 next_heartbeat_secs: 1,
                 need_profile: false,
-                need_baseline: false,
+                need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
                 prewarm_packs: Vec::new(),
             }
@@ -217,6 +251,9 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
             let lease = StartRequest::decode(body).unwrap().lease;
             state.started.insert(lease.lease_id.clone());
             state.starts.push(lease);
+            let delay = state.start_delay;
+            drop(state);
+            thread::sleep(delay);
             StartResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 expires_at_ms,
@@ -245,6 +282,35 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
             state.declines.push(request.reason);
             return Ok(None);
         }
+        PATH_KPROOF_CHUNK => {
+            let mark = body.windows(2).position(|w| w == b"\r\n").unwrap();
+            let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
+            let request = KproofChunkRequest::decode(&body[at..at + len]).unwrap();
+            assert!(state.started.contains(&request.lease.lease_id));
+            state
+                .chunk_requests
+                .push(request.chunk.as_ref().map(|chunk| chunk.index));
+            if let Some(chunk) = request.chunk {
+                let rest = &body[at + len + 2..];
+                let at = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                // 结尾是 `\r\n`、分隔符、`--\r\n`。
+                let bytes = &rest[at..rest.len() - mark - 6];
+                assert_eq!(
+                    request.kproof.chunk_len(chunk.index),
+                    Some(bytes.len() as u64)
+                );
+                assert_eq!(chunk.sha256, hex::encode(sha2::Sha256::digest(bytes)));
+                if !state.drop_chunks {
+                    state.chunks.insert(chunk.index, bytes.to_vec());
+                }
+            }
+            KproofChunkResponse {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                missing: state.missing(&request.kproof),
+            }
+            .encode()
+        }
         PATH_SUBMIT_RESULT => {
             let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
@@ -257,6 +323,21 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 EdgeResult::InfraFault(_) => SubmitDisposition::Requeued,
                 _ => SubmitDisposition::Accepted,
             };
+            if let EdgeResult::KproofUploaded(report) = &meta.result {
+                if report.is_chunked() {
+                    if state.lose_at_submit > 0 {
+                        state.lose_at_submit -= 1;
+                        state.chunks.remove(&0);
+                    }
+                    if !state.missing(report).is_empty() {
+                        return Err(EdgeErrorCode::IncompleteUpload);
+                    }
+                    if state.reject_whole {
+                        state.chunks.clear();
+                        return Err(EdgeErrorCode::InvalidRequest);
+                    }
+                }
+            }
             state.submissions.push((body.to_vec(), meta));
             SubmitResultResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
@@ -349,6 +430,10 @@ impl JobEngine for FakeEngine {
         self.capabilities.clone()
     }
 
+    fn toolchains(&self) -> BTreeSet<String> {
+        [TOOLCHAIN.to_owned()].into()
+    }
+
     fn prepare(
         &self,
         _: &ClaimAssignment,
@@ -424,7 +509,14 @@ pub(crate) fn drive<E: JobEngine>(
     body: impl FnOnce(&AtomicBool),
 ) {
     let shutdown = AtomicBool::new(false);
-    let runner = Runner::new(center.client(), engine, host, profile(), settings, &shutdown);
+    let runner = Runner::new(
+        center.client(),
+        engine,
+        host,
+        profile(),
+        settings,
+        &shutdown,
+    );
     thread::scope(|scope| {
         scope.spawn(|| runner.run());
         let _stop = Done(&shutdown);
@@ -467,7 +559,7 @@ fn a_job_runs_from_claim_to_submission() {
     drive(&center, &engine, &FakeHost::default(), quick(), |_| {
         center.wait("submission", |inner| !inner.submissions.is_empty());
     });
-    assert_eq!(center.results(), [passed().result]);
+    assert_eq!(center.results(), [*passed().result]);
     assert_eq!(engine.live.load(Ordering::SeqCst), 0);
     center.with(|inner| {
         assert_eq!(inner.starts.len(), 1);
@@ -479,6 +571,7 @@ fn a_job_runs_from_claim_to_submission() {
         assert_eq!(inner.heartbeats[0].profile, Some(profile()));
         assert_eq!(inner.heartbeats[0].worker_id, edge_worker_id(TOKEN));
         assert!(inner.claims[0].capabilities.contains(DRAFT_CAPABILITY));
+        assert!(inner.claims[0].toolchains.contains(TOOLCHAIN));
     });
 }
 
@@ -542,7 +635,10 @@ fn lost_replies_are_retried_with_identical_bytes() {
     assert_eq!(engine.executed(), 1);
     center.with(|inner| {
         assert_eq!(inner.starts.len(), 3);
-        assert!(inner.submissions.windows(2).all(|pair| pair[0].0 == pair[1].0));
+        assert!(inner
+            .submissions
+            .windows(2)
+            .all(|pair| pair[0].0 == pair[1].0));
     });
 }
 
@@ -600,7 +696,11 @@ fn cancel_and_stale_lease_stop_the_job_and_discard_its_result() {
             wait_until("the engine to stop", PATIENCE, || lock(&reason).is_some());
             thread::sleep(Duration::from_millis(100));
         });
-        let expected = if stale { Stop::LeaseLost } else { Stop::Cancelled };
+        let expected = if stale {
+            Stop::LeaseLost
+        } else {
+            Stop::Cancelled
+        };
         assert_eq!(*lock(&reason), Some(expected));
         assert!(center.results().is_empty());
         assert_eq!(engine.live.load(Ordering::SeqCst), 0);
@@ -617,11 +717,184 @@ fn a_stale_lease_at_start_runs_nothing() {
     let engine = FakeEngine::new(|_, _| passed());
     drive(&center, &engine, &FakeHost::default(), quick(), |_| {
         // 领完任务后又回来领，说明上一个已经放弃。
-        center.wait("another claim", |inner| inner.jobs.is_empty() && inner.claims.len() >= 3);
+        center.wait("another claim", |inner| {
+            inner.jobs.is_empty() && inner.claims.len() >= 3
+        });
     });
     assert_eq!(engine.executed(), 0);
     assert_eq!(engine.live.load(Ordering::SeqCst), 0);
     center.with(|inner| assert!(inner.submissions.is_empty() && inner.declines.is_empty()));
+}
+
+// ---------------------------------------------------------------- 分块上传
+
+const LARGE: usize = 2 * KPROOF_CHUNK_BYTES as usize + 1;
+
+fn large_certificate() -> Vec<u8> {
+    // 每一块内容都不同，送错次序会被发现。
+    (0..LARGE).map(|at| (at / 65_521) as u8).collect()
+}
+
+/// 让引擎交出一份要分三块的凭证，运行到 `body` 返回。
+fn upload_large(center: &Center, body: impl FnOnce(&AtomicBool)) {
+    center.with(|inner| {
+        let mut job = job(1);
+        job.execution_spec.capability = "lean4:l1".into();
+        job.execution_spec.delivery_mode = DeliveryMode::KproofUploadUnder16Mb;
+        job.target_payload.target_constants = vec!["t".into()];
+        inner.jobs.push_back(job);
+    });
+    let mut engine = FakeEngine::new(|_, _| {
+        let certificate = large_certificate();
+        Submission {
+            result: Box::new(EdgeResult::KproofUploaded(KproofReport {
+                kproof_sha256: hex::encode(sha2::Sha256::digest(&certificate)),
+                kproof_size_bytes: LARGE as u64,
+                encoding: BlobEncoding::Identity,
+                encoded_size_bytes: LARGE as u64,
+            })),
+            attachments: vec![(PART_KPROOF, certificate)],
+        }
+    });
+    engine.capabilities.insert("lean4:l1".into());
+    // 机器很忙时，退出前上报也要来得及。
+    let settings = Settings {
+        shutdown_submit: Duration::from_secs(6),
+        ..quick()
+    };
+    drive(center, &engine, &FakeHost::default(), settings, body);
+    assert_eq!(engine.executed(), 1);
+}
+
+#[test]
+fn a_large_certificate_is_sent_in_chunks_and_resumed() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.lost_replies = HashMap::from([(PATH_KPROOF_CHUNK, 2)]);
+        inner.lose_at_submit = 1;
+    });
+    upload_large(&center, |_| {
+        center.wait("submission", |inner| !inner.submissions.is_empty());
+    });
+    center.with(|inner| {
+        let stored: Vec<u8> = (0..3)
+            .flat_map(|index| inner.chunks[&index].clone())
+            .collect();
+        assert!(stored == large_certificate());
+        // 前两次的答复丢了；补发时先问进度，只发缺的第 0 块。
+        assert_eq!(
+            inner.chunk_requests,
+            [None, None, None, Some(0), Some(1), Some(2), None, Some(0)]
+        );
+        let (body, meta) = &inner.submissions[0];
+        assert!(matches!(&meta.result, EdgeResult::KproofUploaded(_)));
+        assert!(body.len() < 4096);
+        assert!(inner.renews.contains(&ExecutionPhase::ExportingKproof));
+    });
+}
+
+#[test]
+fn a_lost_chunk_reply_does_not_send_the_chunk_again() {
+    let center = Center::new();
+    upload_large(&center, |_| {
+        center.wait("the first request", |inner| {
+            !inner.chunk_requests.is_empty()
+        });
+        center.with(|inner| {
+            inner.lost_replies.insert(PATH_KPROOF_CHUNK, 1);
+        });
+        center.wait("submission", |inner| !inner.submissions.is_empty());
+    });
+    center.with(|inner| {
+        let mut sent: Vec<u32> = inner.chunk_requests.iter().flatten().copied().collect();
+        assert!(inner.chunk_requests.len() > 4, "no reply was lost");
+        sent.sort_unstable();
+        assert_eq!(sent, [0, 1, 2]);
+    });
+}
+
+#[test]
+fn an_upload_that_cannot_finish_is_an_infrastructure_fault() {
+    // 服务端总说没收到；总说摘要不符；拒收；收齐后又总说缺块；整体对不上。
+    for (case, class, expected) in [
+        (0, FailureClass::Environment, "losing chunk 0"),
+        (1, FailureClass::Environment, "cannot upload"),
+        (2, FailureClass::ResourceLimit, "too large"),
+        (3, FailureClass::Environment, "losing chunks"),
+        (4, FailureClass::Environment, "reassemble"),
+    ] {
+        let center = Center::new();
+        center.with(|inner| match case {
+            0 => inner.drop_chunks = true,
+            1 => {
+                inner
+                    .refuse
+                    .insert(PATH_KPROOF_CHUNK, EdgeErrorCode::InvalidRequest);
+            }
+            2 => {
+                inner
+                    .refuse
+                    .insert(PATH_KPROOF_CHUNK, EdgeErrorCode::PayloadTooLarge);
+            }
+            3 => inner.lose_at_submit = usize::MAX,
+            _ => inner.reject_whole = true,
+        });
+        upload_large(&center, |_| {
+            center.wait("submission", |inner| !inner.submissions.is_empty());
+        });
+        let results = center.results();
+        assert!(fault_detail(&results[0]).contains(expected), "{results:?}");
+        let EdgeResult::InfraFault(fault) = &results[0] else {
+            unreachable!()
+        };
+        assert_eq!(fault.failure_class, class);
+        center.with(|inner| assert!(inner.chunk_requests.len() <= 12));
+    }
+}
+
+#[test]
+fn a_lost_lease_ends_the_upload_without_a_result() {
+    for stale in [false, true] {
+        let center = Center::new();
+        let code = if stale {
+            EdgeErrorCode::StaleLease
+        } else {
+            EdgeErrorCode::ServerBusy
+        };
+        center.with(|inner| inner.refuse.insert(PATH_KPROOF_CHUNK, code));
+        upload_large(&center, |_| {
+            center.wait("the upload", |inner| {
+                inner.renews.contains(&ExecutionPhase::ExportingKproof)
+                    || (stale && inner.claims.len() >= 3)
+            });
+            center.with(|inner| inner.cancel = true);
+            // 又来领单，说明已经放手。
+            let claims = center.with(|inner| inner.claims.len());
+            center.wait("another claim", |inner| inner.claims.len() > claims);
+        });
+        assert!(center.results().is_empty());
+    }
+}
+
+#[test]
+fn shutting_down_reports_an_unfinished_upload() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner
+            .refuse
+            .insert(PATH_KPROOF_CHUNK, EdgeErrorCode::ServerBusy)
+    });
+    upload_large(&center, |_| {
+        center.wait("the upload", |inner| {
+            inner.renews.contains(&ExecutionPhase::ExportingKproof)
+        });
+    });
+    let results = center.results();
+    assert_eq!(results.len(), 1);
+    assert!(
+        fault_detail(&results[0]).contains("shut down"),
+        "{results:?}"
+    );
 }
 
 // ---------------------------------------------------------------- 升档与拒单
@@ -632,7 +905,10 @@ fn running_out_of_memory_is_reported_for_escalation() {
         trigger: OomTrigger::MemoryMax,
         peak_rss_mb: 1024,
         peak_zram_mb: 0,
-        samples: vec![MemorySample { at_ms: 1, rss_mb: 1024 }],
+        samples: vec![MemorySample {
+            at_ms: 1,
+            rss_mb: 1024,
+        }],
     };
     let center = Center::new();
     center.with(|inner| inner.jobs.push_back(job(1)));
@@ -645,12 +921,10 @@ fn running_out_of_memory_is_reported_for_escalation() {
     });
     drive(&center, &engine, &FakeHost::default(), quick(), |_| {
         center.wait("oom report", |inner| inner.submissions.len() == 1);
-        // 中心换新租约再派，计次不变；先派一个本机给不出内存的档位。
+        // 升档后再派来的任务句柄和租约都是新的；先派一个本机给不出内存的档位。
         center.with(|inner| {
-            for (epoch, memory_cap_mb) in [(2, 16_000), (3, 2_048)] {
-                let mut next = job(epoch);
-                next.lease.request_id = job(1).lease.request_id;
-                next.lease.epoch = epoch;
+            for (n, memory_cap_mb) in [(2, 16_000), (3, 2_048)] {
+                let mut next = job(n);
                 next.execution_spec.memory_cap_mb = memory_cap_mb;
                 inner.jobs.push_back(next);
             }
@@ -659,7 +933,7 @@ fn running_out_of_memory_is_reported_for_escalation() {
     });
     assert_eq!(
         center.results(),
-        [EdgeResult::OomExceededTier(oom()), passed().result]
+        [EdgeResult::OomExceededTier(oom()), *passed().result]
     );
     center.with(|inner| {
         assert_eq!(inner.declines, [DeclineReason::InsufficientMemory]);
@@ -695,7 +969,10 @@ fn engine_mistakes_never_become_a_verdict() {
         inner.jobs.push_back(formal);
     });
     let mut engine = FakeEngine::new(|job, _| {
-        assert!(!job.lease.request_id.ends_with('1'), "expected panic of this test");
+        assert!(
+            !job.lease.request_id.ends_with('1'),
+            "expected panic of this test"
+        );
         passed()
     });
     engine.capabilities.insert("lean4:l1".into());
@@ -704,7 +981,10 @@ fn engine_mistakes_never_become_a_verdict() {
     });
     let results = center.results();
     assert_eq!(fault_detail(&results[0]), "internal worker error");
-    assert_eq!(fault_detail(&results[1]), "result does not fit the capability");
+    assert_eq!(
+        fault_detail(&results[1]),
+        "result does not fit the capability"
+    );
     assert_eq!(engine.live.load(Ordering::SeqCst), 0);
 }
 
@@ -753,7 +1033,11 @@ fn shutdown_is_prompt_offline_and_returns_late_claims() {
         asked = Instant::now();
     });
     // 长轮询还挂着，不应拖住退出。
-    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
     center.with(|inner| inner.jobs.push_back(job(1)));
     center.wait("decline", |inner| !inner.declines.is_empty());
     center.with(|inner| assert_eq!(inner.declines, [DeclineReason::ShuttingDown]));
@@ -765,7 +1049,11 @@ fn an_active_owner_blocks_new_work_but_not_running_work() {
     let center = Center::new();
     let host = FakeHost::default();
     *lock(&host.hold) = Some(Hold::OwnerActive);
-    center.with(|inner| inner.jobs.push_back(job(1)));
+    center.with(|inner| {
+        inner.jobs.push_back(job(1));
+        // 主人在服务端计次之后、答复到达之前回来，也算已开工。
+        inner.start_delay = Duration::from_millis(150);
+    });
     let release = Arc::new(AtomicBool::new(false));
     let wait = Arc::clone(&release);
     let engine = FakeEngine::new(move |_, control| {
@@ -787,7 +1075,7 @@ fn an_active_owner_blocks_new_work_but_not_running_work() {
         release.store(true, Ordering::SeqCst);
         center.wait("submission", |inner| !inner.submissions.is_empty());
     });
-    assert_eq!(center.results(), [passed().result]);
+    assert_eq!(center.results(), [*passed().result]);
 }
 
 #[test]
@@ -828,7 +1116,10 @@ fn a_low_battery_stops_running_work() {
         *lock(&host.hold) = Some(Hold::LowBattery);
         center.wait("submission", |inner| !inner.submissions.is_empty());
     });
-    assert_eq!(fault_detail(&center.results()[0]), Stop::LowBattery.as_str());
+    assert_eq!(
+        fault_detail(&center.results()[0]),
+        Stop::LowBattery.as_str()
+    );
 }
 
 #[test]
@@ -859,7 +1150,9 @@ fn no_claims_without_capabilities_or_while_draining() {
 fn a_quarantined_node_backs_off_and_stays_online() {
     let center = Center::new();
     center.with(|inner| {
-        inner.refuse.insert(PATH_CLAIM, EdgeErrorCode::WorkerQuarantined);
+        inner
+            .refuse
+            .insert(PATH_CLAIM, EdgeErrorCode::WorkerQuarantined);
     });
     let engine = FakeEngine::new(|_, _| passed());
     drive(&center, &engine, &FakeHost::default(), quick(), |_| {
@@ -872,7 +1165,9 @@ fn a_quarantined_node_backs_off_and_stays_online() {
 fn a_refused_token_keeps_the_worker_waiting_not_exiting() {
     let center = Center::new();
     center.with(|inner| {
-        inner.refuse.insert(PATH_HEARTBEAT, EdgeErrorCode::Unauthorized);
+        inner
+            .refuse
+            .insert(PATH_HEARTBEAT, EdgeErrorCode::Unauthorized);
         inner.jobs.push_back(job(1));
     });
     let engine = FakeEngine::new(|_, _| passed());
@@ -893,18 +1188,80 @@ fn cache_deltas_are_numbered_and_repeated_until_acknowledged() {
     let mut cache = CacheReporter::new(7);
     assert_eq!(cache.diff(&HashSet::new()).delta_seq, 0);
     let first = cache.diff(&HashSet::from([1, 2]));
-    assert_eq!((first.incarnation, first.delta_seq, first.delta_added.len()), (7, 1, 2));
+    assert_eq!(
+        (first.incarnation, first.delta_seq, first.delta_added.len()),
+        (7, 1, 2)
+    );
     // 没有确认就原样重发，哪怕缓存又变了。
     assert_eq!(cache.next(None), first);
-    cache.acknowledged();
+    cache.acknowledged(false);
     let second = cache.diff(&HashSet::from([2, 3]));
     assert_eq!(second.delta_seq, 2);
-    assert_eq!((second.delta_added, second.delta_evicted), (vec![3], vec![1]));
-    cache.acknowledged();
+    assert_eq!(
+        (second.delta_added, second.delta_evicted),
+        (vec![3], vec![1])
+    );
+    cache.acknowledged(false);
     let many: HashSet<u64> = (10..10 + 2 * MAX_DELTA_KEYS as u64).collect();
     let third = cache.diff(&many);
-    assert_eq!(third.delta_added.len() + third.delta_evicted.len(), MAX_DELTA_KEYS);
+    assert_eq!(
+        third.delta_added.len() + third.delta_evicted.len(),
+        MAX_DELTA_KEYS
+    );
     assert_eq!(third.delta_evicted.len(), 2);
+}
+
+#[test]
+fn a_requested_baseline_replaces_all_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(dir.path().join("cas"), 1 << 20).unwrap();
+    let key = |data: &[u8]| {
+        store.put_bytes(blake3::hash(data), data).unwrap();
+        digest_key(blake3::hash(data).as_bytes())
+    };
+    let mut cache = CacheReporter::new(7);
+    let a = key(b"a");
+    assert_eq!(cache.next(Some(&store)).delta_added, [a]);
+    cache.acknowledged(true);
+    let b = key(b"b");
+    let report = cache.next(Some(&store));
+    assert!(report.delta_seq == 0 && report.delta_added.is_empty());
+    let baseline = report.baseline.clone().unwrap();
+    assert_eq!((baseline.generation, baseline.covers_seq), (1, 1));
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(&baseline.filter_b64)
+        .unwrap();
+    let filter = BaselineFilter::decode(&wire).unwrap();
+    assert!(filter.key_count() == 2 && filter.contains(a) && filter.contains(b));
+    // 没有确认就原样重发；确认后接着原来的编号发增量。
+    assert_eq!(cache.next(Some(&store)), report);
+    cache.acknowledged(false);
+    let c = key(b"c");
+    let delta = cache.next(Some(&store));
+    assert_eq!(
+        (delta.delta_seq, delta.delta_added, delta.baseline),
+        (2, vec![c], None)
+    );
+    cache.acknowledged(true);
+    assert_eq!(cache.next(Some(&store)).baseline.unwrap().generation, 2);
+}
+
+#[test]
+fn the_heartbeat_after_a_request_carries_the_baseline() {
+    let center = Center::new();
+    let engine = FakeEngine::new(|_, _| passed());
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("three heartbeats", |inner| inner.heartbeats.len() >= 3);
+    });
+    center.with(|inner| {
+        let sent: Vec<bool> = inner
+            .heartbeats
+            .iter()
+            .take(3)
+            .map(|h| h.cache.baseline.is_some())
+            .collect();
+        assert_eq!(sent, [false, true, false]);
+    });
 }
 
 #[test]
@@ -923,7 +1280,9 @@ fn custody_answers_come_from_the_file_or_admit_its_absence() {
         answer_custody(&challenge, Some(&store)).digest
     };
     let digest = |slice: &[u8]| {
-        blake3::hash(&[&[0xab; 32][..], slice].concat()).to_hex().to_string()
+        blake3::hash(&[&[0xab; 32][..], slice].concat())
+            .to_hex()
+            .to_string()
     };
     let known = hash.to_hex().to_string();
     assert_eq!(ask(4096, known.clone()), Some(digest(&data[4096..8192])));

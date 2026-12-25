@@ -2315,7 +2315,6 @@ name = "pmev-sandbox"
 version = "0.1.0"
 dependencies = [
  "libc",
- "pmev-contract",
  "windows-sys 0.61.2",
 ]
 
@@ -2339,6 +2338,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "blake3",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
@@ -2352,9 +2352,11 @@ dependencies = [
  "pmev-arbiter",
  "pmev-cas",
  "pmev-contract",
+ "pmev-sandbox",
  "pmev-scheduler",
  "pmev-store",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4414,7 +4416,16 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hex",
+ "semver",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.24",
+ "url",
 ]
 
 [[package]]

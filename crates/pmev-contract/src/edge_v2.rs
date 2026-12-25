@@ -21,11 +21,17 @@
 //!   to give up then submits an `infra_fault`.
 //! - `submit-result` is `multipart/form-data`. The part [`PART_META`] holds a
 //!   [`SubmitResultRequest`]; the parts it announces follow it.
+//! - A certificate whose encoded form exceeds [`MAX_DIRECT_KPROOF_BYTES`] is sent
+//!   beforehand through `kproof-chunk`, also multipart: [`PART_META`] holds a
+//!   [`KproofChunkRequest`], followed by [`PART_CHUNK`] when it names a chunk. Then
+//!   `submit-result` carries the metadata only. It is refused with
+//!   `incomplete_upload` while chunks are missing.
 //! - Every error answer carries an [`EdgeErrorBody`].
 //!
 //! Receivers must use [`EdgeMessage::decode`], which bounds the size, checks the
 //! version and validates the content before returning a value.
 use crate::{
+    kproof_meta::MAX_KPROOF_BYTES,
     lane::valid_module_name,
     pm_v1::{
         is_valid_identifier, is_valid_lean_toolchain, is_valid_lease_id, FailureClass,
@@ -45,15 +51,18 @@ pub const PATH_START: &str = "/edge/v2/start";
 pub const PATH_RENEW: &str = "/edge/v2/renew";
 pub const PATH_DECLINE: &str = "/edge/v2/decline";
 pub const PATH_SUBMIT_RESULT: &str = "/edge/v2/submit-result";
+pub const PATH_KPROOF_CHUNK: &str = "/edge/v2/kproof-chunk";
 
-/// Multipart part names of `submit-result`.
+/// Multipart part names of `submit-result` and `kproof-chunk`.
 pub const PART_META: &str = "meta";
 pub const PART_KPROOF: &str = "kproof";
 pub const PART_PUBLIC_OLEAN: &str = "public_olean";
+pub const PART_CHUNK: &str = "chunk";
 
 pub const HEARTBEAT_INTERVAL_SECS: u16 = 15;
 pub const RENEW_INTERVAL_SECS: u16 = 30;
 pub const MAX_CLAIM_WAIT_SECS: u8 = 25;
+pub const MAX_CLAIM_TOOLCHAINS: usize = 8;
 
 /// Added and evicted keys of one heartbeat together.
 pub const MAX_DELTA_KEYS: usize = 4_096;
@@ -77,9 +86,13 @@ pub const MAX_MEMORY_SAMPLES: usize = 256;
 pub const MAX_EDGE_TIMEOUT_SECS: u32 = 86_400;
 /// `RLIMIT_FSIZE` ceiling of the sandbox.
 pub const MAX_FSIZE_CAP_MB: u32 = 2_048;
-/// Largest uncompressed `.kproof` a node uploads. Larger ones stay on the node
-/// and go through the quorum path.
+/// Largest encoded `.kproof` sent within `submit-result`. Larger ones are sent in
+/// chunks, up to [`MAX_KPROOF_BYTES`]. This is a transport limit only: the center
+/// checks every certificate it receives in full, see decision D28.
 pub const MAX_DIRECT_KPROOF_BYTES: u64 = 16 * 1024 * 1024;
+/// Size of every chunk of the encoded certificate except the last.
+pub const KPROOF_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_KPROOF_CHUNKS: u32 = (MAX_KPROOF_BYTES / KPROOF_CHUNK_BYTES) as u32;
 pub const MAX_PUBLIC_OLEAN_BYTES: u64 = 16 * 1024 * 1024;
 /// Size the kernel itself allows for a receipt. The file is not uploaded.
 pub const MAX_LOCAL_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
@@ -135,7 +148,7 @@ fn is_hex(value: &str, len: usize) -> bool {
 
 /// Canonical padded base64, non-empty, decoding to at most `max` bytes.
 fn is_base64(value: &str, max: usize) -> bool {
-    if value.is_empty() || value.len() % 4 != 0 {
+    if value.is_empty() || !value.len().is_multiple_of(4) {
         return false;
     }
     let body = value.trim_end_matches('=');
@@ -196,6 +209,16 @@ pub enum EdgeCodecError {
         column: usize,
     },
     Invalid(ProtocolError),
+}
+
+const KPROOF_TOO_LARGE: &str = "kproof exceeds the size limit";
+
+impl EdgeCodecError {
+    /// The message is well formed but announces a certificate over
+    /// [`MAX_KPROOF_BYTES`]. Answered with `payload_too_large`.
+    pub fn is_kproof_too_large(&self) -> bool {
+        matches!(self, Self::Invalid(err) if err.message == KPROOF_TOO_LARGE)
+    }
 }
 
 impl fmt::Display for EdgeCodecError {
@@ -417,7 +440,7 @@ pub struct CacheReport {
     /// Sequence number of the delta in this message, without gaps. Zero means the
     /// message carries no delta.
     pub delta_seq: u64,
-    /// Keys as produced by [`module_key64`].
+    /// Pack and file keys as produced by [`module_key64`].
     #[serde(default)]
     pub delta_added: Vec<u64>,
     #[serde(default)]
@@ -453,12 +476,16 @@ impl CacheReport {
     }
 }
 
-/// Compact cache key: the first eight bytes of a hex module key, little endian.
-pub fn module_key64(module_key: &str) -> Option<u64> {
-    if !is_hex(module_key, 64) {
+/// Compact cache key: the first eight bytes of a 64 digit hex hash, little endian.
+///
+/// Two kinds of hashes are reported. A completely held pack is reported once by its
+/// `bao_root` and its files are not listed; any other file is reported by its own
+/// BLAKE3.
+pub fn module_key64(hash: &str) -> Option<u64> {
+    if !is_hex(hash, 64) {
         return None;
     }
-    let high = u64::from_str_radix(module_key.get(..16)?, 16).ok()?;
+    let high = u64::from_str_radix(hash.get(..16)?, 16).ok()?;
     Some(high.swap_bytes())
 }
 
@@ -567,6 +594,9 @@ pub struct ClaimRequest {
     pub memory_tier: MemoryTier,
     pub free_ram_mb: u32,
     pub capabilities: BTreeSet<String>,
+    /// Lean toolchains installed and ready to run, in the form of
+    /// [`ExecutionSpec::toolchain`]. The node is given no job that needs another.
+    pub toolchains: BTreeSet<String>,
 }
 
 edge_message!(ClaimRequest, 16 * 1024, |m| {
@@ -577,6 +607,11 @@ edge_message!(ClaimRequest, 16 * 1024, |m| {
         (1..=16).contains(&m.capabilities.len())
             && m.capabilities.iter().all(|c| is_valid_identifier(c)),
         "invalid capabilities",
+    )?;
+    check(
+        (1..=MAX_CLAIM_TOOLCHAINS).contains(&m.toolchains.len())
+            && m.toolchains.iter().all(|t| is_valid_lean_toolchain(t)),
+        "invalid toolchains",
     )
 });
 
@@ -607,10 +642,10 @@ pub struct EdgeLease {
     pub lease_id: String,
     /// Opaque handle, not the Host's identifier.
     pub request_id: String,
+    /// Always 1 on the wire, like `attempt`. The real numbers would tell a node
+    /// whether a job ran before and so help to spot canaries, see decision D29. The
+    /// server finds them by `lease_id`.
     pub epoch: u64,
-    /// Number this execution will have if it starts. It counts only once `start`
-    /// succeeds, so a lost claim answer consumes nothing, and a later lease may
-    /// carry the same number. Memory escalation does not raise it either.
     pub attempt: u32,
     pub expires_at_ms: u64,
 }
@@ -631,7 +666,8 @@ impl EdgeLease {
 pub enum DeliveryMode {
     /// Diagnostics only; no certificate is exported.
     DraftDiagnostics,
-    /// Upload the certificate, or fall back to a quorum receipt above 16 MiB.
+    /// Upload the certificate, in chunks above [`MAX_DIRECT_KPROOF_BYTES`]. The name
+    /// predates decision D28.
     #[serde(rename = "kproof_upload_under_16mb")]
     KproofUploadUnder16Mb,
     /// Verify locally and send only a receipt, whatever the certificate size.
@@ -898,6 +934,10 @@ pub struct ClaimAssignment {
 // Text fields can grow sixfold through JSON escapes.
 edge_message!(ClaimAssignment, 64 * 1024 * 1024, |m| {
     m.lease.lease_ref().validate()?;
+    check(
+        m.lease.epoch == 1 && m.lease.attempt == 1,
+        "epoch and attempt sent to a node must be 1",
+    )?;
     check(m.lease.expires_at_ms >= 1, "invalid expires_at_ms")?;
     m.execution_spec.validate()?;
     m.dependency_plan.validate()?;
@@ -1067,7 +1107,7 @@ pub enum BlobEncoding {
     Zstd,
 }
 
-/// Announces the multipart part [`PART_KPROOF`].
+/// Announces the multipart part [`PART_KPROOF`], or an upload in chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KproofReport {
@@ -1077,6 +1117,47 @@ pub struct KproofReport {
     pub kproof_size_bytes: u64,
     pub encoding: BlobEncoding,
     pub encoded_size_bytes: u64,
+}
+
+impl KproofReport {
+    /// Whether the certificate goes through `kproof-chunk` instead of being a part
+    /// of `submit-result`.
+    pub fn is_chunked(&self) -> bool {
+        self.encoded_size_bytes > MAX_DIRECT_KPROOF_BYTES
+    }
+
+    /// Number of chunks of the encoded certificate, at most [`MAX_KPROOF_CHUNKS`]
+    /// for a valid report.
+    pub fn chunk_count(&self) -> u32 {
+        u32::try_from(self.encoded_size_bytes.div_ceil(KPROOF_CHUNK_BYTES)).unwrap_or(u32::MAX)
+    }
+
+    /// Length of one chunk, `None` past the end. It starts at
+    /// `index * KPROOF_CHUNK_BYTES`.
+    pub fn chunk_len(&self, index: u32) -> Option<u64> {
+        let start = u64::from(index) * KPROOF_CHUNK_BYTES;
+        let rest = self.encoded_size_bytes.checked_sub(start)?;
+        (rest > 0).then(|| rest.min(KPROOF_CHUNK_BYTES))
+    }
+
+    fn validate(&self) -> Result<(), ProtocolError> {
+        check(is_hex(&self.kproof_sha256, 64), "invalid kproof_sha256")?;
+        check(
+            self.kproof_size_bytes >= 1 && self.encoded_size_bytes >= 1,
+            "empty kproof",
+        )?;
+        check(
+            self.encoding != BlobEncoding::Identity
+                || self.encoded_size_bytes == self.kproof_size_bytes,
+            "identity encoding changes no size",
+        )?;
+        // Last, so that nothing else is wrong when this is reported.
+        check(
+            self.kproof_size_bytes <= MAX_KPROOF_BYTES
+                && self.encoded_size_bytes <= MAX_KPROOF_BYTES,
+            KPROOF_TOO_LARGE,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1193,19 +1274,7 @@ impl EdgeResult {
                 )?;
                 check(detail_ok(r.detail.as_ref()), "detail too long")
             }
-            Self::KproofUploaded(r) => {
-                check(is_hex(&r.kproof_sha256, 64), "invalid kproof_sha256")?;
-                check(
-                    (1..=MAX_DIRECT_KPROOF_BYTES).contains(&r.kproof_size_bytes)
-                        && (1..=MAX_DIRECT_KPROOF_BYTES).contains(&r.encoded_size_bytes),
-                    "kproof too large for direct upload",
-                )?;
-                check(
-                    r.encoding != BlobEncoding::Identity
-                        || r.encoded_size_bytes == r.kproof_size_bytes,
-                    "identity encoding changes no size",
-                )
-            }
+            Self::KproofUploaded(r) => r.validate(),
             Self::QuorumReceipt(r) => {
                 check(
                     [
@@ -1275,6 +1344,63 @@ edge_message!(SubmitResultResponse, 16 * 1024, |m| {
     )
 });
 
+// ------------------------------------------------------------- kproof-chunk
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkRef {
+    /// Counted from zero.
+    pub index: u32,
+    /// Digest of the chunk as sent.
+    pub sha256: String,
+}
+
+/// Uploads one chunk of a certificate too large for `submit-result`, or asks which
+/// chunks are missing. Only valid after `start`. Safe to repeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KproofChunkRequest {
+    pub protocol_version: u16,
+    pub worker_id: String,
+    pub lease: LeaseRef,
+    /// The same in every request of an upload and in the final result.
+    pub kproof: KproofReport,
+    /// `None` only asks for the progress, for example to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<ChunkRef>,
+}
+
+edge_message!(KproofChunkRequest, 16 * 1024, |m| {
+    check(is_valid_edge_worker_id(&m.worker_id), "invalid worker_id")?;
+    m.lease.validate()?;
+    m.kproof.validate()?;
+    check(m.kproof.is_chunked(), "kproof belongs into submit-result")?;
+    check(
+        m.chunk
+            .as_ref()
+            .is_none_or(|c| c.index < m.kproof.chunk_count() && is_hex(&c.sha256, 64)),
+        "invalid chunk",
+    )
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KproofChunkResponse {
+    pub protocol_version: u16,
+    /// Chunks still to be sent, ascending. Empty once the upload is complete.
+    pub missing: Vec<u32>,
+}
+
+edge_message!(KproofChunkResponse, 16 * 1024, |m| {
+    check(
+        m.missing.windows(2).all(|w| w[0] < w[1])
+            && m.missing
+                .last()
+                .is_none_or(|last| *last < MAX_KPROOF_CHUNKS),
+        "invalid missing chunks",
+    )
+});
+
 // ------------------------------------------------------------------- errors
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1292,6 +1418,9 @@ pub enum EdgeErrorCode {
     NotStarted,
     /// 409; too late to decline.
     AlreadyStarted,
+    /// 409; chunks of the certificate are missing. Ask which, send them and submit
+    /// again.
+    IncompleteUpload,
     /// 413
     PayloadTooLarge,
     /// 426; the client must upgrade.

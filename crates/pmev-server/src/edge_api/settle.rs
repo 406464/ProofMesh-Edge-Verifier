@@ -18,7 +18,12 @@ use std::time::Duration;
 use tokio::sync::{watch, Notify};
 
 const INTERVAL: Duration = Duration::from_secs(5);
-const BATCH: u32 = 10_000;
+/// Small in tests, which then need several batches.
+const BATCH: u32 = if cfg!(test) { 2 } else { 1_000 };
+const RECOVERY_RETRY: Duration = Duration::from_secs(1);
+/// A verdict that still cannot be signed then must not keep all nodes waiting. It stays
+/// recorded, and `run` tries again.
+const RECOVERY_ROUNDS: u32 = 10;
 
 struct LaneKeys {
     signer: ReceiptSigner,
@@ -48,18 +53,40 @@ impl Settler {
         })
     }
 
-    /// Settle whatever is due now and again whenever `poke` fires.
-    pub async fn run(self, poke: Arc<Notify>, mut shutdown: watch::Receiver<bool>) {
+    /// Sign what an earlier process left unsigned, before leases may expire and jobs be
+    /// handed out. Does not return while the store cannot even list the verdicts.
+    pub async fn recover(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let gate = BlockingGate::new(1, Duration::from_secs(5));
-        let settler = Arc::new(self);
+        let mut rounds = 0;
         loop {
-            let worker = settler.clone();
-            let _: Result<(), ApiError> = gate
-                .run(move || {
-                    worker.pass();
-                    Ok(())
-                })
-                .await;
+            match self.clone().pass_on(&gate).await {
+                Some(0) => return,
+                Some(left) => {
+                    rounds += 1;
+                    if rounds == RECOVERY_ROUNDS {
+                        tracing::error!(left, "verdicts of an earlier run are still unsigned");
+                        return;
+                    }
+                }
+                None => {}
+            }
+            tokio::select! {
+                () = stopped(&mut shutdown) => return,
+                () = tokio::time::sleep(RECOVERY_RETRY) => {}
+            }
+        }
+    }
+
+    async fn pass_on(self: Arc<Self>, gate: &BlockingGate) -> Option<u32> {
+        let left: Result<_, ApiError> = gate.run(move || Ok(self.pass().ok())).await;
+        left.ok().flatten()
+    }
+
+    /// Settle whatever is due now and again whenever `poke` fires.
+    pub async fn run(self: Arc<Self>, poke: Arc<Notify>, mut shutdown: watch::Receiver<bool>) {
+        let gate = BlockingGate::new(1, Duration::from_secs(5));
+        loop {
+            self.clone().pass_on(&gate).await;
             tokio::select! {
                 () = stopped(&mut shutdown) => return,
                 () = poke.notified() => {}
@@ -68,19 +95,32 @@ impl Settler {
         }
     }
 
-    fn pass(&self) {
-        let pending = match self.store.pending_verifications(BATCH) {
-            Ok(pending) => pending,
-            Err(_) => {
-                tracing::warn!("cannot list pending verdicts");
-                return;
-            }
-        };
-        for item in pending {
-            match self.settle(&item) {
-                // Someone else settled or reaped it meanwhile.
-                Ok(()) | Err(StoreError::StaleLease(_) | StoreError::AlreadySettled) => {}
-                Err(_) => tracing::error!(lane = %item.lane_id, "cannot settle a job"),
+    /// Go through all pending verdicts. Those waiting for the central review stay, so a
+    /// single batch could consist of nothing else. Returns how many could not be settled;
+    /// they stay as they are. An error means that the pass is incomplete.
+    pub(crate) fn pass(&self) -> Result<u32, StoreError> {
+        let mut last: Option<String> = None;
+        let mut failed = 0;
+        loop {
+            let batch = self
+                .store
+                .pending_verifications(last.as_deref(), BATCH)
+                .inspect_err(|_| tracing::warn!("cannot list pending verdicts"))?;
+            let Some(end) = batch.last() else {
+                return Ok(failed);
+            };
+            last = Some(end.lease.lease_id.clone());
+            for item in batch {
+                match self.settle(&item) {
+                    // Someone else settled it meanwhile.
+                    Ok(()) | Err(StoreError::StaleLease(_) | StoreError::AlreadySettled) => {}
+                    // Nothing can be settled any more, nor should it be.
+                    Err(error @ StoreError::DatabaseCorrupt(_)) => return Err(error),
+                    Err(_) => {
+                        tracing::error!(lane = %item.lane_id, "cannot settle a job");
+                        failed += 1;
+                    }
+                }
             }
         }
     }
@@ -127,5 +167,125 @@ impl Settler {
                 now_ms(),
             )
             .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use pmev_contract::edge_v2::NatType;
+    use pmev_contract::pm_v1::InternalJobState;
+    use pmev_contract::tier::MemoryTier;
+    use pmev_store::{
+        ClaimFilter, JobSchedule, NewJob, StoreOptions, Submission, WorkerProfile, WorkerReport,
+    };
+    use serde_json::json;
+
+    fn lanes(state: &Path) -> Vec<LaneConfig> {
+        let vars = [
+            ("PM_VERIFY_STATE", state.to_str().unwrap()),
+            ("PM_VERIFY_BIND", "127.0.0.1:0"),
+            ("PM_VERIFY_ENVIRONMENT", "env-v1"),
+            ("PM_VERIFY_SUBMIT_TOKEN", "unit-submit-token-0123456789abcdef-01"),
+            ("PM_VERIFY_RECEIPT_KEY", "unit-receipt-key-0123456789abcdef-001"),
+            ("PM_VERIFY_RECEIPT_KEY_ID", "k1"),
+        ];
+        let get = |name: &str| {
+            let found = vars.iter().find(|(key, _)| *key == name);
+            Ok(found.map(|(_, value)| (*value).to_owned()))
+        };
+        ServerConfig::load(&get).unwrap().lanes
+    }
+
+    /// A job whose worker reported, waiting for a receipt.
+    fn reported(store: &Store, id: &str, report: WorkerReport) {
+        let payload = json!({
+            "request": {
+                "schema_version": 1, "request_id": id, "project_id": "p", "bench_id": "lean4",
+                "manifest_version": "m1", "work_id": "w", "work_version": 1, "delivery_id": "d",
+                "capability": "lean4:l1", "environment_id": "env-v1",
+                "content_sha256": super::super::sha256_hex(b"x"),
+            },
+            "source": "x", "signatures": ["theorem T : True"], "allowed_imports": [],
+            "submitter_member_id": "submitter",
+        });
+        let job = NewJob {
+            lane_id: "L1".into(),
+            payload: serde_json::from_value(payload).unwrap(),
+            request_envelope: None,
+            schedule: JobSchedule::default(),
+        };
+        store.enqueue(job, now_ms()).unwrap();
+        let filter = ClaimFilter {
+            lane_id: "L1".into(),
+            worker_id: "worker".into(),
+            capabilities: vec!["lean4:l1".into()],
+            ip_prefix_16: "203.0".into(),
+            start_ttl_ms: 30_000,
+            trusted: true,
+            memory_cap_mb: 8_192,
+            request_id: None,
+            environment_ids: vec!["env-v1".into()],
+        };
+        let lease = store.claim(filter, now_ms()).unwrap().unwrap().lease;
+        store.start(&lease.lease_ref(), "worker", 60_000, now_ms()).unwrap();
+        let submission = Submission {
+            lease: lease.lease_ref(),
+            worker_id: "worker".into(),
+            digest: super::super::sha256_hex(id.as_bytes()),
+            report,
+        };
+        store.submit(submission, now_ms()).unwrap();
+    }
+
+    #[test]
+    fn a_pass_goes_beyond_a_batch_of_waiting_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+        let profile = WorkerProfile {
+            worker_id: "worker".into(),
+            member_id: "member".into(),
+            display_name: None,
+            memory_tier: MemoryTier::T1_16G,
+            total_ram_mb: 16_384,
+            sandbox_cap_ram_mb: 8_192,
+            zram_cap_mb: 0,
+            cpu_logical_cores: 8,
+            nat_type: NatType::Cone,
+            uplink_kbps: 20_000,
+            isp_region_tag: "test".into(),
+            iroh_node_id: None,
+        };
+        store.register_worker(profile, now_ms()).unwrap();
+        // More than one batch that only the central review can end comes first.
+        let waiting = 2 * BATCH + 1;
+        for n in 0..waiting {
+            let report = WorkerReport::KproofUploaded {
+                sha256: super::super::sha256_hex(&n.to_le_bytes()),
+                size_bytes: 1,
+            };
+            reported(&store, &format!("passed-{n}"), report);
+        }
+        for n in 0..=BATCH {
+            let report = WorkerReport::Failed {
+                detail: "error: no".into(),
+                confirmations: 1,
+            };
+            reported(&store, &format!("failed-{n}"), report);
+        }
+        let settler = Settler::new(store.clone(), dir.path(), &lanes(dir.path())).unwrap();
+        assert_eq!(settler.pass(), Ok(0));
+        let state = |id: String| store.job("L1", &id).unwrap().unwrap().state;
+        for n in 0..=BATCH {
+            assert_eq!(state(format!("failed-{n}")), InternalJobState::Completed);
+        }
+        for n in 0..waiting {
+            let waits = InternalJobState::VerifyingCentral;
+            assert_eq!(state(format!("passed-{n}")), waits);
+        }
+        // The certificates of all of them are kept, not only those of the first page.
+        let needed = super::super::needed_certificates(&store).unwrap();
+        assert_eq!(needed.len(), waiting as usize);
     }
 }

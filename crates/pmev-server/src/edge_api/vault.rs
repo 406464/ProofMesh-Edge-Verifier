@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Longer than any job may wait for its verdict, see `MAX_SETTLE_MS`.
+/// Those no job needs any more. Results that wait for the center keep theirs longer.
 const KEEP: Duration = Duration::from_secs(48 * 60 * 60);
 
 #[derive(Debug, Clone)]
@@ -43,18 +43,7 @@ impl Vault {
     /// process, but the reader must hash what it checks again.
     pub fn read(&self, sha256: &str) -> io::Result<File> {
         let path = self.path(sha256).ok_or(io::ErrorKind::InvalidInput)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(file)
+        open_regular(&path)
     }
 
     /// Delete old attachments that no job in `wanted` needs.
@@ -78,6 +67,22 @@ impl Vault {
     pub fn directory(&self) -> &Path {
         &self.dir
     }
+}
+
+/// Open a file for reading that is neither a link nor a device.
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

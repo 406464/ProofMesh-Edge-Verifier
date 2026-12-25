@@ -42,18 +42,22 @@ CREATE TABLE jobs (
     est_peak_ram_mb     INTEGER NOT NULL DEFAULT 4096,
     timeout_secs        INTEGER NOT NULL DEFAULT 180 CHECK (timeout_secs > 0),
     verification_mode   TEXT NOT NULL DEFAULT 'kproof_central'
-                        CHECK (verification_mode IN ('draft_raw', 'kproof_central', 'quorum_das')),
-    quorum_required     INTEGER NOT NULL DEFAULT 1 CHECK (quorum_required BETWEEN 1 AND 8),   -- equal votes needed
-    quorum_max_votes    INTEGER NOT NULL DEFAULT 1 CHECK (quorum_max_votes BETWEEN quorum_required AND 8),
+                        CHECK (verification_mode IN ('draft_raw', 'kproof_central')),
 
     state               TEXT NOT NULL DEFAULT 'queued'
-                        CHECK (state IN ('queued', 'leased', 'verifying_central', 'awaiting_quorum', 'completed', 'exhausted')),
+                        CHECK (state IN ('queued', 'leased', 'verifying_central', 'completed', 'exhausted')),
     authoritative_attempts INTEGER NOT NULL DEFAULT 0,  -- started executions, minus escalated and revoked ones
     infra_oom_escalations  INTEGER NOT NULL DEFAULT 0,
     escalation_allowed  INTEGER NOT NULL DEFAULT 1 CHECK (escalation_allowed IN (0, 1)),
     trusted_only        INTEGER NOT NULL DEFAULT 0 CHECK (trusted_only IN (0, 1)),  -- resource reports need a trusted node now
     escalation_state    TEXT,                 -- written and read by the scheduler only
-    deadline_ms         INTEGER,              -- total budget across retries and escalations
+    run_budget_ms       INTEGER,              -- total time across retries and escalations
+    first_started_at_ms INTEGER,
+    deadline_ms         INTEGER,              -- first start plus budget; NULL before that
+    give_up_at_ms       INTEGER,              -- end of all retries; NULL before the first start, so waiting never ends a job
+    transient_failures  INTEGER NOT NULL DEFAULT 0,  -- troubles of the center in a row, without a start
+    hold_until_ms       INTEGER NOT NULL DEFAULT 0,  -- not dispatched earlier
+    isolated            INTEGER NOT NULL DEFAULT 0 CHECK (isolated IN (0, 1)),  -- waits for an operator
     max_attempts        INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 32),
     last_epoch          INTEGER NOT NULL DEFAULT 0,  -- fencing counter, one per lease of this job
 
@@ -72,7 +76,9 @@ CREATE TABLE jobs (
     updated_at_ms       INTEGER NOT NULL,
 
     UNIQUE (lane_id, request_id),
-    CHECK (authoritative_attempts BETWEEN 0 AND max_attempts),
+    -- May pass max_attempts: a machine of the center then runs a formal job once more.
+    CHECK (authoritative_attempts >= 0),
+    CHECK (isolated = 0 OR state = 'queued'),
     -- A draft never carries a signature; every other completed job always does.
     CHECK ((capability <> 'lean4:l1-draft' AND canary_kind IS NULL) OR signed_payload IS NULL),
     CHECK (state <> 'completed' OR capability = 'lean4:l1-draft' OR canary_kind IS NOT NULL OR (signed_payload IS NOT NULL AND signed_mac IS NOT NULL)),
@@ -80,17 +86,21 @@ CREATE TABLE jobs (
 ) STRICT;
 
 CREATE INDEX idx_jobs_dispatch
-    ON jobs (state, lane_id, capability, min_memory_tier, priority DESC, created_at_ms)
-    WHERE state IN ('queued', 'awaiting_quorum') AND canary_kind IS NULL;
+    ON jobs (lane_id, capability, min_memory_tier, priority DESC, created_at_ms)
+    WHERE state = 'queued' AND canary_kind IS NULL;
 CREATE INDEX idx_jobs_waiting
     ON jobs (lane_id, priority DESC, created_at_ms)
-    WHERE state IN ('queued', 'awaiting_quorum') AND canary_kind IS NULL;
+    WHERE state = 'queued' AND canary_kind IS NULL;
 CREATE INDEX idx_jobs_settled
     ON jobs (updated_at_ms)
     WHERE state IN ('completed', 'exhausted');
 CREATE INDEX idx_jobs_deadline
     ON jobs (deadline_ms)
-    WHERE state IN ('queued', 'awaiting_quorum');
+    WHERE state = 'queued';
+CREATE INDEX idx_jobs_give_up
+    ON jobs (give_up_at_ms)
+    WHERE state = 'queued';
+CREATE INDEX idx_jobs_isolated ON jobs (job_id) WHERE isolated = 1;
 CREATE INDEX idx_jobs_payload ON jobs (payload_sha256);
 CREATE INDEX idx_jobs_content ON jobs (content_sha256);
 CREATE INDEX idx_jobs_work ON jobs (project_id, work_id);
@@ -119,20 +129,22 @@ CREATE TABLE job_leases (
     member_excluded     INTEGER NOT NULL DEFAULT 0 CHECK (member_excluded IN (0, 1)),  -- untrusted nodes of this member may not run the job again
     epoch               INTEGER NOT NULL CHECK (epoch >= 1),
     attempt_no          INTEGER NOT NULL CHECK (attempt_no >= 1),
+    trusted             INTEGER NOT NULL DEFAULT 0 CHECK (trusted IN (0, 1)),  -- claimed by a machine of the center
+    fault               INTEGER NOT NULL DEFAULT 0 CHECK (fault IN (0, 1)),  -- the node reported a fault or went silent
     charged             INTEGER NOT NULL DEFAULT 0 CHECK (charged IN (0, 1)),  -- did starting it raise authoritative_attempts
     lease_state         TEXT NOT NULL DEFAULT 'claimed'
                         CHECK (lease_state IN ('claimed', 'started', 'submitted', 'expired', 'declined', 'oom_escalated', 'faulted', 'revoked')),
-    reported_outcome       TEXT,
-    reported_failure_class TEXT,
+    reported_outcome       TEXT CHECK (reported_outcome IN ('passed', 'failed', 'not_run', 'infra_fault')),
+    reported_failure_class TEXT CHECK (reported_failure_class IN ('proof_rejected', 'resource_limit', 'timeout', 'environment')),
     reported_detail        TEXT,
     submission_sha256   TEXT,                 -- digest of the accepted worker report
     submission_reply    TEXT,                 -- answer repeated when the same report arrives again
     kproof_sha256       TEXT,
     kproof_size_bytes   INTEGER,
-    public_olean_sha256 TEXT,
-    local_receipt_hash  TEXT,
-    bao_root_hash       TEXT,
     retry_at_ms         INTEGER NOT NULL DEFAULT 0,  -- this worker may not reclaim the job earlier
+    member_retry_at_ms  INTEGER NOT NULL DEFAULT 0,  -- no worker of this member may
+    central_attempts    INTEGER NOT NULL DEFAULT 0,  -- checks of the certificate begun by the center
+    evidence_rejected_at_ms INTEGER,          -- the certificate was worthless
     acquired_at_ms      INTEGER NOT NULL,
     started_at_ms       INTEGER,
     expires_at_ms       INTEGER NOT NULL,
@@ -143,6 +155,13 @@ CREATE TABLE job_leases (
 CREATE UNIQUE INDEX idx_leases_one_active ON job_leases (job_id) WHERE released_at_ms IS NULL;
 CREATE INDEX idx_leases_expiry ON job_leases (expires_at_ms) WHERE released_at_ms IS NULL;
 CREATE INDEX idx_leases_worker_active ON job_leases (worker_id) WHERE released_at_ms IS NULL;
+
+CREATE INDEX idx_leases_member_runs
+    ON job_leases (member_id COLLATE NOCASE, started_at_ms)
+    WHERE started_at_ms IS NOT NULL;
+CREATE INDEX idx_leases_bad_evidence
+    ON job_leases (member_id COLLATE NOCASE, evidence_rejected_at_ms)
+    WHERE evidence_rejected_at_ms IS NOT NULL;
 
 -- 3. Edge workers: capacity and reputation.
 CREATE TABLE workers (
@@ -206,41 +225,30 @@ CREATE TABLE module_artifacts (
 ) STRICT;
 CREATE INDEX idx_modules_name ON module_artifacts (environment_id, module_name);
 
--- 5. Blind votes on proofs that are too large to upload.
-CREATE TABLE quorum_votes (
+-- 5. Quorums on certificates the center could not check. A quorum is open while its
+-- lease is; it is kept as a record afterwards.
+CREATE TABLE quorums (
     lease_id            TEXT NOT NULL PRIMARY KEY REFERENCES job_leases(lease_id) ON DELETE CASCADE,
-    job_id              INTEGER NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
-    worker_id           TEXT NOT NULL,
-    member_id           TEXT NOT NULL COLLATE NOCASE,
-    ip_prefix_16        TEXT NOT NULL,
-    kproof_sha256       TEXT NOT NULL,
-    local_receipt_hash  TEXT NOT NULL,        -- digest of the comparable receipt summary, see decision D17
-    public_olean_sha256 TEXT NOT NULL,
-    bao_root_hash       TEXT NOT NULL,
-    kproof_size_bytes   INTEGER NOT NULL,
-    voted_at_ms         INTEGER NOT NULL,
-    UNIQUE (job_id, member_id),
-    UNIQUE (job_id, ip_prefix_16)
-) STRICT;
-
-CREATE INDEX idx_votes_worker ON quorum_votes (worker_id);
-
--- 6. Random recalls of proof bytes held by a voter.
-CREATE TABLE spot_audits (
-    audit_id            TEXT NOT NULL PRIMARY KEY,
-    lease_id            TEXT NOT NULL REFERENCES quorum_votes(lease_id) ON DELETE CASCADE,
-    job_id              INTEGER NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
-    worker_id           TEXT NOT NULL,
-    byte_offset         INTEGER NOT NULL CHECK (byte_offset >= 0),
-    byte_len            INTEGER NOT NULL CHECK (byte_len > 0),
-    audit_state         TEXT NOT NULL DEFAULT 'pending' CHECK (audit_state IN ('pending', 'passed', 'failed')),
+    revision            INTEGER NOT NULL CHECK (revision >= 1),  -- raised by every change
+    state               BLOB NOT NULL,        -- opaque, owned by the scheduler
     created_at_ms       INTEGER NOT NULL,
-    deadline_ms         INTEGER NOT NULL,
-    resolved_at_ms      INTEGER
+    updated_at_ms       INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX idx_audits_pending ON spot_audits (deadline_ms) WHERE audit_state = 'pending';
-CREATE INDEX idx_audits_job ON spot_audits (job_id);
-CREATE INDEX idx_audits_lease ON spot_audits (lease_id);
+
+-- 6. Proofs of many modules, built by the center. Beside their job row.
+CREATE TABLE dags (
+    job_id              INTEGER PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+    revision            INTEGER NOT NULL CHECK (revision >= 1),  -- raised by every change of progress
+    progress            TEXT NOT NULL         -- opaque, owned by the caller
+) STRICT;
+
+-- Module sources, stored among the payload files.
+CREATE TABLE dag_sources (
+    job_id              INTEGER NOT NULL REFERENCES dags(job_id) ON DELETE CASCADE,
+    source_sha256       TEXT NOT NULL,
+    PRIMARY KEY (job_id, source_sha256)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_dag_sources_file ON dag_sources (source_sha256);
 
 -- 7. Quarantine notices for the host, kept until it acknowledges them.
 CREATE TABLE quarantine_outbox (

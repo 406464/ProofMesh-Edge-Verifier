@@ -68,18 +68,18 @@ impl KProof {
             .map_err(|err| KProofError::Io("inspect .kproof", err))?
             .len();
         if len > MAX_KPROOF_BYTES {
-            return Err(KProofError::Malformed("too large".into()));
+            return Err(KProofError::WrongDigest);
         }
         // The file may still grow, so the read itself is bounded too.
         let mut bytes = Vec::with_capacity(len as usize);
         file.take(MAX_KPROOF_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|err| KProofError::Io("read .kproof", err))?;
-        let proof = Self::from_bytes(bytes)?;
-        if proof.sha256 != expected_sha256 {
+        // First, because damage done here must not pass for a malformed proof.
+        if hex::encode(Sha256::digest(&bytes)) != expected_sha256 {
             return Err(KProofError::WrongDigest);
         }
-        Ok(proof)
+        Self::from_bytes(bytes)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -108,7 +108,10 @@ fn open_regular(path: &Path) -> Result<File, KProofError> {
     // Elsewhere there is no O_NOFOLLOW, so look at the entry itself first.
     #[cfg(not(unix))]
     if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
-        return Err(KProofError::Malformed("not a regular file".into()));
+        return Err(KProofError::Io(
+            "open .kproof",
+            io::Error::other("not a regular file"),
+        ));
     }
     let file = options
         .open(path)
@@ -117,7 +120,10 @@ fn open_regular(path: &Path) -> Result<File, KProofError> {
         .metadata()
         .map_err(|err| KProofError::Io("inspect .kproof", err))?;
     if !meta.is_file() {
-        return Err(KProofError::Malformed("not a regular file".into()));
+        return Err(KProofError::Io(
+            "open .kproof",
+            io::Error::other("not a regular file"),
+        ));
     }
     Ok(file)
 }

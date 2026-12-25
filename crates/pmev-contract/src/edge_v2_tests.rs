@@ -114,6 +114,18 @@ fn heartbeat() -> HeartbeatRequest {
     }
 }
 
+fn claim() -> ClaimRequest {
+    ClaimRequest {
+        protocol_version: 2,
+        worker_id: "draft-a1b2c3d4e5f6".into(),
+        wait_secs: 25,
+        memory_tier: MemoryTier::T2_32G,
+        free_ram_mb: 20_000,
+        capabilities: BTreeSet::from(["lean4:l1".into(), "lean4:l1-draft".into()]),
+        toolchains: BTreeSet::from(["leanprover/lean4:v4.36.0".into()]),
+    }
+}
+
 fn submit(result: EdgeResult) -> SubmitResultRequest {
     SubmitResultRequest {
         protocol_version: 2,
@@ -240,14 +252,7 @@ fn every_message_round_trips() {
         }),
         prewarm_packs: vec![pack("p1")],
     });
-    round_trip(&ClaimRequest {
-        protocol_version: 2,
-        worker_id: "draft-a1b2c3d4e5f6".into(),
-        wait_secs: 25,
-        memory_tier: MemoryTier::T2_32G,
-        free_ram_mb: 20_000,
-        capabilities: BTreeSet::from(["lean4:l1".into(), "lean4:l1-draft".into()]),
-    });
+    round_trip(&claim());
     round_trip(&assignment());
     round_trip(&StartRequest {
         protocol_version: 2,
@@ -589,6 +594,36 @@ fn heartbeat_rejects_implausible_claims() {
 }
 
 #[test]
+fn a_claim_names_the_installed_toolchains() {
+    let valid = round_trip(&claim());
+    let versions = |n: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| format!("leanprover/lean4:v4.{i}.0"))
+            .collect()
+    };
+    for bad in [
+        json!([]),
+        json!(versions(MAX_CLAIM_TOOLCHAINS + 1)),
+        json!([""]),
+        json!(["v4.36.0"]),
+        json!(["leanprover/lean4:v4.36.0", "leanprover/lean4:nightly"]),
+        json!(["leanprover/lean4:v4.36.0/../x"]),
+    ] {
+        rejects::<ClaimRequest>(&valid, "/toolchains", bad);
+    }
+    let mut full = claim();
+    full.toolchains = versions(MAX_CLAIM_TOOLCHAINS).into_iter().collect();
+    round_trip(&full);
+
+    let mut missing = valid;
+    missing.as_object_mut().unwrap().remove("toolchains");
+    assert!(matches!(
+        ClaimRequest::decode(missing.to_string().as_bytes()),
+        Err(EdgeCodecError::Malformed { .. })
+    ));
+}
+
+#[test]
 fn submissions_reject_contradictions() {
     let messages: Vec<Value> = results()
         .into_iter()
@@ -609,13 +644,14 @@ fn submissions_reject_contradictions() {
         (
             kproof,
             "/result/kproof_size_bytes",
-            json!(MAX_DIRECT_KPROOF_BYTES + 1),
+            json!(MAX_KPROOF_BYTES + 1),
         ),
         (kproof, "/result/kproof_size_bytes", json!(0)),
+        (kproof, "/result/encoded_size_bytes", json!(0)),
         (
             kproof,
             "/result/encoded_size_bytes",
-            json!(MAX_DIRECT_KPROOF_BYTES + 1),
+            json!(MAX_KPROOF_BYTES + 1),
         ),
         (kproof, "/result/encoding", json!("identity")),
         (kproof, "/result/kproof_sha256", json!("0")),
@@ -654,6 +690,110 @@ fn submissions_reject_contradictions() {
             _ => (true, true),
         };
         assert_eq!((formal, draft), expected);
+    }
+}
+
+fn chunked(encoded_size_bytes: u64) -> KproofReport {
+    KproofReport {
+        kproof_sha256: HEX64.into(),
+        kproof_size_bytes: MAX_KPROOF_BYTES,
+        encoding: BlobEncoding::Zstd,
+        encoded_size_bytes,
+    }
+}
+
+#[test]
+fn chunks_cover_the_certificate_exactly() {
+    for size in [
+        1,
+        KPROOF_CHUNK_BYTES - 1,
+        KPROOF_CHUNK_BYTES,
+        KPROOF_CHUNK_BYTES + 1,
+        MAX_DIRECT_KPROOF_BYTES + 1,
+        MAX_KPROOF_BYTES,
+    ] {
+        let report = chunked(size);
+        let count = report.chunk_count();
+        let lengths: Vec<u64> = (0..count).map(|i| report.chunk_len(i).unwrap()).collect();
+        assert_eq!(lengths.iter().sum::<u64>(), size);
+        let (last, full) = lengths.split_last().unwrap();
+        assert!(full.iter().all(|len| *len == KPROOF_CHUNK_BYTES) && *last >= 1);
+        assert_eq!(report.chunk_len(count), None);
+        assert_eq!(report.chunk_len(u32::MAX), None);
+    }
+    assert_eq!(chunked(MAX_KPROOF_BYTES).chunk_count(), MAX_KPROOF_CHUNKS);
+    assert_eq!(MAX_KPROOF_CHUNKS, 32);
+    // Sizes a decoder would refuse must not overflow either.
+    assert_eq!(chunked(0).chunk_count(), 0);
+    assert_eq!(chunked(0).chunk_len(0), None);
+    assert_eq!(chunked(u64::MAX).chunk_count(), u32::MAX);
+    assert!(!chunked(MAX_DIRECT_KPROOF_BYTES).is_chunked());
+    assert!(chunked(MAX_DIRECT_KPROOF_BYTES + 1).is_chunked());
+}
+
+#[test]
+fn chunk_messages_are_checked() {
+    let mut request = KproofChunkRequest {
+        protocol_version: 2,
+        worker_id: "draft-a1b2c3d4e5f6".into(),
+        lease: lease(),
+        kproof: chunked(MAX_DIRECT_KPROOF_BYTES + 1),
+        chunk: Some(ChunkRef {
+            index: 2,
+            sha256: HEX64.into(),
+        }),
+    };
+    let valid = round_trip(&request);
+    for (pointer, bad) in [
+        ("/worker_id", json!("someone")),
+        ("/lease/lease_id", json!("lease-0000000000000000")),
+        ("/chunk/index", json!(3)),
+        ("/chunk/sha256", json!("0")),
+        // Fits into submit-result.
+        ("/kproof/encoded_size_bytes", json!(MAX_DIRECT_KPROOF_BYTES)),
+        ("/kproof/encoded_size_bytes", json!(MAX_KPROOF_BYTES + 1)),
+        ("/kproof/encoding", json!("identity")),
+    ] {
+        rejects::<KproofChunkRequest>(&valid, pointer, bad);
+    }
+    request.chunk = None;
+    round_trip(&request);
+
+    let answer = |missing| KproofChunkResponse {
+        protocol_version: 2,
+        missing,
+    };
+    round_trip(&answer(vec![]));
+    round_trip(&answer((0..MAX_KPROOF_CHUNKS).collect()));
+    for bad in [vec![1, 0], vec![1, 1], vec![MAX_KPROOF_CHUNKS]] {
+        assert!(answer(bad).encode().is_err());
+    }
+}
+
+/// The server answers this one with `payload_too_large`.
+#[test]
+fn oversized_certificates_are_told_apart() {
+    let valid = round_trip(&submit(EdgeResult::KproofUploaded(chunked(
+        MAX_KPROOF_BYTES,
+    ))));
+    let decode = |pointer: &str, value: Value| {
+        let mut message = valid.clone();
+        *message.pointer_mut(pointer).unwrap() = value;
+        SubmitResultRequest::decode(message.to_string().as_bytes()).unwrap_err()
+    };
+    for field in ["/result/kproof_size_bytes", "/result/encoded_size_bytes"] {
+        assert!(decode(field, json!(MAX_KPROOF_BYTES + 1)).is_kproof_too_large());
+        assert!(!decode(field, json!(0)).is_kproof_too_large());
+    }
+    assert!(!decode("/result/kproof_sha256", json!("0")).is_kproof_too_large());
+}
+
+/// A real attempt or epoch would show a node which jobs ran before.
+#[test]
+fn assignments_hide_the_lease_history() {
+    let valid = round_trip(&assignment());
+    for pointer in ["/lease/epoch", "/lease/attempt"] {
+        rejects::<ClaimAssignment>(&valid, pointer, json!(2));
     }
 }
 

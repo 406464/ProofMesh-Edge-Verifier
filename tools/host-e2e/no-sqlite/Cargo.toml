@@ -1,0 +1,24 @@
+# Empty stand-in. sqlx lists SQLite as an optional dependency that the Host never
+# enables, but Cargo still refuses a second package linking sqlite3 next to rusqlite.
+[package]
+name = "sqlx-sqlite"
+version = "0.8.6"
+edition = "2021"
+publish = false
+
+[features]
+any = []
+bigdecimal = []
+bit-vec = []
+bundled = []
+chrono = []
+ipnetwork = []
+json = []
+mac_address = []
+migrate = []
+offline = []
+regexp = []
+rust_decimal = []
+time = []
+unbundled = []
+uuid = []

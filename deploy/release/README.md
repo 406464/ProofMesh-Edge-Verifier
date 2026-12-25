@@ -1,0 +1,105 @@
+# 发布 pmev-worker
+
+worker 只安装满足以下条件的新版本：清单由足够多的发布密钥签名、未过期、序号递增、版本不降级，
+制品的大小和 SHA-256 与清单一致。签名工具是 `cargo run -p xtask -- release`，与 worker 共用同一份
+格式和验签代码（`crates/pmev-worker/src/self_updater/signed.rs`），自身不会进入 worker。
+
+下文把 `cargo run -q -p xtask -- release` 简写为 `rel`。所有输出文件必须事先不存在。
+
+## 密钥
+
+| 密钥 | 数量与门限 | 用途 | 存放 |
+|---|---|---|---|
+| 根密钥 | 3 把，门限 2 | 只签信任根：首版、轮换、续期 | 三个人或三处离线介质，平时不用 |
+| 发布密钥 | 至少 2 把，门限 2 | 签每次发布和续签的清单 | 各签名人的离线机器 |
+
+- 每把密钥由持有人在自己的离线机器上生成。不要集中生成再分发。
+- 私钥不得进入仓库、CI、聊天或 agent 会话。工具会拒绝写进 Git 工作区，但拦不住事后复制。
+- 私钥文件没有口令保护，请放在加密的介质上，并各留一份离线备份。
+- 丢失的根密钥多于 1 把就无法再轮换，已安装的 worker 只能重装。
+
+```sh
+rel keygen --out /media/key/root-a.key     # 标准输出是公钥，交给负责人
+```
+
+## 首版信任根（只做一次）
+
+```sh
+rel root --root-key A --root-key B --root-key C --root-threshold 2 \
+         --release-key P --release-key Q --release-threshold 2 --valid-days 730 --out root.draft
+rel sign --key root-a.key --in root.draft --out root.a     # 在 A 的机器上
+rel sign --key root-b.key --in root.draft --out root.b     # 在 B 的机器上
+rel merge --in root.a --in root.b --out root1.json
+```
+
+签名前工具会显示全部内容和内容 SHA-256。签名人要另走一条渠道（电话、当面）核对公钥和该哈希，再输入 `yes`。
+`root1.json` 不含秘密，但以后每次发布都要用，应妥善保存。
+
+## 发布一个版本
+
+1. 构建时写入首版信任根。没有写入的构建会拒绝自动升级，签名工具也会拒收这样的制品。
+
+   ```sh
+   export PMEV_UPDATE_ROOT_JSON="$(rel embed --root root1.json)"
+   cargo build --release --locked -p pmev-worker --target x86_64-unknown-linux-musl
+   ```
+
+2. 把制品上传到带版本号、以后不再改动的 HTTPS 地址，再生成清单。首次发布用 `--first`，
+   以后用 `--previous` 指向线上当前的更新源，序号会自动加一。
+
+   ```sh
+   rel manifest --embedded root1.json --previous feed.json --version 0.2.0 \
+       --artifact x86_64-unknown-linux-musl=本地文件=https://…/v0.2.0/pmev-worker --out m.draft
+   ```
+
+3. 发布密钥持有人各自 `sign`，再 `merge`。签名前应自行构建，或用其他途径核对制品的 SHA-256。
+
+4. 组装并检查，然后替换线上的 `feed.json`。
+
+   ```sh
+   rel assemble --embedded root1.json --previous feed.json --manifest m.signed --out feed.new.json
+   rel check --embedded root1.json --feed feed.new.json
+   ```
+
+   先上传制品，后替换更新源。更新源应设短缓存或 `Cache-Control: no-cache`。
+
+5. 生成填好版本、地址和 SHA-256 的安装脚本。仓库里的模板保持空值，模板本身不会安装任何东西。
+
+   ```sh
+   rel installer --embedded root1.json --feed feed.new.json \
+       --template deploy/scripts/install_home_worker.sh --out install_home_worker.sh
+   ```
+
+   脚本没有签名，用户对它的信任来自下载它的 HTTPS 站点。
+
+## 到期与续签
+
+清单默认 30 天有效，最长 90 天。过期后 worker 照常工作，但不再升级；这样可以避免有人用旧清单把节点
+长期扣在有漏洞的版本上。没有新版本时也要续签：
+
+```sh
+rel renew --embedded root1.json --previous feed.json --out m.draft     # 内容不变，序号加一
+```
+
+每天运行一次 `rel check --embedded root1.json --feed feed.json`，它不需要私钥，可以放在 CI。
+退出码 0 为正常；3 为即将到期（清单 14 天内，信任根 60 天内，可用 `--warn-days`、`--root-warn-days` 调整）；
+1 为已失效或不合格。
+
+## 轮换密钥
+
+```sh
+rel root --previous root1.json --root-key … --release-key … … --out root2.draft
+```
+
+版本号自动加一。新根要同时达到旧根和新根各自的根密钥门限，所以新旧持有人都要签。之后用
+`rel manifest` 或 `rel renew` 重新生成清单，并在该命令和 `assemble` 中加 `--root root2.json`。
+
+- 更新源要一直带着首版之后的全部信任根，旧 worker 才能逐版跟上。最多 64 个。
+- 发布密钥泄露：立即轮换，去掉该公钥。已跟上新根的 worker 不再接受旧密钥。
+- 一把根密钥泄露：用另外两把轮换掉它。
+- 不要让信任根过期。安装包内置的首版根可以过期，但更新源里的最新根必须有效。
+
+## 出错的版本
+
+worker 在新版自检失败或没有确认正常时会自动退回，并且不再尝试该版本。已经发出的坏版本不能用旧版本号覆盖，
+也不能降级；请修复后发布更高的版本号。

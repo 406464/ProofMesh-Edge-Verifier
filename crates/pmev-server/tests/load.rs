@@ -1,12 +1,13 @@
-//! Measures `/v1/status` at 500 requests per second while jobs are being accepted.
+//! Measures `/v1/status` at 500 requests per second while jobs are being accepted and
+//! 2,000 nodes hold a claim open, each on an HTTP/1.1 connection of its own.
 //! Run it alone, on a release build:
 //! `cargo test --release -p pmev-server --test load -- --ignored --nocapture`
 
 mod common;
 
 use common::*;
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use pmev_contract::edge_v2::{edge_worker_id, EdgeMessage, PATH_CLAIM, PATH_HEARTBEAT};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::MissedTickBehavior;
@@ -14,7 +15,9 @@ use tokio::time::MissedTickBehavior;
 const JOBS: usize = 2_000;
 const STATUS_QPS: u64 = 500;
 const ENQUEUE_QPS: u64 = 20;
-const SECONDS: u64 = 20;
+/// Long enough for every claim to end and be repeated at least once.
+const SECONDS: u64 = 60;
+const NODES: usize = 2_000;
 
 fn percentile(sorted: &[Duration], percent: usize) -> Duration {
     sorted[(sorted.len() - 1) * percent / 100]
@@ -30,29 +33,69 @@ fn memory(pid: u32) -> String {
         .join(" ")
 }
 
+/// Open sockets of a process. Linux only.
+fn sockets(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|target| target.to_string_lossy().starts_with("socket:"))
+            .count()
+    })
+}
+
+/// One idle node: a heartbeat, then a claim that finds nothing, over and over.
+async fn idle_node(client: reqwest::Client, edge: String, n: usize, waiting: Arc<AtomicUsize>) {
+    let token = format!("pmt_load{n:028}");
+    let worker_id = edge_worker_id(&token);
+    let post = |path: &str, body: Vec<u8>| {
+        let request = client.post(format!("{edge}{path}")).bearer_auth(&token);
+        request
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let mut heartbeat = first_heartbeat(&worker_id);
+    // Only formal jobs are submitted, so nothing ever fits.
+    let claim = claim_request(&worker_id, "lean4:l1-draft", 25);
+    loop {
+        let answer = post(PATH_HEARTBEAT, heartbeat.encode().unwrap()).await;
+        assert_eq!(answer.unwrap().status(), 200);
+        heartbeat.profile = None;
+        waiting.fetch_add(1, Ordering::Relaxed);
+        let answer = post(PATH_CLAIM, claim.encode().unwrap()).await.unwrap();
+        waiting.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(answer.status(), 204);
+        assert_eq!(answer.version(), reqwest::Version::HTTP_11);
+    }
+}
+
 #[ignore = "a measurement, not a check of behaviour"]
 #[tokio::test(flavor = "multi_thread")]
 async fn status_latency_under_load() {
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pmev-server"))
-        .envs(vars(dir.path()))
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-    let address = loop {
-        let line = log.next().expect("the server exited").unwrap();
-        if line.contains("listener=\"L1\"") {
-            break line
-                .split("address=")
-                .nth(1)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+    let origin = identity_host().await;
+    let server = Process::server(&edge_vars(dir.path(), &origin, &unused_pack()));
+    let address = server.address("L1");
+    let edge = format!("http://{}", server.address("edge"));
+
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut nodes = tokio::task::JoinSet::new();
+    for n in 0..NODES {
+        nodes.spawn(idle_node(client.clone(), edge.clone(), n, waiting.clone()));
+    }
+    let connected = Instant::now();
+    while waiting.load(Ordering::Relaxed) < NODES {
+        assert!(connected.elapsed() < Duration::from_secs(120));
+        if let Some(ended) = nodes.try_join_next() {
+            ended.unwrap();
         }
-    };
-    std::thread::spawn(move || log.for_each(drop));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("{NODES} nodes waiting after {:.1?}", connected.elapsed());
+    let pid = server.child.id();
+    println!("idle: {} sockets, {}", sockets(pid), memory(pid));
     let host = Arc::new(Host::new(address, SUBMIT));
     for n in 0..JOBS {
         assert_eq!(host.enqueue(&payload(&format!("req-{n}"))).await.0, 200);
@@ -87,8 +130,18 @@ async fn status_latency_under_load() {
             times
         }
     };
+    let watch = async {
+        let mut least = (usize::MAX, usize::MAX);
+        for _ in 0..SECONDS * 10 {
+            least.0 = least.0.min(waiting.load(Ordering::Relaxed));
+            least.1 = least.1.min(sockets(pid));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        least
+    };
     let started = Instant::now();
-    let (status, enqueue) = tokio::join!(run(STATUS_QPS, true), run(ENQUEUE_QPS, false));
+    let (status, enqueue, least) =
+        tokio::join!(run(STATUS_QPS, true), run(ENQUEUE_QPS, false), watch);
     let elapsed = started.elapsed();
     for (name, times) in [("status", status), ("enqueue", enqueue)] {
         println!(
@@ -99,7 +152,13 @@ async fn status_latency_under_load() {
             times[times.len() - 1]
         );
     }
-    println!("server memory: {}", memory(child.id()));
-    child.kill().unwrap();
-    child.wait().unwrap();
+    println!(
+        "fewest at any sample: {} claims waiting, {} server sockets",
+        least.0, least.1
+    );
+    println!("loaded: {}", memory(pid));
+    // A node that saw a wrong answer has ended.
+    if let Some(ended) = nodes.try_join_next() {
+        ended.unwrap();
+    }
 }

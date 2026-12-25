@@ -95,6 +95,8 @@ pub(crate) enum RunError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Health {
     Good,
+    /// It did its work and is replaced as planned.
+    Spent,
     Recycle,
 }
 
@@ -102,6 +104,12 @@ enum Slot {
     Down,
     Idle(Box<LineProcess>, Instant),
     Busy,
+    /// Handed back. The supervisor weighs or kills it, so that the answer need not wait: asking
+    /// Windows for the memory of one process takes about 100 ms.
+    Returned {
+        process: Box<LineProcess>,
+        keep: bool,
+    },
 }
 
 struct State {
@@ -186,12 +194,11 @@ impl<E: Engine> WorkerPool<E> {
         match body(process, self.shared.watch()) {
             Ok((value, health)) => {
                 // A complete answer stays valid even if the process is then recycled.
-                let memory = process.check_memory(self.shared.limits.memory_limit_bytes);
                 lease.served = true;
-                match (health, memory) {
-                    (Health::Good, Ok(())) => lease.reusable = true,
-                    (_, Err(fault)) => lease.error = Some(fault.to_string()),
-                    (Health::Recycle, _) => lease.error = Some("session was poisoned".into()),
+                match health {
+                    Health::Good => lease.reusable = true,
+                    Health::Spent => {}
+                    Health::Recycle => lease.error = Some("session was poisoned".into()),
                 }
                 Ok(value)
             }
@@ -212,9 +219,9 @@ impl<E: Engine> WorkerPool<E> {
         };
         for slot in &state.slots {
             match slot {
-                Slot::Down => status.down += 1,
+                Slot::Down | Slot::Returned { keep: false, .. } => status.down += 1,
                 Slot::Idle(..) => status.idle += 1,
-                Slot::Busy => status.busy += 1,
+                Slot::Busy | Slot::Returned { keep: true, .. } => status.busy += 1,
             }
         }
         status
@@ -225,7 +232,11 @@ impl<E: Engine> WorkerPool<E> {
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.lock();
         loop {
-            if !state.slots.iter().any(|slot| matches!(slot, Slot::Down)) {
+            if !state
+                .slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::Down | Slot::Returned { keep: false, .. }))
+            {
                 return true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -249,7 +260,7 @@ impl<E: Engine> Drop for WorkerPool<E> {
     }
 }
 
-/// A lent process. Dropping it without `reusable`, also by unwinding, kills the process.
+/// A lent process. Dropping it without `reusable`, also by unwinding, condemns the process.
 struct Lease<'a, E: Engine> {
     shared: &'a Shared<E>,
     index: usize,
@@ -261,25 +272,21 @@ struct Lease<'a, E: Engine> {
 
 impl<E: Engine> Drop for Lease<'_, E> {
     fn drop(&mut self) {
-        let kept = if self.reusable {
-            self.process.take()
-        } else {
-            // Killed before the slot is released, so two generations never overlap.
-            self.process = None;
-            None
-        };
         let mut state = self.shared.lock();
         if self.served {
             state.failures[self.index] = 0;
         } else {
             state.failures[self.index] = state.failures[self.index].saturating_add(1);
         }
-        state.slots[self.index] = match kept {
-            Some(process) => Slot::Idle(process, Instant::now()),
-            None => {
-                state.last_error = self.error.take().or(state.last_error.take());
-                Slot::Down
-            }
+        if let Some(error) = self.error.take() {
+            state.last_error = Some(error);
+        }
+        state.slots[self.index] = match self.process.take() {
+            Some(process) => Slot::Returned {
+                process,
+                keep: self.reusable,
+            },
+            None => Slot::Down,
         };
         drop(state);
         self.shared.changed.notify_all();
@@ -387,6 +394,11 @@ impl<E: Engine> Shared<E> {
                         self.ping(index);
                         continue;
                     }
+                    Slot::Returned { .. } => {
+                        drop(state);
+                        self.take_back(index);
+                        continue;
+                    }
                 }
             };
             if failures > 0 && !self.back_off(failures) {
@@ -407,6 +419,43 @@ impl<E: Engine> Shared<E> {
             drop(state);
             self.changed.notify_all();
         }
+    }
+
+    /// Makes a returned process available again, or kills it before the slot is freed, so that
+    /// two generations never overlap.
+    fn take_back(&self, index: usize) {
+        let slot = {
+            let slot = &mut self.lock().slots[index];
+            let meanwhile = match slot {
+                Slot::Returned { keep: false, .. } => Slot::Down,
+                _ => Slot::Busy,
+            };
+            std::mem::replace(slot, meanwhile)
+        };
+        let (next, error) = match slot {
+            Slot::Returned {
+                mut process,
+                keep: true,
+            } => match process.check_memory(self.limits.memory_limit_bytes) {
+                Ok(()) => (Slot::Idle(process, Instant::now()), None),
+                Err(fault) => {
+                    drop(process);
+                    (Slot::Down, Some(fault.to_string()))
+                }
+            },
+            Slot::Returned { process, .. } => {
+                drop(process);
+                (Slot::Down, None)
+            }
+            other => (other, None),
+        };
+        let mut state = self.lock();
+        state.slots[index] = next;
+        if error.is_some() {
+            state.last_error = error;
+        }
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// Doubles from `backoff_min` up to `backoff_max`. False when the pool is stopping.
@@ -450,8 +499,7 @@ impl<E: Engine> Shared<E> {
         };
         let answer = self
             .engine
-            .ping(process, self.limits.ping_timeout, self.watch())
-            .and_then(|()| process.check_memory(self.limits.memory_limit_bytes));
+            .ping(process, self.limits.ping_timeout, self.watch());
         match answer {
             Ok(()) => {
                 lease.served = true;

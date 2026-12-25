@@ -13,11 +13,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use pmev_cas::local_store::{LocalStore, ResolvedFile, StoreError};
-use pmev_cas::packfile::{ExpectedPack, FileKind, TrustRoot, TrustRootSpec, TrustStore, BASE_NAMESPACES};
+use pmev_cas::packfile::{
+    ExpectedPack, FileKind, TrustRoot, TrustRootSpec, TrustStore, BASE_NAMESPACES,
+};
 use pmev_cas::r2_fetcher::{FetchError, FetchErrorKind, HttpFetcher};
 use pmev_cas::Hash;
 use pmev_contract::edge_v2::*;
-use pmev_contract::kproof_meta::KPROOF_MAGIC;
+use pmev_contract::kproof_meta::{KPROOF_MAGIC, MAX_KPROOF_BYTES};
 use pmev_contract::pm_v1::{FailureClass, DRAFT_CAPABILITY};
 use pmev_sandbox::limits::{ExecSpec, Limits, MIB};
 use pmev_sandbox::outcome::{ExecReport, SandboxError, Termination};
@@ -38,7 +40,6 @@ const MAX_REMEMBERED_BUILDS: usize = 4_096;
 
 /// 导出请求。工作区的 `lib` 已含全部依赖，`scratch` 是空目录。
 pub struct ExportRequest<'a> {
-    pub job: &'a ClaimAssignment,
     pub toolchain: &'a Toolchain,
     pub workspace: &'a JobWorkspace,
     /// 中心装配好的源码，不得增删内容。
@@ -92,7 +93,8 @@ impl Toolchain {
             .map(|(_, version)| version.to_owned())
             .ok_or("toolchain name has no version")?;
         // 沙箱按绝对路径核对，链接会让两边看到的位置不同。
-        let root = fs::canonicalize(root).map_err(|error| format!("toolchain directory: {error}"))?;
+        let root =
+            fs::canonicalize(root).map_err(|error| format!("toolchain directory: {error}"))?;
         let root = simplified(root);
         let lean = root
             .join("bin")
@@ -167,7 +169,7 @@ impl Toolchain {
 }
 
 /// Windows 的 `canonicalize` 返回 `\\?\` 前缀，Lean 不认识这种路径。
-fn simplified(path: PathBuf) -> PathBuf {
+pub(crate) fn simplified(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
         Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
         _ => path,
@@ -198,7 +200,8 @@ pub fn trust_store(config: &PackTrustRoot) -> Result<TrustStore, ConfigError> {
             })
             .collect()
     };
-    let mut reserved: BTreeSet<String> = BASE_NAMESPACES.iter().map(|name| (*name).into()).collect();
+    let mut reserved: BTreeSet<String> =
+        BASE_NAMESPACES.iter().map(|name| (*name).into()).collect();
     reserved.extend(config.reserved_namespaces.iter().cloned());
     let root = TrustRoot::new(TrustRootSpec {
         version: config.version,
@@ -231,8 +234,10 @@ pub struct LeanEngine {
     sandbox: Box<dyn SandboxRunner>,
     exporter: Option<Box<dyn KproofExporter>>,
     /// 本机从源码编译过的模块：键为模块名和公开 olean 的哈希，值为整组产物。
-    builds: Mutex<HashMap<(String, Hash), Vec<(FileKind, Hash)>>>,
+    builds: Mutex<HashMap<(String, Hash), BuiltFiles>>,
 }
+
+type BuiltFiles = Vec<(FileKind, Hash)>;
 
 /// 已解码、待编译的依赖。
 struct SourceBuild {
@@ -252,11 +257,7 @@ pub struct PreparedJob {
 impl LeanEngine {
     /// 同时清掉上次崩溃留下的工作区。调用方持有 `store`，它对目录的独占锁保证
     /// 没有别的 worker 正在使用这些工作区。
-    pub fn new(
-        config: EngineConfig,
-        sandbox: Box<dyn SandboxRunner>,
-        exporter: Option<Box<dyn KproofExporter>>,
-    ) -> io::Result<Self> {
+    pub fn new(config: EngineConfig, sandbox: Box<dyn SandboxRunner>) -> io::Result<Self> {
         crate::config::create_private_dir(&config.jobs_root)?;
         let removed = remove_stale_jobs(&config.jobs_root)?;
         if removed > 0 {
@@ -265,9 +266,61 @@ impl LeanEngine {
         Ok(Self {
             config,
             sandbox,
-            exporter,
+            exporter: None,
             builds: Mutex::default(),
         })
+    }
+
+    /// 用每个工具链实际导出一次小证明，全部成功才声明正式档能力。
+    ///
+    /// 领单时能力与工具链是分开上报的，说不出“只有某个版本能做正式档”，
+    /// 所以有一个工具链导不出就整体不接正式档，免得接到做不了的任务。
+    pub fn enable_export(&mut self, exporter: Box<dyn KproofExporter>) -> Result<(), String> {
+        for (name, toolchain) in &self.config.toolchains {
+            self.probe_export(&*exporter, toolchain)
+                .map_err(|error| format!("{name}: {error}"))?;
+        }
+        self.exporter = Some(exporter);
+        Ok(())
+    }
+
+    fn probe_export(
+        &self,
+        exporter: &dyn KproofExporter,
+        toolchain: &Toolchain,
+    ) -> Result<(), String> {
+        let workspace = JobWorkspace::assemble(
+            self.config.store.root(),
+            &self.config.jobs_root,
+            "probe",
+            &[],
+            CrossVolume::Reject,
+        )
+        .map_err(|error| error.to_string())?;
+        let request = ExportRequest {
+            toolchain,
+            workspace: &workspace,
+            source: b"theorem t : True := trivial\n",
+            lean_args: &["--json".into()],
+            limits: sandbox_limits(2048 * MIB, 0, PROBE_TIMEOUT, 64),
+        };
+        let control = JobControl::new(Instant::now() + 2 * PROBE_TIMEOUT);
+        let outcome = exporter
+            .export(&request, &*self.sandbox, &control)
+            .map_err(|error| error.to_string())?;
+        match outcome.certificate {
+            Some(Certificate::Written(path)) => match upload(&path) {
+                Ok(_) => Ok(()),
+                Err(_) => Err("the export program wrote no usable certificate".into()),
+            },
+            Some(Certificate::Failed(report)) => {
+                Err(format!("export failed: {:?}", report.termination))
+            }
+            None => Err(format!(
+                "the test source did not compile: {:?}",
+                outcome.compile.termination
+            )),
+        }
     }
 
     fn decode_source(encoded: &str) -> Option<Vec<u8>> {
@@ -310,7 +363,11 @@ impl LeanEngine {
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
-        let trust = self.config.trust.as_ref().ok_or(FetchFailure::NoTrustRoot)?;
+        let trust = self
+            .config
+            .trust
+            .as_ref()
+            .ok_or(FetchFailure::NoTrustRoot)?;
         let fetcher = self
             .config
             .fetcher
@@ -344,18 +401,11 @@ impl LeanEngine {
     }
 
     fn assemble(&self, name: &str, files: &[ResolvedFile]) -> Result<JobWorkspace, SandboxError> {
-        let entries: Vec<WorkspaceEntry> = files
-            .iter()
-            .map(|file| WorkspaceEntry {
-                target: file.target.clone(),
-                source: file.file.relative_path(),
-            })
-            .collect();
         JobWorkspace::assemble(
             self.config.store.root(),
             &self.config.jobs_root,
             name,
-            &entries,
+            &entries(files),
             CrossVolume::Reject,
         )
     }
@@ -371,7 +421,10 @@ impl LeanEngine {
         redact
     }
 
-    fn environment(&self, workspace: &JobWorkspace) -> Result<BTreeMap<OsString, OsString>, SandboxError> {
+    fn environment(
+        &self,
+        workspace: &JobWorkspace,
+    ) -> Result<BTreeMap<OsString, OsString>, SandboxError> {
         let mut env = base_environment(&workspace.scratch_dir())?;
         env.insert("LEAN_PATH".into(), workspace.lib_dir().into());
         Ok(env)
@@ -431,17 +484,21 @@ impl LeanEngine {
         }
         let mut files = Vec::new();
         for kind in FileKind::ALL {
-            let output = workspace
-                .scratch_dir()
-                .join(format!("{STEM}{}", kind.extension()));
-            if !report.outputs.contains(&output) {
+            let name = PathBuf::from(format!("{STEM}{}", kind.extension()));
+            if !report.outputs.contains(&name) {
                 continue;
             }
+            let output = workspace.scratch_dir().join(name);
             let bytes = read_output(&output, u64::from(run.spec.fsize_cap_mb) * MIB)
                 .map_err(|_| environment("cannot read a compiled dependency"))?;
+            // 下一次运行要求暂存目录为空。
+            fs::remove_file(&output)
+                .map_err(|_| environment("cannot clean up a compiled dependency"))?;
             let hash = blake3::hash(&bytes);
             if kind == FileKind::Olean && hash != build.expected {
-                return Err(environment("a compiled dependency differs from the expected module"));
+                return Err(environment(
+                    "a compiled dependency differs from the expected module",
+                ));
             }
             let file = self.config.store.put_bytes(hash, &bytes).map_err(|error| {
                 let class = match error {
@@ -456,7 +513,10 @@ impl LeanEngine {
                 file,
             });
         }
-        if files.first().is_none_or(|file| file.kind != FileKind::Olean) {
+        if files
+            .first()
+            .is_none_or(|file| file.kind != FileKind::Olean)
+        {
             return Err(environment("a dependency produced no olean"));
         }
         let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -465,7 +525,10 @@ impl LeanEngine {
         }
         builds.insert(
             key,
-            files.iter().map(|file| (file.kind, file.file.hash())).collect(),
+            files
+                .iter()
+                .map(|file| (file.kind, file.file.hash()))
+                .collect(),
         );
         Ok(files)
     }
@@ -532,7 +595,7 @@ impl LeanEngine {
         let toolchain = self.config.toolchains.get(&spec.toolchain).ok_or_else(|| {
             infra_fault(FailureClass::Environment, "the toolchain is not installed")
         })?;
-        let mut run = Run {
+        let run = Run {
             spec,
             toolchain,
             control,
@@ -544,21 +607,23 @@ impl LeanEngine {
         if !prepared.builds.is_empty() {
             control.set_phase(ExecutionPhase::CompilingLocalDeps);
         }
-        for (index, build) in std::mem::take(&mut prepared.builds).iter().enumerate() {
-            let files = self.build_dependency(build, &run, &prepared.workspace)?;
-            prepared.files.extend(files);
-            // 库目录对沙箱只读且建好后不再改动，因此换一个包含新模块的工作区。
-            let name = format!("{}-{}", job.lease.lease_id, index + 1);
-            prepared.workspace = self
-                .assemble(&name, &prepared.files)
+        for build in std::mem::take(&mut prepared.builds) {
+            let files = self.build_dependency(&build, &run, &prepared.workspace)?;
+            prepared
+                .workspace
+                .add_library_files(
+                    self.config.store.root(),
+                    &entries(&files),
+                    CrossVolume::Reject,
+                )
                 .map_err(|error| run.sandbox_fault(&error))?;
-            run.redact = self.redactor(&prepared.workspace, toolchain);
+            prepared.files.extend(files);
         }
 
         control.set_phase(ExecutionPhase::ElaboratingTarget);
         let formal = spec.delivery_mode != DeliveryMode::DraftDiagnostics;
         let (compile, certificate) = if formal {
-            self.compile_and_export(&run, &prepared, job)?
+            self.compile_and_export(&run, &prepared)?
         } else {
             let mut args = self.lean_args(spec);
             args.push("--stdin".into());
@@ -608,7 +673,6 @@ impl LeanEngine {
         &self,
         run: &Run<'_>,
         prepared: &PreparedJob,
-        job: &ClaimAssignment,
     ) -> Result<(ExecReport, Option<Certificate>), Submission> {
         let exporter = self.exporter.as_ref().ok_or_else(|| {
             infra_fault(
@@ -620,7 +684,6 @@ impl LeanEngine {
             .map_err(|error| run.sandbox_fault(&SandboxError::io("reset scratch")(error)))?;
         let lean_args = self.lean_args(run.spec);
         let request = ExportRequest {
-            job,
             toolchain: run.toolchain,
             workspace: &prepared.workspace,
             source: &prepared.source,
@@ -692,6 +755,10 @@ impl JobEngine for LeanEngine {
             .collect()
     }
 
+    fn toolchains(&self) -> BTreeSet<String> {
+        self.config.toolchains.keys().cloned().collect()
+    }
+
     fn prepare(
         &self,
         job: &ClaimAssignment,
@@ -737,9 +804,7 @@ impl JobEngine for LeanEngine {
         let workspace = self.assemble(lease, &files).map_err(|error| {
             log!("{lease}: cannot assemble the workspace: {error}");
             match error {
-                SandboxError::Io { source, .. }
-                    if source.kind() == io::ErrorKind::StorageFull =>
-                {
+                SandboxError::Io { source, .. } if source.kind() == io::ErrorKind::StorageFull => {
                     DeclineReason::InsufficientDisk
                 }
                 _ => DeclineReason::DependencyUnavailable,
@@ -792,6 +857,16 @@ impl FetchFailure {
     }
 }
 
+fn entries(files: &[ResolvedFile]) -> Vec<WorkspaceEntry> {
+    files
+        .iter()
+        .map(|file| WorkspaceEntry {
+            target: file.target.clone(),
+            source: file.file.relative_path(),
+        })
+        .collect()
+}
+
 /// 基座包要整包使用，模块名取自验过签的清单。
 fn whole_pack(
     fetcher: &HttpFetcher,
@@ -822,39 +897,42 @@ fn whole_pack(
         .collect())
 }
 
-/// 读取凭证并准备直传。
+/// 读取凭证并编码。编码后仍超过直传上限的，由运行器分块发送。
 fn upload(path: &Path) -> Result<Submission, Submission> {
     let environment = |detail: &str| infra_fault(FailureClass::Environment, detail);
     let size = fs::symlink_metadata(path)
         .map_err(|_| environment("cannot read the certificate"))?
         .len();
-    if size > MAX_DIRECT_KPROOF_BYTES {
-        // 需要本地复核和 Quorum 回执，尚未实现，不能假称做过。
-        return Err(environment(&format!(
-            "the certificate has {size} bytes, too large for direct upload; \
-             this worker cannot verify it locally"
-        )));
+    if size > MAX_KPROOF_BYTES {
+        return Err(infra_fault(
+            FailureClass::ResourceLimit,
+            &format!("the certificate has {size} bytes, more than the center accepts"),
+        ));
     }
-    let certificate = read_output(path, MAX_DIRECT_KPROOF_BYTES)
+    let certificate = read_output(path, MAX_KPROOF_BYTES)
         .map_err(|_| environment("cannot read the certificate"))?;
     if !certificate.starts_with(KPROOF_MAGIC) {
-        return Err(environment("the exporter wrote something else than a certificate"));
+        return Err(environment(
+            "the exporter wrote something else than a certificate",
+        ));
     }
+    let kproof_sha256 = hex::encode(Sha256::digest(&certificate));
+    let kproof_size_bytes = certificate.len() as u64;
     let packed = zstd::bulk::compress(&certificate, 3)
         .ok()
         .filter(|packed| packed.len() < certificate.len());
     let (encoding, body) = match packed {
         Some(packed) => (BlobEncoding::Zstd, packed),
-        None => (BlobEncoding::Identity, certificate.clone()),
+        None => (BlobEncoding::Identity, certificate),
     };
     let report = KproofReport {
-        kproof_sha256: hex::encode(Sha256::digest(&certificate)),
-        kproof_size_bytes: certificate.len() as u64,
+        kproof_sha256,
+        kproof_size_bytes,
         encoding,
         encoded_size_bytes: body.len() as u64,
     };
     Ok(Submission {
-        result: EdgeResult::KproofUploaded(report),
+        result: Box::new(EdgeResult::KproofUploaded(report)),
         attachments: vec![(PART_KPROOF, body)],
     })
 }

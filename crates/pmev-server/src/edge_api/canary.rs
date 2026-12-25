@@ -112,7 +112,6 @@ impl CanaryStore for LaneCanaries<'_> {
                 payload,
                 request_envelope: None,
                 schedule: JobSchedule {
-                    deadline_ms: None,
                     canary_kind: Some(record.mutation_kind.as_str().to_owned()),
                     ..origin.schedule
                 },

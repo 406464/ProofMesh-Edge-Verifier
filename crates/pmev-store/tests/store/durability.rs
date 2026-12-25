@@ -3,7 +3,7 @@ use pmev_contract::pm_v1::{is_valid_lease_id, Outcome};
 use pmev_store::*;
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -86,7 +86,9 @@ fn acknowledged_work_survives_a_killed_process() {
         }
         // Work continues with fresh numbers.
         store.reap_expired(T0 + TTL, 1_000).unwrap();
-        let mut wants = filter("a");
+        let next = profile("b", pmev_contract::tier::MemoryTier::T1_16G);
+        store.register_worker(next, T0).unwrap();
+        let mut wants = filter("b");
         wants.request_id = None;
         let next = store.claim(wants, T0 + 10 * TTL).unwrap().unwrap().lease;
         assert!(is_valid_lease_id(&next.lease_id));
@@ -104,19 +106,15 @@ fn leases_and_central_work_survive_a_restart() {
     let central = f.run("b", T0);
     f.submit(&central, kproof(), T0).unwrap();
     let f = f.reopen();
-    let pending = f.store.pending_verifications(10).unwrap();
+    let pending = f.store.pending_verifications(None, 10).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].lease.lease_ref(), central.lease_ref());
     assert_eq!(
         pending[0].kproof_sha256.as_deref(),
         Some(sha("kproof").as_str())
     );
-    // The center may finish late as long as the lease was not reaped.
-    let late = T0 + 5 * TTL;
-    f.store
-        .extend_verification(&central.lease_ref(), "b", TTL, late)
+    f.settle(&central, Outcome::Passed, None, T0 + 5 * TTL)
         .unwrap();
-    f.settle(&central, Outcome::Passed, None, late).unwrap();
     f.store
         .renew(&running.lease_ref(), "a", TTL, T0 + 1)
         .unwrap();
@@ -151,8 +149,66 @@ fn damaged_or_missing_payloads_are_detected_and_repaired() {
     fs::remove_file(&file).unwrap();
     assert!(matches!(
         f.store.load_payload(LANE, "r"),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+/// Only what SQLite itself calls corrupt stops the store, and then all of it.
+#[test]
+fn a_damaged_database_stops_everything() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let sql = f.sql();
+    sql.execute("UPDATE workers SET trust_state = 'active'", [])
+        .unwrap();
+    let root: u64 = sql
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'workers'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        .unsigned_abs();
+    drop(sql);
+    let Fixture { store, dir } = f;
+    drop(store);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("pmev.sqlite3"))
+        .unwrap();
+    file.seek(SeekFrom::Start((root - 1) * 4_096)).unwrap();
+    file.write_all(&[0xff; 4_096]).unwrap();
+    drop(file);
+
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    store.job_status(LANE, "r").unwrap();
+    assert!(!store.is_damaged());
+    let damaged = |result| matches!(result, Err(StoreError::DatabaseCorrupt(_)));
+    assert!(damaged(store.worker("a").map(drop)));
+    assert!(store.is_damaged());
+    assert!(damaged(store.job_status(LANE, "r").map(drop)));
+    assert!(damaged(store.enqueue(job("new", FORMAL), T0).map(drop)));
+}
+
+/// The caller gives up a job for good on `Corrupt` only.
+#[test]
+fn an_unreadable_disk_is_not_mistaken_for_lost_content() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let lease = f.claim("a", T0);
+    let blobs = f.dir.path().join("blobs");
+    fs::rename(blobs.join("payloads"), blobs.join("away")).unwrap();
+    assert!(matches!(
+        f.store.leased_payload(&lease.lease_ref(), "a", T0),
         Err(StoreError::Io(_))
     ));
+    fs::rename(blobs.join("away"), blobs.join("payloads")).unwrap();
+    f.store
+        .decline(&lease.lease_ref(), "a", Some(0), T0)
+        .unwrap();
+    let lease = f.claim("a", T0);
+    assert_eq!(lease.attempt, 1);
+    f.store.leased_payload(&lease.lease_ref(), "a", T0).unwrap();
 }
 
 #[test]
@@ -247,7 +303,50 @@ fn refuses_shared_foreign_and_newer_databases() {
     let sql = rusqlite::Connection::open(foreign.path().join("pmev.sqlite3")).unwrap();
     sql.execute_batch("CREATE TABLE t (x)").unwrap();
     drop(sql);
-    assert!(matches!(open(foreign.path()), Err(StoreError::Corrupt(_))));
+    assert!(matches!(
+        open(foreign.path()),
+        Err(StoreError::DatabaseCorrupt(_))
+    ));
     fs::write(foreign.path().join("pmev.sqlite3"), vec![7; 8_192]).unwrap();
-    assert!(matches!(open(foreign.path()), Err(StoreError::Corrupt(_))));
+    assert!(matches!(
+        open(foreign.path()),
+        Err(StoreError::DatabaseCorrupt(_))
+    ));
+}
+
+/// Reads parse these columns. A row that could not be read would block whole pages.
+#[test]
+fn unreadable_values_cannot_be_stored() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let lease = f.run("a", T0);
+    f.submit(&lease, kproof(), T0).unwrap();
+    let sql = f.sql();
+    for (table, column) in [
+        ("jobs", "state"),
+        ("jobs", "verification_mode"),
+        ("jobs", "outcome"),
+        ("jobs", "failure_class"),
+        ("jobs", "min_memory_tier"),
+        ("job_leases", "lease_state"),
+        ("job_leases", "reported_outcome"),
+        ("job_leases", "reported_failure_class"),
+        ("job_leases", "worker_tier"),
+        ("workers", "memory_tier"),
+        ("workers", "nat_type"),
+        ("workers", "trust_state"),
+    ] {
+        let value = if column.ends_with("tier") {
+            "9"
+        } else {
+            "'other'"
+        };
+        let err = sql
+            .execute(&format!("UPDATE {table} SET {column} = {value}"), [])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint"),
+            "{column}: {err}"
+        );
+    }
 }

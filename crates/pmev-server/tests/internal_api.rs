@@ -402,14 +402,14 @@ async fn settled_jobs_are_forgotten_only_after_the_retention_period() {
     assert_eq!(kept, 1);
     running.stop().await;
 
-    // With the default period a restart removes nothing.
+    // By default a restart removes nothing.
     let running = Running::start(config.clone()).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(running.host("L1").status("req-done").await.0, 200);
     assert_eq!(receipts(), kept);
     running.stop().await;
 
-    config.retention = Duration::ZERO;
+    config.retention = Some(Duration::ZERO);
     let running = Running::start(config).await;
     let started = Instant::now();
     while running.host("L1").status("req-done").await.0 != 404 || receipts() == kept {
@@ -510,6 +510,12 @@ async fn glue_checks_run_first() {
     let job = run_job(running.store(), "L1", "lean4:l1", "edge-1");
     assert_eq!(job.job.request.request_id, "req-glue");
     assert!(!job.job.schedule.escalation_allowed);
+    assert_eq!(job.job.schedule.run_budget_ms, Some(18_000));
+    register(running.store(), "edge-2");
+    let job = run_job(running.store(), "L1", "lean4:l1", "edge-2");
+    assert_eq!(job.job.request.request_id, "req-leaf");
+    assert!(job.job.schedule.escalation_allowed);
+    assert_eq!(job.job.schedule.run_budget_ms, Some(1_500_000));
     running.stop().await;
 }
 
@@ -559,7 +565,9 @@ async fn admin_port_needs_its_own_token_and_names_no_member() {
         assert_eq!(Host::new(address, SUBMIT).get(path).await.0, 401);
         let (status, text) = Host::new(address, ADMIN).get(path).await;
         assert_eq!(status, 200);
-        assert!(!text.contains("member"), "{text}");
+        // The id given by `register`. Metric names may speak of members.
+        assert!(!text.contains("member-edge-1"), "{text}");
+        assert!(!text.contains("member_id"), "{text}");
         assert!(!text.contains("theorem"), "{text}");
         assert!(SECRETS.iter().all(|secret| !text.contains(secret)));
         // Not reachable through the Host port.

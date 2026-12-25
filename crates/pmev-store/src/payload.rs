@@ -91,10 +91,22 @@ impl PayloadStore {
     }
 
     pub fn load(&self, sha256: &str) -> Result<Vec<u8>> {
-        let file = open_regular(&self.path(sha256))?;
         let corrupt = |what: &str| StoreError::Corrupt(format!("payload {sha256}: {what}"));
+        // Read first and decode then, to tell a failing disk from damaged content.
+        let mut compressed = Vec::new();
+        let file = match open_no_follow(&self.path(sha256)) {
+            // If the whole directory is away, the volume is the trouble, not the file.
+            Err(err) if err.kind() == io::ErrorKind::NotFound && self.dir.is_dir() => {
+                return Err(corrupt("missing"));
+            }
+            file => file?,
+        };
+        if !file.metadata()?.is_file() {
+            return Err(corrupt("not a regular file"));
+        }
+        file.take(MAX_FILE_BYTES).read_to_end(&mut compressed)?;
         let mut bytes = Vec::new();
-        zstd::stream::read::Decoder::new(file.take(MAX_FILE_BYTES))
+        zstd::stream::read::Decoder::new(compressed.as_slice())
             .and_then(|decoder| {
                 decoder
                     .take(MAX_PAYLOAD_BYTES as u64 + 1)
@@ -152,7 +164,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn open_regular(path: &Path) -> Result<File> {
+fn open_no_follow(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -160,9 +172,5 @@ fn open_regular(path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(StoreError::Corrupt("payload is not a regular file".into()));
-    }
-    Ok(file)
+    options.open(path)
 }

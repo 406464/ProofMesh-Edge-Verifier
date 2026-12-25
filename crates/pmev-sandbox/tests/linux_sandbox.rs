@@ -665,7 +665,7 @@ fn probe_child() {
         "thrash" => {
             // Random reads over more than fits make the kernel evict pages still in use.
             let pages = fs::metadata(var("BIG")).unwrap().len() / 4096;
-            let threads: Vec<_> = (1..=16u64)
+            let threads: Vec<std::thread::JoinHandle<()>> = (1..=16u64)
                 .map(|mut state| {
                     std::thread::spawn(move || {
                         let file = fs::File::open(var("BIG")).unwrap();

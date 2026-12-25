@@ -210,6 +210,15 @@ async fn a_notice_survives_a_restart_and_is_then_delivered() {
     let mut vars = vars(dir.path());
     vars.insert("PM_VERIFY_HOST_URL".into(), origin);
     vars.insert("PM_VERIFY_HOST_CALLBACK_TOKEN".into(), CALLBACK.into());
+
+    // Held back during a trial run, delivered once the switch is removed.
+    vars.insert("PM_VERIFY_HOLD_QUARANTINE_NOTICES".into(), "1".into());
+    let running = Running::start(config(&vars)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(host.seen.lock().unwrap().is_empty());
+    running.stop().await;
+    vars.remove("PM_VERIFY_HOLD_QUARANTINE_NOTICES");
+
     let running = Running::start(config(&vars)).await;
     for _ in 0..100 {
         if !host.seen.lock().unwrap().is_empty() {

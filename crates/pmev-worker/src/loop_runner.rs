@@ -7,17 +7,22 @@
 //! 顺序遵守决策 D14：`start` 成功之前只取依赖、续租和拒单；之后不能拒单，
 //! 放弃时只能提交 `infra_fault`。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use pmev_cas::local_store::LocalStore;
+use pmev_cas::Hash;
+use pmev_contract::cache_digest::{
+    custody_digest, digest_key, BaselineFilter, DigestError, MAX_REPORTED_KEYS,
+};
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::{sanitize_detail, FailureClass};
 use pmev_contract::tier::home_sandbox_cap_mb;
@@ -119,6 +124,25 @@ impl JobControl {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
+    /// 只在尚未请求开工时停下。请求一旦发出，服务端可能已经计次。
+    fn stop_before_start(&self, reason: Stop) {
+        let mut stop = lock(&self.stop);
+        if !self.started.load(Ordering::SeqCst) {
+            stop.get_or_insert(reason);
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// 发出开工请求之前调用。已经停下时返回 `false`。
+    fn begin_start(&self) -> bool {
+        // 与 `stop_before_start` 共用一把锁，两者只有一个生效。
+        let stop = lock(&self.stop);
+        if stop.is_none() {
+            self.started.store(true, Ordering::SeqCst);
+        }
+        stop.is_none()
+    }
+
     pub fn stop_reason(&self) -> Option<Stop> {
         *lock(&self.stop)
     }
@@ -144,7 +168,7 @@ impl JobControl {
 
 #[derive(Debug, Clone)]
 pub struct Submission {
-    pub result: EdgeResult,
+    pub result: Box<EdgeResult>,
     /// `result` 所声明的 multipart 附件，按声明顺序。
     pub attachments: Vec<(&'static str, Vec<u8>)>,
 }
@@ -152,7 +176,7 @@ pub struct Submission {
 impl From<EdgeResult> for Submission {
     fn from(result: EdgeResult) -> Self {
         Self {
-            result,
+            result: Box::new(result),
             attachments: Vec::new(),
         }
     }
@@ -166,12 +190,74 @@ pub fn infra_fault(class: FailureClass, detail: &str) -> Submission {
     .into()
 }
 
+/// 要分块发送的凭证。
+struct ChunkedUpload {
+    report: KproofReport,
+    body: Vec<u8>,
+    /// 每一块送达后仍被要求重发的次数。
+    strikes: Vec<u8>,
+    /// 声称收齐、提交时又说缺块的次数。
+    rounds: u8,
+}
+
+/// 分块上传没有完成的原因。
+enum NotSent {
+    /// 租约已失效或任务被取消，结果作废。
+    LeaseOver,
+    Fault(FailureClass, String),
+}
+
+impl ChunkedUpload {
+    const MAX_STRIKES: u8 = 3;
+
+    /// 凭证太大时把附件从提交里取出来，留下只含元数据的提交。
+    fn take(submission: &mut Submission) -> Option<Self> {
+        let EdgeResult::KproofUploaded(report) = &*submission.result else {
+            return None;
+        };
+        if !report.is_chunked() {
+            return None;
+        }
+        let report = report.clone();
+        let (_, body) = submission.attachments.pop()?;
+        Some(Self {
+            strikes: vec![0; body.len().div_ceil(KPROOF_CHUNK_BYTES as usize)],
+            rounds: 0,
+            report,
+            body,
+        })
+    }
+
+    fn chunk(&self, index: u32) -> Option<&[u8]> {
+        self.body
+            .chunks(KPROOF_CHUNK_BYTES as usize)
+            .nth(index as usize)
+    }
+
+    fn strike(&mut self, index: u32) -> Result<(), NotSent> {
+        let strikes = self.strikes.get_mut(index as usize);
+        let spent = strikes.is_none_or(|strikes| {
+            *strikes += 1;
+            *strikes > Self::MAX_STRIKES
+        });
+        if spent {
+            return Err(NotSent::Fault(
+                FailureClass::Environment,
+                format!("the center keeps losing chunk {index} of the certificate"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub trait JobEngine: Sync {
     /// 已就绪的工作区。丢弃它就会清理磁盘。
     type Prepared;
 
     /// 本机现在确实能执行的能力。为空时不领单。
     fn capabilities(&self) -> BTreeSet<String>;
+    /// 已装好并在沙箱里跑通过的工具链，中心只派用得上它们的任务。
+    fn toolchains(&self) -> BTreeSet<String>;
     /// `start` 之前的工作：取依赖、校验、拼装工作区。不得运行沙箱。
     fn prepare(
         &self,
@@ -240,6 +326,8 @@ pub struct Runner<'a, E> {
     paused: AtomicBool,
     online: AtomicBool,
     draining: AtomicBool,
+    /// 首次在提交时发现要退出，由此定下的最晚离开时间。
+    leave_by: OnceLock<Instant>,
     running: Mutex<Running>,
 }
 
@@ -293,6 +381,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             paused: AtomicBool::new(false),
             online: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            leave_by: OnceLock::new(),
             running: Mutex::default(),
         }
     }
@@ -381,7 +470,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             let wait = match self.client.heartbeat(&request) {
                 Ok(reply) => {
                     backoff.reset();
-                    cache.acknowledged();
+                    cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
                     self.draining.store(reply.drain, Ordering::SeqCst);
                     if !self.online.swap(true, Ordering::SeqCst) {
@@ -428,9 +517,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         if self.engine.capabilities().is_empty() || self.paused.load(Ordering::SeqCst) {
             return 0;
         }
-        self.settings
-            .slots
-            .saturating_sub(lock(&self.running).jobs)
+        self.settings.slots.saturating_sub(lock(&self.running).jobs)
     }
 
     /// 供 `status` 子命令读取。写失败不影响运行。
@@ -497,6 +584,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 memory_tier: self.profile.memory_tier,
                 free_ram_mb: self.free_memory_mb(),
                 capabilities,
+                toolchains: self.engine.toolchains(),
             };
             let (claimed, guard) = match self.claim(request, guard) {
                 Some(answer) => answer,
@@ -536,7 +624,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let client = Arc::clone(&self.client);
         thread::spawn(move || {
             let claimed = client.claim(&request);
-            if let Err(mpsc::SendError((Ok(Some(assigned)), _guard))) = sender.send((claimed, guard))
+            if let Err(mpsc::SendError((Ok(Some(assigned)), _guard))) =
+                sender.send((claimed, guard))
             {
                 let lease = assigned.assignment.lease.lease_ref();
                 let _ = client.decline(&lease, DeclineReason::ShuttingDown);
@@ -588,10 +677,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         } = assigned;
         let lease = assignment.lease.lease_ref();
         log!(
-            "claimed {} ({}, attempt {})",
+            "claimed {} ({})",
             lease.lease_id,
-            assignment.execution_spec.capability,
-            lease.attempt
+            assignment.execution_spec.capability
         );
         let control = JobControl::new(deadline);
         thread::scope(|scope| {
@@ -633,7 +721,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         {
             submission
         } else {
-            infra_fault(FailureClass::Environment, "result does not fit the capability")
+            infra_fault(
+                FailureClass::Environment,
+                "result does not fit the capability",
+            )
         };
         self.submit(lease, control, began, submission);
         true
@@ -674,12 +765,14 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     /// 得到服务端许可才返回 `true`。响应丢失时重发，服务端只计一次。
     fn start(&self, lease: &LeaseRef, control: &JobControl) -> bool {
+        if !control.begin_start() {
+            return false;
+        }
         let mut backoff = self.backoff();
         while !control.cancelled() {
             match self.client.start(lease) {
                 Ok(deadline) => {
                     control.set_deadline(deadline);
-                    control.started.store(true, Ordering::SeqCst);
                     // 即使停止信号同时到达，也已经计次，按已开工处理。
                     return true;
                 }
@@ -732,58 +825,199 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     }
 
     /// 提交结果。响应丢失时原样重发，直到成功、被拒绝或租约到期。
+    /// 装不进一个请求的凭证先分块送完。
     fn submit(
         &self,
         lease: &LeaseRef,
         control: &JobControl,
         began: Instant,
-        submission: Submission,
+        mut submission: Submission,
     ) {
-        let meta = SubmitResultRequest {
-            protocol_version: EDGE_PROTOCOL_VERSION,
-            worker_id: self.client.worker_id().to_owned(),
-            lease: lease.clone(),
-            elapsed_ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-            result: submission.result,
-        };
-        let encoded = match EncodedSubmission::new(&meta, &submission.attachments) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                log!("{}: cannot encode the result: {error}", lease.lease_id);
-                return;
-            }
-        };
-        let mut backoff = self.backoff();
-        let mut give_up: Option<Instant> = None;
+        let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut chunks = ChunkedUpload::take(&mut submission);
         loop {
-            match self.client.submit(&encoded) {
-                Ok(reply) => {
-                    log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
+            if let Some(upload) = &mut chunks {
+                match self.send_chunks(lease, control, upload) {
+                    Ok(()) => {}
+                    Err(NotSent::LeaseOver) => {
+                        log!("{}: lease is over; certificate discarded", lease.lease_id);
+                        return;
+                    }
+                    Err(NotSent::Fault(class, detail)) => {
+                        log!("{}: certificate not uploaded: {detail}", lease.lease_id);
+                        submission = infra_fault(class, &detail);
+                        chunks = None;
+                    }
+                }
+            }
+            let meta = SubmitResultRequest {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                worker_id: self.client.worker_id().to_owned(),
+                lease: lease.clone(),
+                elapsed_ms,
+                result: (*submission.result).clone(),
+            };
+            let encoded = match EncodedSubmission::new(&meta, &submission.attachments) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    log!("{}: cannot encode the result: {error}", lease.lease_id);
                     return;
                 }
+            };
+            let refused = self.submit_encoded(lease, control, &encoded);
+            // 被拒说明这次提交没有记录，可以换成别的内容。
+            let (Some(code), Some(upload)) = (refused, &mut chunks) else {
+                return;
+            };
+            let detail = match code {
+                EdgeErrorCode::IncompleteUpload if upload.rounds < ChunkedUpload::MAX_STRIKES => {
+                    upload.rounds += 1;
+                    continue;
+                }
+                EdgeErrorCode::IncompleteUpload => {
+                    "the center keeps losing chunks of the certificate"
+                }
+                // 每一块都对而整体对不上，重发同样的内容没有用。
+                EdgeErrorCode::InvalidRequest => "the center could not reassemble the certificate",
+                _ => return,
+            };
+            submission = infra_fault(FailureClass::Environment, detail);
+            chunks = None;
+        }
+    }
+
+    /// 返回服务端明确拒绝时的错误码；送达或放弃时返回 `None`。
+    fn submit_encoded(
+        &self,
+        lease: &LeaseRef,
+        control: &JobControl,
+        encoded: &EncodedSubmission,
+    ) -> Option<EdgeErrorCode> {
+        let mut backoff = self.backoff();
+        let give_up = || {
+            let now = Instant::now();
+            now >= control.deadline() || self.leave_by().is_some_and(|end| now >= end)
+        };
+        loop {
+            match self.client.submit(encoded, &give_up) {
+                Ok(reply) => {
+                    log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
+                    return None;
+                }
                 Err(error) if error.is_transient() => {
-                    let wait = backoff.after(&error);
                     log!("{}: submit failed: {error}", lease.lease_id);
-                    let until = Instant::now() + wait;
-                    loop {
-                        if self.stopping() && give_up.is_none() {
-                            give_up = Some(Instant::now() + self.settings.shutdown_submit);
-                        }
-                        let now = Instant::now();
-                        if now >= control.deadline() || give_up.is_some_and(|end| now >= end) {
+                    let until = Instant::now() + backoff.after(&error);
+                    while Instant::now() < until {
+                        if give_up() {
                             log!("{}: gave up submitting", lease.lease_id);
-                            return;
-                        }
-                        if now >= until {
-                            break;
+                            return None;
                         }
                         thread::sleep(TICK);
                     }
                 }
                 Err(error) => {
                     log!("{}: result refused: {error}", lease.lease_id);
-                    return;
+                    return match error {
+                        CallError::Edge(code) => Some(code),
+                        _ => None,
+                    };
                 }
+            }
+        }
+    }
+
+    /// 收到退出信号后，最晚何时放弃提交。
+    fn leave_by(&self) -> Option<Instant> {
+        self.stopping().then(|| {
+            *self
+                .leave_by
+                .get_or_init(|| Instant::now() + self.settings.shutdown_submit)
+        })
+    }
+
+    /// 逐块发送，直到服务端一块不缺。每次出错后先问进度，已收到的块不再发。
+    fn send_chunks(
+        &self,
+        lease: &LeaseRef,
+        control: &JobControl,
+        upload: &mut ChunkedUpload,
+    ) -> Result<(), NotSent> {
+        control.set_phase(ExecutionPhase::ExportingKproof);
+        let environment = |detail: String| NotSent::Fault(FailureClass::Environment, detail);
+        let lease_over = || {
+            Instant::now() >= control.deadline()
+                || matches!(
+                    control.stop_reason(),
+                    Some(Stop::LeaseLost | Stop::Cancelled)
+                )
+        };
+        // 退出时只用一半时间续传，另一半留给上报放弃。
+        let leaving = || {
+            self.leave_by()
+                .is_some_and(|end| Instant::now() + self.settings.shutdown_submit / 2 >= end)
+        };
+        let halt = || lease_over() || leaving();
+        let mut backoff = self.backoff();
+        let mut next = None;
+        loop {
+            if lease_over() {
+                return Err(NotSent::LeaseOver);
+            }
+            if leaving() {
+                return Err(environment(
+                    "the worker shut down before the certificate was uploaded".into(),
+                ));
+            }
+            let chunk = next.and_then(|index| Some((index, upload.chunk(index)?)));
+            let wait = match self
+                .client
+                .kproof_chunk(lease, &upload.report, chunk, &halt)
+            {
+                Ok(missing) => {
+                    let sent = std::mem::replace(&mut next, missing.first().copied());
+                    match sent {
+                        _ if missing.is_empty() => return Ok(()),
+                        // 答复成功却仍说缺这一块。
+                        Some(sent) if missing.contains(&sent) => {
+                            upload.strike(sent)?;
+                            backoff.next()
+                        }
+                        _ => {
+                            backoff.reset();
+                            continue;
+                        }
+                    }
+                }
+                Err(error) if error.is_transient() => {
+                    if !halt() {
+                        log!("{}: certificate upload: {error}", lease.lease_id);
+                    }
+                    next = None;
+                    backoff.after(&error)
+                }
+                Err(CallError::Edge(EdgeErrorCode::StaleLease)) => return Err(NotSent::LeaseOver),
+                Err(CallError::Edge(EdgeErrorCode::PayloadTooLarge)) => {
+                    return Err(NotSent::Fault(
+                        FailureClass::ResourceLimit,
+                        "the center refused the certificate as too large".into(),
+                    ));
+                }
+                // 块在途中损坏时，服务端核对摘要会得到这个答复。
+                Err(CallError::Edge(EdgeErrorCode::InvalidRequest)) if chunk.is_some() => {
+                    if let Some(sent) = next.take() {
+                        upload.strike(sent)?;
+                    }
+                    backoff.next()
+                }
+                Err(error) => {
+                    return Err(environment(format!(
+                        "cannot upload the certificate: {error}"
+                    )))
+                }
+            };
+            let until = Instant::now() + wait;
+            while Instant::now() < until && !halt() {
+                thread::sleep(TICK);
             }
         }
     }
@@ -800,12 +1034,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             }
             if Instant::now() >= next_host_check {
                 next_host_check = Instant::now() + self.settings.hold_poll;
-                let started = control.started.load(Ordering::SeqCst);
                 match self.host.hold(true) {
                     Some(Hold::LowBattery) => control.stop(Stop::LowBattery),
-                    // 已开工的任务受内存上限约束且优先级低，让它跑完，免得白费一次尝试。
-                    Some(_) if !started => control.stop(Stop::HostBusy),
-                    _ => {}
+                    // 已开工的任务受内存上限约束，让它跑完，免得白费一次尝试。
+                    Some(_) => control.stop_before_start(Stop::HostBusy),
+                    None => {}
                 }
             }
             thread::sleep(TICK);
@@ -862,21 +1095,29 @@ fn to_mb(bytes: u64) -> u32 {
 
 // ---------------------------------------------------------------- 缓存上报
 
-/// 产生连续编号的缓存增量。未获确认的一条会原样重发，服务端按编号去重。
-struct CacheReporter {
+/// 产生连续编号的缓存增量，中心要求时改发全量快照。未获确认的一条会原样重发，
+/// 服务端按编号去重。
+pub(crate) struct CacheReporter {
     incarnation: u64,
     seq: u64,
+    generation: u64,
     reported: HashSet<u64>,
+    /// 已见过的包及其全部文件。
+    packs: HashMap<Hash, Vec<Hash>>,
     pending: Option<CacheReport>,
+    want_baseline: bool,
 }
 
 impl CacheReporter {
-    fn new(incarnation: u64) -> Self {
+    pub(crate) fn new(incarnation: u64) -> Self {
         Self {
             incarnation,
             seq: 0,
+            generation: 0,
             reported: HashSet::new(),
+            packs: HashMap::new(),
             pending: None,
+            want_baseline: false,
         }
     }
 
@@ -884,13 +1125,62 @@ impl CacheReporter {
         if let Some(pending) = &self.pending {
             return pending.clone();
         }
-        let held: HashSet<u64> = store
-            .map(LocalStore::hashes)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|hash| module_key64(hash.to_hex().as_str()))
-            .collect();
+        let held = store.map(|store| self.held(store)).unwrap_or_default();
+        if self.want_baseline {
+            match self.snapshot(&held) {
+                Ok(report) => return report,
+                Err(error) => log!("cannot build the cache baseline: {error}"),
+            }
+        }
         self.diff(&held)
+    }
+
+    /// 文件齐全的包只报 bao_root，其余逐个报文件；超出上限时保留最近使用的。
+    pub(crate) fn held(&mut self, store: &LocalStore) -> HashSet<u64> {
+        let hashes = store.hashes();
+        let present: HashSet<&Hash> = hashes.iter().collect();
+        let roots = store.cached_pack_roots();
+        let mut known = std::mem::take(&mut self.packs);
+        for root in roots {
+            // 清单由哈希命名，内容不变，每个包只解析一次。
+            let files = known
+                .remove(&root)
+                .unwrap_or_else(|| store.pack_files(&root).unwrap_or_default());
+            self.packs.insert(root, files);
+        }
+        let mut keys = Vec::new();
+        let mut covered: HashSet<&Hash> = HashSet::new();
+        for (root, files) in &self.packs {
+            if !files.is_empty() && files.iter().all(|file| present.contains(file)) {
+                keys.push(digest_key(root.as_bytes()));
+                covered.extend(files);
+            }
+        }
+        let loose = hashes.iter().filter(|hash| !covered.contains(hash));
+        keys.into_iter()
+            .chain(loose.map(|hash| digest_key(hash.as_bytes())))
+            .take(MAX_REPORTED_KEYS)
+            .collect()
+    }
+
+    /// 全量快照。它取代此前的全部增量，因此 `covers_seq` 是最后一条增量的编号，
+    /// 本条消息不再另带增量。
+    fn snapshot(&mut self, held: &HashSet<u64>) -> Result<CacheReport, DigestError> {
+        let keys: Vec<u64> = held.iter().copied().collect();
+        let filter = BaselineFilter::build(&keys)?.encode();
+        self.generation += 1;
+        self.reported = held.clone();
+        let report = CacheReport {
+            incarnation: self.incarnation,
+            baseline: Some(BaselineDigest {
+                generation: self.generation,
+                covers_seq: self.seq,
+                filter_b64: base64::engine::general_purpose::STANDARD.encode(filter),
+            }),
+            ..CacheReport::default()
+        };
+        self.pending = Some(report.clone());
+        Ok(report)
     }
 
     fn diff(&mut self, held: &HashSet<u64>) -> CacheReport {
@@ -928,16 +1218,17 @@ impl CacheReporter {
         report
     }
 
-    fn acknowledged(&mut self) {
+    fn acknowledged(&mut self, need_baseline: bool) {
         self.pending = None;
+        self.want_baseline = need_baseline;
     }
 }
 
 /// `BLAKE3(nonce || 文件片段)`。文件不在、读不到或偏移越界都答“没有”，不编造。
 fn answer_custody(challenge: &CustodyChallenge, store: Option<&LocalStore>) -> CustodyResponse {
     let digest = || -> Option<String> {
-        let hash = pmev_cas::Hash::from_hex(&challenge.file_blake3).ok()?;
-        let nonce = hex::decode(&challenge.nonce).ok()?;
+        let hash = Hash::from_hex(&challenge.file_blake3).ok()?;
+        let nonce: [u8; 32] = hex::decode(&challenge.nonce).ok()?.try_into().ok()?;
         let object = store?.get(&hash)?;
         if challenge.byte_offset >= object.len() {
             return None;
@@ -945,10 +1236,10 @@ fn answer_custody(challenge: &CustodyChallenge, store: Option<&LocalStore>) -> C
         let mut file = object.open().ok()?;
         file.seek(SeekFrom::Start(challenge.byte_offset)).ok()?;
         let mut slice = Vec::new();
-        file.take(CUSTODY_SLICE_BYTES).read_to_end(&mut slice).ok()?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&nonce).update(&slice);
-        Some(hasher.finalize().to_hex().to_string())
+        file.take(CUSTODY_SLICE_BYTES)
+            .read_to_end(&mut slice)
+            .ok()?;
+        Some(custody_digest(&nonce, &slice).to_hex().to_string())
     };
     CustodyResponse {
         nonce: challenge.nonce.clone(),

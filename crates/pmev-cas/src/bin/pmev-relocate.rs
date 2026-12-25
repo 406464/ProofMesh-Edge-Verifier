@@ -33,8 +33,9 @@ fn parse_groups(input: &str) -> Result<Vec<Group>> {
         .enumerate()
         .map(|(index, line)| {
             let fields: Vec<&str> = line.split('\t').collect();
-            let valid =
-                fields.len() >= 4 && fields.len() % 2 == 0 && fields.len() <= 2 + 2 * MAX_PARTS;
+            let valid = fields.len() >= 4
+                && fields.len().is_multiple_of(2)
+                && fields.len() <= 2 + 2 * MAX_PARTS;
             if !valid || !matches!(fields[0], "olean" | "ir") {
                 return Err(format!("invalid input line {}", index + 1).into());
             }

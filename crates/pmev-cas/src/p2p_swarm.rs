@@ -10,6 +10,7 @@
 //! 协议 `pmev/cas/1`：每个双向流一次请求，内容为 32 字节根哈希加两个小端 u64（起、止偏移），
 //! 响应为 1 字节状态，成功时后接原始字节。
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
@@ -20,8 +21,8 @@ use std::time::Duration;
 
 use blake3::Hash;
 use iroh::endpoint::{
-    presets, Connection, Incoming, IncomingAddr, QuicTransportConfig, RecvStream, SendStream,
-    ServerConfig,
+    presets, ConnectError, ConnectingError, Connection, ConnectionError, Incoming, IncomingAddr,
+    QuicTransportConfig, RecvStream, SendStream, ServerConfig, TransportErrorCode,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
 use pmev_contract::edge_v2::{NatType, P2pStatus, MAX_P2P_PEERS};
@@ -79,6 +80,9 @@ const MIN_PEER_RATE: u64 = 128 * 1024;
 /// 预热期过后整体速率低于此值就改走 HTTPS。
 const MIN_SOURCE_RATE: u64 = 512 * 1024;
 const WARM_UP: Duration = Duration::from_secs(10);
+/// 对端都忙时的重问间隔与最长等待。
+const BUSY_RETRY: Duration = Duration::from_millis(250);
+const BUSY_PATIENCE: Duration = Duration::from_secs(10);
 const COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const POISON_BAN: Duration = Duration::from_secs(24 * 3600);
 const MAX_PENALTIES: usize = 1024;
@@ -409,8 +413,6 @@ impl Swarm {
         let inbound = endpoint
             .create_server_config_builder(vec![ALPN.to_vec()])
             .set_transport_config(inbound_transport())
-            .set_max_incoming(MAX_INBOUND)
-            .set_incoming_buffer_size(16 * 1024)
             .build();
         let shared = Arc::new(Shared {
             endpoint,
@@ -480,7 +482,10 @@ impl Swarm {
         let store = &self.shared.store;
         let known = lock(&self.shared.offered).clone();
         let mut offered = HashSet::new();
-        for signed in store.cached_manifests()? {
+        for root in store.cached_pack_roots() {
+            let Some(signed) = store.cached_manifest(&root) else {
+                continue;
+            };
             let Ok(manifest) = trust.open_manifest(&signed) else {
                 continue;
             };
@@ -721,7 +726,10 @@ async fn send_block(
 ) -> bool {
     // 只累计写不出去的时间，排队等限速的时间不算在对端头上。
     let mut patience = patience(block.len() as u64);
-    if !matches!(timeout(patience, send.write_all(&[STATUS_OK])).await, Ok(Ok(()))) {
+    if !matches!(
+        timeout(patience, send.write_all(&[STATUS_OK])).await,
+        Ok(Ok(()))
+    ) {
         return false;
     }
     for group in block.chunks(GROUP_LEN) {
@@ -771,7 +779,7 @@ struct Links {
     shared: Arc<Shared>,
     peers: Vec<Link>,
     failures: AtomicU32,
-    /// 已答复没有该对象的对端。
+    /// 已答复没有该对象或拒绝连接的对端。
     missing: Mutex<HashSet<(usize, Hash)>>,
 }
 
@@ -858,11 +866,26 @@ impl RangeSource for PeerSource {
             if waited > WARM_UP && (received as f64) < waited.as_secs_f64() * MIN_SOURCE_RATE as f64
             {
                 // 每个对端都勉强达标也可能整体太慢，本来源不再使用 P2P。
-                self.inner.failures.store(MAX_PEER_FAILURES, Ordering::Relaxed);
+                self.inner
+                    .failures
+                    .store(MAX_PEER_FAILURES, Ordering::Relaxed);
                 return Ok(());
             }
         }
     }
+}
+
+fn is_refusal(error: &ConnectError) -> bool {
+    let source = match error {
+        ConnectError::Connection { source, .. } => source,
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return false,
+    };
+    matches!(source, ConnectionError::ConnectionClosed(close)
+        if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
 }
 
 impl Links {
@@ -876,17 +899,27 @@ impl Links {
             && (0..self.peers.len()).any(|index| self.is_usable(index, root))
     }
 
-    /// 依次尝试各个对端，每个最多一次，优先选空闲的。
+    /// 依次尝试各个对端，优先选空闲的，同样空闲时按调用方给的顺序。全都忙时稍等再问，最多等 [`BUSY_PATIENCE`]。
     async fn fetch_block(&self, outboard: &Outboard, range: Range<u64>) -> Option<VerifiedRange> {
         let root = outboard.root();
+        let give_up = Instant::now() + BUSY_PATIENCE;
         let mut untried: Vec<usize> = (0..self.peers.len()).collect();
+        let mut busy = Vec::new();
         while self.failures.load(Ordering::Relaxed) < MAX_PEER_FAILURES {
             untried.retain(|index| self.is_usable(*index, &root));
-            let (position, index) = untried
+            let idlest = untried
                 .iter()
                 .copied()
                 .enumerate()
-                .max_by_key(|(_, index)| self.peers[*index].gate.available_permits())?;
+                .min_by_key(|(_, index)| Reverse(self.peers[*index].gate.available_permits()));
+            let Some((position, index)) = idlest else {
+                if busy.is_empty() || Instant::now() >= give_up {
+                    return None;
+                }
+                tokio::time::sleep(BUSY_RETRY).await;
+                untried.append(&mut busy);
+                continue;
+            };
             let peer = &self.peers[index];
             let _permit = peer.gate.acquire().await.ok()?;
             if !self.is_usable(index, &root) {
@@ -898,14 +931,16 @@ impl Links {
             match fetched.unwrap_or(Err(Failure::Broken)) {
                 Ok(block) => {
                     let len = block.data().len() as u64;
-                    self.shared.counters.downloaded.fetch_add(len, Ordering::Relaxed);
+                    let counters = &self.shared.counters;
+                    counters.downloaded.fetch_add(len, Ordering::Relaxed);
                     return Some(block);
                 }
-                Err(Failure::Busy) => {}
+                Err(Failure::Busy) => busy.push(index),
                 Err(Failure::Missing) => drop(lock(&self.missing).insert((index, root))),
                 Err(Failure::Broken) => self.punish(peer, COOLDOWN).await,
                 Err(Failure::Poisoned) => {
-                    self.shared.counters.poisoned.fetch_add(1, Ordering::Relaxed);
+                    let counters = &self.shared.counters;
+                    counters.poisoned.fetch_add(1, Ordering::Relaxed);
                     self.punish(peer, POISON_BAN).await;
                 }
             }
@@ -922,21 +957,27 @@ impl Links {
         }
     }
 
-    async fn connect(&self, peer: &Link) -> Option<Connection> {
+    async fn connect(&self, peer: &Link) -> Result<Connection, Failure> {
         let mut current = peer.connection.lock().await;
         if let Some(connection) = &*current {
             if connection.close_reason().is_none() {
-                return Some(connection.clone());
+                return Ok(connection.clone());
             }
         }
         // 等锁期间另一块可能刚连接失败，不必再等一次超时。
         if lock(&self.shared.penalties).is_active(&peer.addr.id) {
-            return None;
+            return Err(Failure::Broken);
         }
         let connecting = self.shared.endpoint.connect(peer.addr.clone(), ALPN);
-        let connection = timeout(CONNECT_TIMEOUT, connecting).await.ok()?.ok()?;
-        *current = Some(connection.clone());
-        Some(connection)
+        match timeout(CONNECT_TIMEOUT, connecting).await {
+            Ok(Ok(connection)) => {
+                *current = Some(connection.clone());
+                Ok(connection)
+            }
+            // 连接数已满或已关闭上传的节点会明确拒绝，这不是故障，本来源不再找它即可。
+            Ok(Err(error)) if is_refusal(&error) => Err(Failure::Missing),
+            _ => Err(Failure::Broken),
+        }
     }
 
     async fn request(
@@ -946,13 +987,15 @@ impl Links {
         range: Range<u64>,
     ) -> Result<VerifiedRange, Failure> {
         let broken = |_| Failure::Broken;
-        let connection = self.connect(peer).await.ok_or(Failure::Broken)?;
+        let connection = self.connect(peer).await?;
         let (mut send, mut recv) = connection.open_bi().await.map_err(broken)?;
         let mut request = Vec::with_capacity(REQUEST_LEN);
         request.extend_from_slice(outboard.root().as_bytes());
         request.extend_from_slice(&range.start.to_le_bytes());
         request.extend_from_slice(&range.end.to_le_bytes());
-        send.write_all(&request).await.map_err(|_| Failure::Broken)?;
+        send.write_all(&request)
+            .await
+            .map_err(|_| Failure::Broken)?;
         let _ = send.finish();
         let mut status = [0];
         let read = recv.read_exact(&mut status).await;
@@ -964,8 +1007,7 @@ impl Links {
             _ => return Err(Failure::Broken),
         }
         let mut block = VerifiedRange::empty(outboard.root(), range.start);
-        let mut verifier =
-            StreamVerifier::new(outboard, range).map_err(|_| Failure::Broken)?;
+        let mut verifier = StreamVerifier::new(outboard, range).map_err(|_| Failure::Broken)?;
         while let Some(bytes) = recv
             .read_chunk(GROUP_LEN)
             .await
@@ -990,6 +1032,7 @@ mod tests {
     use crate::packfile::{sign_manifest, BuiltPack, FileKind, ModuleLayout, BASE_WINDOW};
     use crate::r2_fetcher::tests::{config, pack_server, sample, serve, Server};
     use crate::r2_fetcher::{FetchConfig, FetchError, HttpFetcher};
+    use std::net::Ipv6Addr;
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
@@ -1088,6 +1131,14 @@ mod tests {
         Server::start(move |request| serve(&data, request))
     }
 
+    fn wait_until(done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     enum Then {
         Finish,
         Close,
@@ -1102,9 +1153,7 @@ mod tests {
     }
 
     impl Rogue {
-        fn start(
-            answer: impl Fn(Range<u64>) -> (Vec<u8>, Then) + Send + Sync + 'static,
-        ) -> Self {
+        fn start(answer: impl Fn(Range<u64>) -> (Vec<u8>, Then) + Send + Sync + 'static) -> Self {
             let runtime = Runtime::new().unwrap();
             let endpoint = runtime.block_on(bind_open());
             let addrs = endpoint.bound_sockets();
@@ -1116,7 +1165,9 @@ mod tests {
                 while let Some(incoming) = endpoint.accept().await {
                     let (answer, hits) = (answer.clone(), counter.clone());
                     tokio::spawn(async move {
-                        let connection = incoming.await.unwrap();
+                        let Ok(connection) = incoming.await else {
+                            return;
+                        };
                         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                             hits.fetch_add(1, Ordering::Relaxed);
                             let mut request = [0; REQUEST_LEN];
@@ -1181,7 +1232,12 @@ mod tests {
     }
 
     fn request(root: &Hash, start: u64, end: u64) -> Vec<u8> {
-        [&root.as_bytes()[..], &start.to_le_bytes(), &end.to_le_bytes()].concat()
+        [
+            &root.as_bytes()[..],
+            &start.to_le_bytes(),
+            &end.to_le_bytes(),
+        ]
+        .concat()
     }
 
     #[test]
@@ -1199,7 +1255,10 @@ mod tests {
         assert_eq!(limit(NatType::Cone, 20_000, u64::MAX), 500_000);
         assert_eq!(limit(NatType::Cone, 20_000, 400_000), 400_000);
         assert_eq!(limit(NatType::PublicV6, u32::MAX, u64::MAX), 2_000_000);
-        assert_eq!(limit(NatType::PublicV4, u32::MAX, DEFAULT_UPLOAD_CAP), 1_000_000);
+        assert_eq!(
+            limit(NatType::PublicV4, u32::MAX, DEFAULT_UPLOAD_CAP),
+            1_000_000
+        );
         assert_eq!(limit(NatType::PublicV4, u32::MAX, 0), 0);
         assert_eq!(limit(NatType::Symmetric, u32::MAX, u64::MAX), 0);
     }
@@ -1419,7 +1478,9 @@ mod tests {
         let node = Node::new(UploadPolicy::default());
         let http = node.fetcher(&[rogue.peer.clone(), honest.peer()]);
         let url = server.url("/p");
-        let pinned = http.fetch_object(&url, &pack.outboard, &node.store).unwrap();
+        let pinned = http
+            .fetch_object(&url, &pack.outboard, &node.store)
+            .unwrap();
         assert_eq!(std::fs::read(pinned.path()).unwrap(), pack.lcas);
         assert_eq!(server.ranges(), []);
     }
@@ -1429,10 +1490,18 @@ mod tests {
         let (data, outboard) = sample(GROUP_LEN * 6);
         type Answer = fn(Vec<u8>) -> (Vec<u8>, Then);
         let cases: [(&str, Answer); 7] = [
-            ("disconnect", |block| (ok(&block[..GROUP_LEN * 2 + 5]), Then::Close)),
-            ("truncated", |block| (ok(&block[..GROUP_LEN * 2]), Then::Finish)),
-            ("too long", |block| (ok(&[&block[..], b"x"].concat()), Then::Finish)),
-            ("claims to have it", |_| (vec![STATUS_NOT_FOUND], Then::Finish)),
+            ("disconnect", |block| {
+                (ok(&block[..GROUP_LEN * 2 + 5]), Then::Close)
+            }),
+            ("truncated", |block| {
+                (ok(&block[..GROUP_LEN * 2]), Then::Finish)
+            }),
+            ("too long", |block| {
+                (ok(&[&block[..], b"x"].concat()), Then::Finish)
+            }),
+            ("claims to have it", |_| {
+                (vec![STATUS_NOT_FOUND], Then::Finish)
+            }),
             ("always busy", |_| (vec![STATUS_BUSY], Then::Finish)),
             ("unknown status", |_| (vec![0xff], Then::Finish)),
             ("empty", |_| (Vec::new(), Then::Finish)),
@@ -1444,8 +1513,17 @@ mod tests {
             let node = Node::new(UploadPolicy::default());
             let http = node.fetcher(std::slice::from_ref(&rogue.peer));
             let pinned = http.fetch_object(&server.url("/p"), &outboard, &node.store);
-            assert_eq!(std::fs::read(pinned.unwrap().path()).unwrap(), data, "{name}");
-            assert_eq!(rogue.hits(), 1, "{name}");
+            assert_eq!(
+                std::fs::read(pinned.unwrap().path()).unwrap(),
+                data,
+                "{name}"
+            );
+            // 忙的对端会再问几次，其余只问一次。
+            let hits = rogue.hits();
+            assert!(
+                hits == 1 || (name == "always busy" && hits < 25),
+                "{name} {hits}"
+            );
             assert_eq!(server.ranges(), [0..G * 6], "{name}");
         }
     }
@@ -1505,9 +1583,7 @@ mod tests {
         let url = server.url("/p");
         std::thread::scope(|scope| {
             let job = scope.spawn(|| http.fetch_ranges(&url, &outboard, &[0..G]));
-            while silent.hits() == 0 {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_until(|| silent.hits() > 0);
             let cancelled_at = std::time::Instant::now();
             cancel.store(true, Ordering::Relaxed);
             assert!(matches!(job.join().unwrap(), Err(FetchError::Cancelled)));
@@ -1523,7 +1599,10 @@ mod tests {
         let root = pack.manifest.lcas_root;
         let node = Node::new(open_policy());
         node.add(pack);
-        let private = node.store.put_bytes(blake3::hash(b"secret"), b"secret").unwrap();
+        let private = node
+            .store
+            .put_bytes(blake3::hash(b"secret"), b"secret")
+            .unwrap();
         let client = bind_open().await;
         let connection = dial(&client, &node).await.unwrap();
         let get = |root: Hash, end| {
@@ -1664,9 +1743,7 @@ mod tests {
         let url = server.url("/p");
         std::thread::scope(|scope| {
             let job = scope.spawn(|| http.fetch_object(&url, &pack.outboard, &node.store));
-            while seed.swarm.stats().uploaded_bytes == 0 {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_until(|| seed.swarm.stats().uploaded_bytes > 0);
             seed.swarm.set_upload_policy(UploadPolicy {
                 max_bytes_per_sec: 0,
                 ..open_policy()
@@ -1688,6 +1765,8 @@ mod tests {
         source
             .stream(&pack.outboard, 0..G, &cancel, &mut |_| panic!("served"))
             .unwrap();
+        // 明确拒绝不算对端故障，换个来源仍可再试。
+        assert!(lock(&late.swarm.shared.penalties).0.is_empty());
     }
 
     #[test]
@@ -1708,7 +1787,8 @@ mod tests {
         let runtime = Runtime::new().unwrap();
         let (front, back) = runtime.block_on(async {
             let front = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
-            let back = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+            let local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+            let back = tokio::net::UdpSocket::bind(local).await.unwrap();
             back.connect(target).await.unwrap();
             (Arc::new(front), Arc::new(back))
         });
@@ -1744,7 +1824,10 @@ mod tests {
     #[test]
     fn added_latency_on_the_wire_slows_uploads_down() {
         let pack = big_pack(8 * MIB);
-        let seed = Node::seeding(&pack);
+        // 上传方只有 IPv6，下载方只有 IPv4，iroh 找不到绕过代理的直连路径。
+        let seed = Node::bound(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)), open_policy());
+        seed.add(&pack);
+        seed.swarm.refresh_shared(&trust()).unwrap();
         let delay = Arc::new(AtomicU64::new(0));
         let (proxy, _runtime) = delay_proxy(seed.swarm.local_addrs()[0], delay.clone());
         let peer = Peer::new(&seed.swarm.node_id(), &[proxy]).unwrap();
@@ -1771,5 +1854,49 @@ mod tests {
             println!("{before} -> {after} B/s in {elapsed:?}");
             assert!(after <= before / 2);
         });
+    }
+
+    /// 多节点压力测试：`PMEV_SWARM_NODES`（默认 100）个节点同时拉取同一个包，
+    /// `PMEV_SWARM_SEEDS`（默认 50）个节点已有该包，每个节点只认识其中 16 个。
+    #[test]
+    #[ignore = "starts 150 nodes and moves 1 GB over loopback"]
+    fn many_nodes_fetch_concurrently() {
+        let env = |name, default: usize| {
+            let value = std::env::var(name).ok();
+            value.map_or(default, |value| value.parse().unwrap())
+        };
+        let count = env("PMEV_SWARM_NODES", 100);
+        let seeds = env("PMEV_SWARM_SEEDS", 50);
+        let pack = big_pack(env("PMEV_SWARM_PACK_MIB", 10) * MIB);
+        let server = http_server(&pack.lcas);
+        let seeds: Vec<_> = (0..seeds).map(|_| Node::seeding(&pack)).collect();
+        let peers: Vec<_> = seeds.iter().map(Node::peer).collect();
+        // 单机上所有节点同一个 IP，按来源 IP 的限制要靠不同的回环地址绕开。
+        let nodes: Vec<_> = (0..count)
+            .map(|n| {
+                let addr = SocketAddr::from(([127, 0, 1, n as u8 + 1], 0));
+                Node::bound(addr, UploadPolicy::default())
+            })
+            .collect();
+        let url = server.url("/p");
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for (index, node) in nodes.iter().enumerate() {
+                let known: Vec<_> = (0..MAX_P2P_PEERS)
+                    .map(|step| peers[(index + step * 7) % peers.len()].clone())
+                    .collect();
+                let (url, pack) = (&url, &pack);
+                scope.spawn(move || {
+                    let http = node.fetcher(&known);
+                    let pinned = http.fetch_object(url, &pack.outboard, &node.store);
+                    assert_eq!(std::fs::read(pinned.unwrap().path()).unwrap(), pack.lcas);
+                });
+            }
+        });
+        let elapsed = started.elapsed().as_secs_f64();
+        let peer_bytes: u64 = nodes.iter().map(|n| n.swarm.stats().downloaded_bytes).sum();
+        let origin_bytes: u64 = server.ranges().iter().map(|r| r.end - r.start).sum();
+        println!("{count} nodes, {elapsed:.1} s, peers {peer_bytes} B, origin {origin_bytes} B");
+        assert_eq!(origin_bytes, 0);
     }
 }

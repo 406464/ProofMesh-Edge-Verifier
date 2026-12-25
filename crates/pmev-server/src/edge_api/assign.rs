@@ -1,5 +1,6 @@
 //! Turns a claimed job into the message a node executes.
 
+use super::{EDGE_ATTEMPT, EDGE_EPOCH};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use pmev_arbiter::guard_v2::{guard, GuardInput};
@@ -9,7 +10,7 @@ use pmev_contract::edge_v2::{
 };
 use pmev_contract::pm_v1::{FailureClass, LeanPayload, DRAFT_CAPABILITY};
 use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
-use pmev_store::{ClaimedJob, VerificationMode, WorkerProfile};
+use pmev_store::{ClaimedJob, WorkerProfile};
 use serde::Deserialize;
 
 /// Smallest cap the protocol can express.
@@ -78,8 +79,8 @@ pub fn assemble(
         lease: EdgeLease {
             lease_id: lease.lease_id.clone(),
             request_id: handle,
-            epoch: lease.epoch,
-            attempt: lease.attempt,
+            epoch: EDGE_EPOCH,
+            attempt: EDGE_ATTEMPT,
             expires_at_ms: lease.expires_at_ms,
         },
         execution_spec: ExecutionSpec {
@@ -92,10 +93,10 @@ pub fn assemble(
             fsize_cap_mb: MAX_FSIZE_CAP_MB,
             timeout_secs: job.schedule.timeout_secs,
             max_heartbeats: MAX_HEARTBEATS,
-            delivery_mode: match job.mode {
-                _ if draft => DeliveryMode::DraftDiagnostics,
-                VerificationMode::QuorumDas => DeliveryMode::QuorumReceipt,
-                _ => DeliveryMode::KproofUploadUnder16Mb,
+            delivery_mode: if draft {
+                DeliveryMode::DraftDiagnostics
+            } else {
+                DeliveryMode::KproofUploadUnder16Mb
             },
         },
         dependency_plan: DependencyPlan {

@@ -80,6 +80,8 @@ pub struct LineProcess {
     stderr: Arc<Mutex<Vec<u8>>>,
     system: System,
     pid: Pid,
+    /// Untrusted proofs this process was given, for engines that limit them.
+    pub proofs: u32,
 }
 
 impl LineProcess {
@@ -114,6 +116,7 @@ impl LineProcess {
             stderr: Arc::clone(&tail),
             system: System::new(),
             pid,
+            proofs: 0,
         };
         // Dropping `process` on failure kills the child, which ends the other thread.
         spawn_named("pmev-kernel-out", move || read_lines(stdout, &sender))
@@ -225,10 +228,6 @@ impl LineProcess {
                 process.memory()
             }
         })
-    }
-
-    pub fn id(&self) -> u32 {
-        self.pid.as_u32()
     }
 
     fn exited(&mut self) -> Fault {

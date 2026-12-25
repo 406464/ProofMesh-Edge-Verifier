@@ -23,13 +23,14 @@ use pmev_server::edge_api::{
 };
 use pmev_server::http_util::serve;
 use pmev_server::metrics::Metrics;
+use pmev_server::scheduling::fault_rate_exceeded;
 use pmev_server::now_ms;
 use pmev_store::{
-    JobSchedule, LeaseState, NewJob, Store, StoreError, StoreOptions, Verdict, WorkerReport,
+    JobSchedule, LeaseState, NewJob, ResourceDecision, Store, StoreError, StoreOptions, Verdict, WorkerReport,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +42,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
 
 const ENVIRONMENT: &str = "env-v1";
+const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const GOOD: &str = "theorem Demo.ok : True := trivial\n";
 const BOUNDARY: &str = "edge-test-boundary";
 
@@ -126,7 +128,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         p2p_peers: vec![],
     };
     let environment = EdgeEnvironment {
-        toolchain: "leanprover/lean4:v4.36.0".into(),
+        toolchain: TOOLCHAIN.into(),
         base_packs: vec![pack],
     };
     let mut edge = EdgeConfig {
@@ -137,6 +139,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         source_per_minute: 100_000,
         worker_per_minute: 100_000,
         max_connections: 64,
+        central_members: BTreeSet::new(),
         upload_timeouts: UploadTimeouts {
             idle: Duration::from_secs(2),
             total: Duration::from_secs(20),
@@ -148,7 +151,13 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     // The tasks of an earlier rig may take a moment to let go of the store.
     let end = Instant::now() + Duration::from_secs(10);
     let store = loop {
-        match Store::open(&dir.path().join("store"), StoreOptions::default()) {
+        // Members that faulted on a job get it back soon.
+        let options = StoreOptions {
+            retry_backoff_ms: 500,
+            max_transient_failures: 2,
+            ..StoreOptions::default()
+        };
+        match Store::open(&dir.path().join("store"), options) {
             Err(StoreError::AlreadyOpen) if Instant::now() < end => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -171,6 +180,8 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         shutdown: shutdown.clone(),
     })
     .unwrap();
+    // The order of `app::start`.
+    service.recover.await;
     for task in service.tasks {
         tokio::spawn(task);
     }
@@ -362,6 +373,28 @@ impl Node<'_> {
         let body = form(&submission(&self.worker_id, lease, result), files);
         self.send(PATH_SUBMIT_RESULT, &form_type(), body).await
     }
+
+    /// Announce a large certificate and bring one chunk of it, or only ask what is missing.
+    async fn chunk(
+        &self,
+        lease: &LeaseRef,
+        kproof: &KproofReport,
+        chunk: Option<(u32, &[u8])>,
+    ) -> Answer {
+        let request = KproofChunkRequest {
+            protocol_version: EDGE_PROTOCOL_VERSION,
+            worker_id: self.worker_id.clone(),
+            lease: lease.clone(),
+            kproof: kproof.clone(),
+            chunk: chunk.map(|(index, bytes)| ChunkRef {
+                index,
+                sha256: sha(bytes),
+            }),
+        };
+        let files: Vec<_> = chunk.iter().map(|(_, bytes)| (PART_CHUNK, *bytes)).collect();
+        let body = form(&request, &files);
+        self.send(PATH_KPROOF_CHUNK, &form_type(), body).await
+    }
 }
 
 fn lease_of(assignment: &ClaimAssignment) -> LeaseRef {
@@ -408,6 +441,7 @@ fn claim_request(worker_id: &str, wait_secs: u8, capability: &str) -> ClaimReque
         memory_tier: MemoryTier::T1_16G,
         free_ram_mb: 12_000,
         capabilities: [capability.to_owned()].into(),
+        toolchains: [TOOLCHAIN.to_owned()].into(),
     }
 }
 
@@ -446,8 +480,9 @@ fn form_type() -> String {
     format!("multipart/form-data; boundary={BOUNDARY}")
 }
 
-fn form(request: &SubmitResultRequest, files: &[(&str, &[u8])]) -> Vec<u8> {
-    let meta = request.encode().unwrap();
+fn form<T: EdgeMessage>(request: &T, files: &[(&str, &[u8])]) -> Vec<u8> {
+    // Without the checks of `encode`, which a hostile node would not make.
+    let meta = serde_json::to_vec(request).unwrap();
     let mut out = Vec::new();
     for (name, bytes) in std::iter::once((PART_META, &meta[..])).chain(files.iter().copied()) {
         out.extend_from_slice(
@@ -1024,11 +1059,13 @@ fn shape(answer: &Answer) -> (u16, Value) {
         let packed = &body["target_payload"]["assembled_lean_source_zst_b64"];
         let packed = STANDARD.decode(packed.as_str().unwrap()).unwrap();
         let source = zstd::bulk::decompress(&packed, 1 << 20).unwrap();
-        assert_eq!(source.len(), PROVEN.len());
-        for name in ["lease_id", "request_id", "epoch", "expires_at_ms"] {
+        assert!(String::from_utf8(source).unwrap().contains("Demo.ok"));
+        for name in ["lease_id", "request_id", "expires_at_ms"] {
             assert!(body["lease"][name].is_string() || body["lease"][name].is_u64());
             body["lease"][name] = json!(0);
         }
+        assert_eq!(body["lease"]["epoch"], 1);
+        assert_eq!(body["lease"]["attempt"], 1);
         body["target_payload"]["assembled_lean_source_zst_b64"] = json!(0);
     }
     if body.get("expires_at_ms").is_some() {
@@ -1063,20 +1100,30 @@ async fn a_canary_looks_like_any_other_job() {
         }
         assert!(!text.contains("canary"));
         let bad = uploaded(b"KPRF", b"KPRF", BlobEncoding::Identity);
+        // Too large for one request, so the whole path of large certificates as well.
+        let large = report_of(&large_kproof());
+        let first = vec![9; KPROOF_CHUNK_BYTES as usize];
         let answers = [
             claimed,
+            node.chunk(&lease, &large, None).await,
             node.renew(&lease).await,
             node.start(&lease).await,
             node.start(&lease).await,
             node.decline(&lease).await,
+            node.chunk(&lease, &large, None).await,
+            node.chunk(&lease, &large, Some((0, &first))).await,
+            node.submit(&lease, EdgeResult::KproofUploaded(large.clone()), &[])
+                .await,
             node.submit(&lease, bad, &[(PART_KPROOF, b"XXXX")]).await,
             node.submit(&lease, failed("error: no"), &[]).await,
             node.submit(&lease, failed("error: no"), &[]).await,
             node.submit(&lease, failed("other"), &[]).await,
             node.renew(&lease).await,
+            node.chunk(&lease, &large, None).await,
             node.heartbeat(true).await,
         ];
-        assert_eq!(answers[6].0, 200, "{:?}", code(&answers[6]));
+        assert_eq!(answers[7].0, 200, "{:?}", code(&answers[7]));
+        assert_eq!(answers[10].0, 200, "{:?}", code(&answers[10]));
         journeys.push(answers.iter().map(shape).collect::<Vec<_>>());
         rig.eventually("a verdict", |rig| rig.metrics.canaries_caught.get() == 1)
             .await;
@@ -1152,7 +1199,9 @@ async fn declining_does_not_get_rid_of_a_canary() {
     let first = lease_of(&node.claim().await);
     let (canary, is_canary) = rig.behind(&first);
     assert!(is_canary);
-    assert_eq!(node.decline(&first).await.0, 204);
+    let mut busy = decline_request(&node.worker_id, &first);
+    busy.reason = DeclineReason::HostBusy;
+    assert_eq!(node.json(PATH_DECLINE, &busy).await.0, 204);
     // Like a real job, it does not come back at once.
     let next = lease_of(&node.claim().await);
     assert!(!rig.behind(&next).1);
@@ -1200,6 +1249,398 @@ async fn a_running_job_survives_a_restart_of_the_listener() {
     let node = new.node(1).await;
     assert_eq!(node.renew(&lease).await.0, 200);
     assert_eq!(node.submit(&lease, failed("error: no"), &[]).await.0, 200);
+}
+
+// ------------------------------------------------------ large certificates
+
+/// Three chunks with different contents.
+fn large_kproof() -> Vec<u8> {
+    let mut bytes = kproof(20 << 20);
+    for (n, block) in bytes[16..].chunks_mut(1 << 16).enumerate() {
+        block.fill(n as u8);
+    }
+    bytes
+}
+
+fn report_of(plain: &[u8]) -> KproofReport {
+    match uploaded(plain, plain, BlobEncoding::Identity) {
+        EdgeResult::KproofUploaded(report) => report,
+        _ => unreachable!(),
+    }
+}
+
+fn piece(plain: &[u8], index: u32) -> Option<(u32, &[u8])> {
+    let chunk = plain.chunks(KPROOF_CHUNK_BYTES as usize).nth(index as usize);
+    Some((index, chunk.unwrap()))
+}
+
+fn missing(answer: &Answer) -> Vec<u32> {
+    assert_eq!(answer.0, 200, "{:?}", code(answer));
+    KproofChunkResponse::decode(&answer.1).unwrap().missing
+}
+
+fn chunk_directories(rig: &Rig) -> usize {
+    let dir = rig.dir.path().join("edge").join("chunks");
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+#[tokio::test]
+async fn a_large_certificate_arrives_in_any_order_and_across_a_restart() {
+    let plain = large_kproof();
+    let report = report_of(&plain);
+    let result = EdgeResult::KproofUploaded(report.clone());
+    let old = rig().await;
+    let node = old.node(1).await;
+    old.enqueue("r1");
+    let lease = node.begin().await;
+    assert_eq!(missing(&node.chunk(&lease, &report, None).await), [0, 1, 2]);
+    let put = node.chunk(&lease, &report, piece(&plain, 2)).await;
+    assert_eq!(missing(&put), [0, 1]);
+    for _ in 0..2 {
+        let put = node.chunk(&lease, &report, piece(&plain, 0)).await;
+        assert_eq!(missing(&put), [1]);
+    }
+    let early = node.submit(&lease, result.clone(), &[]).await;
+    refused(&early, 409, "incomplete_upload");
+
+    let dir = old.dir.clone();
+    drop(old);
+    let new = rig_in(dir, EdgeHooks::default(), |_| {}).await;
+    let node = new.node(1).await;
+    assert_eq!(missing(&node.chunk(&lease, &report, None).await), [1]);
+    let put = node.chunk(&lease, &report, piece(&plain, 1)).await;
+    assert_eq!(missing(&put), [0u32; 0]);
+    let first = node.submit(&lease, result.clone(), &[]).await;
+    assert_eq!(first.0, 200, "{:?}", code(&first));
+    let answer = SubmitResultResponse::decode(&first.1).unwrap();
+    assert_eq!(answer.disposition, SubmitDisposition::VerifyingCentral);
+    let mut kept = Vec::new();
+    std::io::Read::read_to_end(&mut new.vault.read(&sha(&plain)).unwrap(), &mut kept).unwrap();
+    assert!(kept == plain);
+    assert_eq!((chunk_directories(&new), new.staged()), (0, 0));
+    assert_eq!(node.submit(&lease, result, &[]).await, first);
+    let late = node.chunk(&lease, &report, piece(&plain, 1)).await;
+    refused(&late, 409, "stale_lease");
+}
+
+#[tokio::test]
+async fn bad_chunks_are_refused_and_wrong_ones_start_over() {
+    let rig = rig().await;
+    let (node, other) = (rig.node(1).await, rig.node(2).await);
+    rig.enqueue("r1");
+    let lease = lease_of(&node.claim().await);
+    let plain = large_kproof();
+    let report = report_of(&plain);
+    refused(&node.chunk(&lease, &report, None).await, 409, "not_started");
+    assert_eq!(node.start(&lease).await.0, 200);
+    let stranger = other.chunk(&lease, &report, piece(&plain, 0)).await;
+    refused(&stranger, 409, "stale_lease");
+
+    // The limit of all certificates, and one byte more.
+    let sized = |size: u64| KproofReport {
+        kproof_size_bytes: size,
+        encoded_size_bytes: size,
+        ..report.clone()
+    };
+    let largest = node.chunk(&lease, &sized(256 << 20), None).await;
+    assert_eq!(missing(&largest).len(), 32);
+    let larger = sized((256 << 20) + 1);
+    let answer = node.chunk(&lease, &larger, None).await;
+    refused(&answer, 413, "payload_too_large");
+    let answer = node
+        .submit(&lease, EdgeResult::KproofUploaded(larger), &[])
+        .await;
+    refused(&answer, 413, "payload_too_large");
+    // Small ones belong into the result itself.
+    let answer = node.chunk(&lease, &sized(1 << 20), None).await;
+    refused(&answer, 400, "invalid_request");
+
+    // Another announcement replaces the first. Chunks of a wrong length or beyond the end.
+    let short = &plain[..1000];
+    let full = &plain[..KPROOF_CHUNK_BYTES as usize];
+    for (wrong, status, error) in [
+        ((0, short), 400, "invalid_request"),
+        ((2, full), 413, "payload_too_large"),
+        ((3, short), 400, "invalid_request"),
+        ((3, full), 400, "invalid_request"),
+    ] {
+        let answer = node.chunk(&lease, &report, Some(wrong)).await;
+        refused(&answer, status, error);
+    }
+    // A digest that does not fit the bytes.
+    let request = KproofChunkRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: node.worker_id.clone(),
+        lease: lease.clone(),
+        kproof: report.clone(),
+        chunk: Some(ChunkRef {
+            index: 2,
+            sha256: sha(b"other"),
+        }),
+    };
+    let body = form(&request, &[(PART_CHUNK, piece(&plain, 2).unwrap().1)]);
+    let answer = node.send(PATH_KPROOF_CHUNK, &form_type(), body).await;
+    refused(&answer, 400, "invalid_request");
+    assert_eq!(missing(&node.chunk(&lease, &report, None).await), [0, 1, 2]);
+
+    // Every chunk is what it claims to be, but together they are something else.
+    let mut altered = plain.clone();
+    altered[KPROOF_CHUNK_BYTES as usize + 5] ^= 1;
+    for index in 0..3 {
+        node.chunk(&lease, &report, piece(&altered, index)).await;
+    }
+    let result = EdgeResult::KproofUploaded(report.clone());
+    let answer = node.submit(&lease, result.clone(), &[]).await;
+    refused(&answer, 400, "invalid_request");
+    assert_eq!(rig.staged(), 0);
+    assert!(rig.vault.read(&report.kproof_sha256).is_err());
+    assert_eq!(rig.state("r1"), InternalJobState::Leased);
+    assert_eq!(missing(&node.chunk(&lease, &report, None).await), [0, 1, 2]);
+    for index in 0..3 {
+        node.chunk(&lease, &report, piece(&plain, index)).await;
+    }
+    assert_eq!(node.submit(&lease, result, &[]).await.0, 200);
+}
+
+// ------------------------------------------------- toolchains and trouble
+
+#[tokio::test]
+async fn jobs_go_only_to_nodes_with_their_toolchain() {
+    let nodes = |count| format!("pmev_toolchain_nodes{{toolchain=\"{TOOLCHAIN}\"}} {count}\n");
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let mut request = claim_request(&node.worker_id, 1, "lean4:l1");
+    request.toolchains = ["leanprover/lean4:v4.37.0".to_owned()].into();
+    assert_eq!(node.json(PATH_CLAIM, &request).await.0, 204);
+    // Jobs wait for a toolchain no node has, and that can be seen.
+    assert!(rig.rendered().contains(&nodes(0)), "{}", rig.rendered());
+    request.toolchains.insert(TOOLCHAIN.to_owned());
+    assert_eq!(node.json(PATH_CLAIM, &request).await.0, 200);
+    assert!(rig.rendered().contains(&nodes(1)), "{}", rig.rendered());
+}
+
+fn payload_files(rig: &Rig) -> Vec<PathBuf> {
+    let dir = rig.dir.path().join("store").join("blobs").join("payloads");
+    let files = std::fs::read_dir(dir).unwrap();
+    files.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// Make opening the file fail although it is there. Returns how to undo it.
+#[cfg(windows)]
+fn obstruct(path: &std::path::Path) -> impl FnOnce() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    let lock = options.read(true).share_mode(0).open(path).unwrap();
+    move || drop(lock)
+}
+
+#[cfg(unix)]
+fn obstruct(path: &std::path::Path) -> impl FnOnce() {
+    let (path, aside) = (path.to_owned(), path.with_extension("aside"));
+    std::fs::rename(&path, &aside).unwrap();
+    // The store does not follow links.
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    move || std::fs::rename(&aside, &path).unwrap()
+}
+
+#[tokio::test]
+async fn a_disk_error_costs_a_job_nothing() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let files = payload_files(&rig);
+    let [file] = &files[..] else {
+        panic!("{files:?}")
+    };
+    let undo = obstruct(file);
+    let answer = node.claim_for(1, "lean4:l1").await;
+    assert_eq!(answer.0, 503, "{:?}", code(&answer));
+    rig.until("r1", InternalJobState::Queued).await;
+    assert!(rig.store.job_status("L1", "r1").unwrap().unwrap().view.signed.is_none());
+    undo();
+    // After the pause the same node gets it, and no attempt was counted.
+    let assignment = node.claim().await;
+    let lease = lease_of(&assignment);
+    assert_eq!(rig.behind(&lease).0, "r1");
+    let real = rig.store.find_lease(&lease.lease_id).unwrap().unwrap().lease;
+    assert_eq!(real.attempt, 1);
+    let history = rig.store.lease_history("L1", "r1").unwrap();
+    assert!(history.iter().any(|record| record.state == LeaseState::Declined));
+    // The node sees nothing of the earlier leases.
+    assert!(real.epoch > 1);
+    assert_eq!((lease.epoch, lease.attempt), (1, 1));
+}
+
+#[tokio::test]
+async fn a_job_that_stays_unreadable_is_isolated_and_not_ended() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let undo = obstruct(&payload_files(&rig)[0]);
+    for _ in 0..2 {
+        assert_eq!(node.claim_for(10, "lean4:l1").await.0, 503);
+    }
+    rig.eventually("isolation", |rig| rig.store.isolated_count().unwrap() == 1)
+        .await;
+    undo();
+    // Longer than the pause: the job is out of dispatch, not merely resting.
+    assert_eq!(node.claim_for(7, "lean4:l1").await.0, 204);
+    assert_eq!(rig.state("r1"), InternalJobState::Queued);
+    assert!(rig.store.job_status("L1", "r1").unwrap().unwrap().view.signed.is_none());
+    assert!(rig.store.release_isolated("L1", "r1", now_ms()).unwrap());
+    let lease = lease_of(&node.claim().await);
+    let real = rig.store.find_lease(&lease.lease_id).unwrap().unwrap().lease;
+    assert_eq!((real.request_id.as_str(), real.attempt), ("r1", 1));
+}
+
+#[tokio::test]
+async fn frequent_faults_pause_formal_work_but_not_for_the_center() {
+    let faults = |count| {
+        format!("pmev_members_without_formal_jobs{{reason=\"faults\"}} {count}\n")
+    };
+    let central = |c: &mut EdgeConfig| c.central_members = ["member-2".to_owned()].into();
+    let rig = rig_with(EdgeHooks::default(), central).await;
+    let (node, center) = (rig.node(1).await, rig.node(2).await);
+    for (who, member, limited) in [(&node, "member-1", true), (&center, "member-2", false)] {
+        let mut runs = 0;
+        loop {
+            let recent = rig.store.member_faults(member, 0).unwrap();
+            assert_eq!((recent.runs, recent.faults), (runs, runs));
+            if fault_rate_exceeded(recent.runs, recent.faults) {
+                break;
+            }
+            // A pause that comes early shows up here as a missing job.
+            rig.enqueue(&format!("{member}-{runs}"));
+            let lease = who.begin().await;
+            let fault = EdgeResult::InfraFault(InfraFaultReport {
+                failure_class: FailureClass::Environment,
+                detail: None,
+            });
+            assert_eq!(who.submit(&lease, fault, &[]).await.0, 200);
+            runs += 1;
+        }
+        assert!(runs > 1);
+        let fresh = format!("{member}-fresh");
+        rig.enqueue(&fresh);
+        let expected = if limited { 204 } else { 200 };
+        let answer = who.claim_for(1, "lean4:l1").await;
+        assert_eq!(answer.0, expected, "{member}");
+        assert!(rig.rendered().contains(&faults(1)), "{}", rig.rendered());
+    }
+}
+
+#[tokio::test]
+async fn only_configured_members_count_as_the_center() {
+    let central = |c: &mut EdgeConfig| c.central_members = ["member-2".to_owned()].into();
+    let rig = rig_with(EdgeHooks::default(), central).await;
+    assert!(rig.rendered().contains("pmev_central_members 1\n"));
+    common::register(&rig.store, "seed");
+    let job = NewJob {
+        lane_id: "L1".into(),
+        payload: lean_payload("r1", "lean4:l1", GOOD),
+        request_envelope: None,
+        schedule: JobSchedule::default(),
+    };
+    rig.store.enqueue(job, now_ms()).unwrap();
+    let claimed = common::run_job(&rig.store, "L1", "lean4:l1", "seed");
+    let report = WorkerReport::OomExceededTier {
+        detail: "out of memory".into(),
+        next: ResourceDecision::Retry {
+            min_tier: MemoryTier::T1_16G,
+            trusted_only: true,
+        },
+        exclude_member: true,
+        state: "{}".into(),
+    };
+    common::submit(&rig.store, &claimed, report);
+    // Both have the same role at the Host.
+    let (node, center) = (rig.node(1).await, rig.node(2).await);
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    let lease = lease_of(&center.claim().await);
+    assert_eq!(rig.behind(&lease).0, "r1");
+}
+
+#[tokio::test]
+async fn a_damaged_payload_ends_its_job() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    std::fs::write(&payload_files(&rig)[0], b"not what was stored").unwrap();
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    rig.eventually("a receipt", |rig| {
+        rig.store.job_status("L1", "r1").unwrap().unwrap().view.signed.is_some()
+    })
+    .await;
+    let view = rig.store.job_status("L1", "r1").unwrap().unwrap().view;
+    let receipt: Value = serde_json::from_str(&view.signed.unwrap().payload).unwrap();
+    assert_eq!(receipt["outcome"], "infra_fault");
+    assert_eq!(receipt["detail"], "payload_unusable");
+}
+
+#[tokio::test]
+async fn verdicts_left_unsigned_are_signed_before_anything_else() {
+    let dir = Arc::new(TempDir::new().unwrap());
+    {
+        let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+        for worker in ["one", "two"] {
+            common::register(&store, worker);
+        }
+        let job = NewJob {
+            lane_id: "L1".into(),
+            payload: lean_payload("r1", "lean4:l1", GOOD),
+            request_envelope: None,
+            schedule: JobSchedule::default(),
+        };
+        store.enqueue(job, now_ms()).unwrap();
+        for worker in ["one", "two"] {
+            let claimed = common::run_job(&store, "L1", "lean4:l1", worker);
+            let report = WorkerReport::Failed {
+                detail: "error: no".into(),
+                confirmations: 2,
+            };
+            common::submit(&store, &claimed, report);
+        }
+        assert_eq!(
+            store.job("L1", "r1").unwrap().unwrap().state,
+            InternalJobState::VerifyingCentral
+        );
+    }
+    // The process ended before it signed. No request and no timer is needed now.
+    let rig = rig_in(dir, EdgeHooks::default(), |_| {}).await;
+    assert_eq!(rig.state("r1"), InternalJobState::Completed);
+}
+
+#[tokio::test]
+async fn repeated_invalid_certificates_pause_formal_work() {
+    let limited = |count| {
+        format!("pmev_members_without_formal_jobs{{reason=\"invalid_certificates\"}} {count}\n")
+    };
+    let rig = rig().await;
+    let (node, other) = (rig.node(1).await, rig.node(2).await);
+    for n in 0..4 {
+        rig.enqueue(&format!("r{n}"));
+    }
+    let plain = kproof(100);
+    for _ in 0..3 {
+        let lease = node.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        let answer = node.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+        assert_eq!(answer.0, 200, "{:?}", code(&answer));
+        let real = rig.store.find_lease(&lease.lease_id).unwrap().unwrap().lease;
+        rig.store
+            .reject_evidence(&real.lease_ref(), &node.worker_id, "forged", now_ms())
+            .unwrap();
+    }
+    assert!(rig.rendered().contains(&limited(0)));
+    // A fourth job waits, but not for this member.
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    assert!(rig.rendered().contains(&limited(1)), "{}", rig.rendered());
+    assert_eq!(other.claim_for(5, "lean4:l1").await.0, 200);
+    // Drafts prove nothing and stay available.
+    let draft = lean_payload("draft", DRAFT_CAPABILITY, GOOD);
+    rig.enqueue_as(draft, JobSchedule::default());
+    assert_eq!(node.claim_for(5, DRAFT_CAPABILITY).await.0, 200);
 }
 
 #[tokio::test]
@@ -1296,6 +1737,53 @@ async fn faults_and_memory_limits_go_back_to_the_queue() {
     assert_eq!(disposition(&answer), SubmitDisposition::Escalated);
     // The job now needs a larger node.
     assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+}
+
+#[tokio::test]
+async fn a_job_that_was_tried_before_works_like_a_new_one() {
+    let rig = rig().await;
+    let (one, two) = (rig.node(1).await, rig.node(2).await);
+    rig.enqueue("r1");
+    let lease = one.begin().await;
+    let fault = EdgeResult::InfraFault(InfraFaultReport {
+        failure_class: FailureClass::Environment,
+        detail: Some("disk full".into()),
+    });
+    assert_eq!(one.submit(&lease, fault, &[]).await.0, 200);
+    let real = |lease: &LeaseRef| rig.store.find_lease(&lease.lease_id).unwrap().unwrap().lease;
+
+    let lease = lease_of(&two.claim().await);
+    assert_eq!((lease.epoch, lease.attempt), (1, 1));
+    let held = real(&lease);
+    assert!(held.attempt > 1 && held.epoch > 1, "{held:?}");
+    // The real numbers are no secret worth accepting.
+    for (epoch, attempt) in [(held.epoch, 1), (1, held.attempt), (held.epoch, held.attempt)] {
+        let wrong = LeaseRef {
+            epoch,
+            attempt,
+            ..lease.clone()
+        };
+        refused(&two.start(&wrong).await, 409, "stale_lease");
+        refused(&two.renew(&wrong).await, 409, "stale_lease");
+        refused(&two.decline(&wrong).await, 409, "stale_lease");
+        let answer = two.submit(&wrong, failed("error: no"), &[]).await;
+        refused(&answer, 409, "stale_lease");
+    }
+    let mut busy = decline_request(&two.worker_id, &lease);
+    busy.reason = DeclineReason::HostBusy;
+    assert_eq!(two.json(PATH_DECLINE, &busy).await.0, 204);
+
+    let three = rig.node(3).await;
+    let lease = lease_of(&three.claim().await);
+    assert!(real(&lease).attempt > 1);
+    assert_eq!(three.renew(&lease).await.0, 200);
+    assert_eq!(three.start(&lease).await.0, 200);
+    assert_eq!(three.renew(&lease).await.0, 200);
+    let plain = kproof(100);
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    let answer = three.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    assert_eq!(rig.state("r1"), InternalJobState::VerifyingCentral);
 }
 
 #[tokio::test]

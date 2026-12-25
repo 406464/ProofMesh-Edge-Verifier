@@ -4,6 +4,7 @@
 mod client;
 mod config;
 mod host;
+mod kproof_exporter;
 mod lean_engine;
 mod loop_runner;
 mod self_updater;
@@ -24,8 +25,9 @@ use pmev_contract::tier::MemoryTier;
 use pmev_sandbox::limits::{GIB, MIB};
 
 use client::EdgeClient;
-use config::{Config, Dirs, Token, TOKEN_ENV};
+use config::{Config, Dirs, KproofExport, Token, TOKEN_ENV};
 use host::{Sandbox, SandboxRunner, SystemHost};
+use kproof_exporter::ExportTool;
 use lean_engine::{EngineConfig, LeanEngine, Toolchain};
 use loop_runner::{Runner, Settings};
 use self_updater::{ActivityGate, Check, Startup, UpdateError, Updater, UpdaterConfig};
@@ -183,12 +185,12 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
 
     let store = open_store(dirs, config)?;
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
-    let engine = LeanEngine::new(
+    let mut engine = LeanEngine::new(
         EngineConfig {
             toolchains,
             store,
             jobs_root: jobs_root(dirs),
-            fetcher: HttpFetcher::new(FetchConfig::default()),
+            fetcher: HttpFetcher::new(fetch_config(&client)),
             trust: match &config.pack_trust_root {
                 Some(root) => Some(lean_engine::trust_store(root).map_err(|e| e.to_string())?),
                 None => {
@@ -200,11 +202,18 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
             home: dirs.config.ancestors().nth(2).map(Path::to_owned),
         },
         sandbox,
-        // 导出器接入之前只声明草稿能力。
-        None,
     )
     .map_err(|error| format!("job directory: {error}"))?;
     let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
+    match &config.kproof_export {
+        Some(_) if idle => {}
+        Some(export) => {
+            if let Err(error) = enable_export(&mut engine, export) {
+                log!("certificate export is unusable, accepting drafts only: {error}");
+            }
+        }
+        None => log!("no kproof_export: accepting drafts only"),
+    }
     let regressed = idle && probation && could_work_before(&dirs.state.join("status.json"));
     if let (true, Some(updater)) = (regressed, &updater) {
         // 旧版能干活而新版不能时，首次心跳会误确认新版，所以在此之前换回去。
@@ -230,13 +239,20 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
         ..Settings::default()
     };
     let gate = ActivityGate::new(&dirs.state).map_err(|error| error.to_string())?;
-    let runner = Runner::new(client, &engine, &probe, profile(config)?, settings, &SHUTDOWN)
-        .with_gate(gate)
-        .with_on_online(|| {
-            if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
-                log!("cannot confirm the new version: {error}");
-            }
-        });
+    let runner = Runner::new(
+        client,
+        &engine,
+        &probe,
+        profile(config)?,
+        settings,
+        &SHUTDOWN,
+    )
+    .with_gate(gate)
+    .with_on_online(|| {
+        if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
+            log!("cannot confirm the new version: {error}");
+        }
+    });
     std::thread::scope(|scope| {
         let installed = updater.as_ref().map(|updater| {
             let every = Duration::from_secs(u64::from(config.update_interval_hours) * 3600);
@@ -252,6 +268,15 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     });
     log!("stopped");
     Ok(())
+}
+
+/// 中心本身是本机明文 HTTP 服务时，才允许从回环地址用 HTTP 取包（此时取包也不走代理）。
+/// 其他地址始终要求 HTTPS，重定向的每一跳也一样。
+fn fetch_config(client: &EdgeClient) -> FetchConfig {
+    FetchConfig {
+        allow_loopback_http: client.is_plain_loopback(),
+        ..FetchConfig::default()
+    }
 }
 
 /// 上一个在线版本是否声明过能力。读不出就当作没有，按正常流程确认新版。
@@ -334,6 +359,12 @@ fn ready_toolchains(
         }
     }
     (sandbox, ready)
+}
+
+fn enable_export(engine: &mut LeanEngine, export: &KproofExport) -> Outcome {
+    let tool = ExportTool::locate(&export.program, &export.sha256, &export.lean_version)?;
+    host::allow_toolchain(tool.dir()).map_err(|error| error.to_string())?;
+    engine.enable_export(Box::new(tool))
 }
 
 struct NoSandbox;
@@ -476,10 +507,11 @@ fn upgrade(dirs: &Dirs, config: &Config) -> Outcome {
 
 fn cache_clean(dirs: &Dirs, config: &Config) -> Outcome {
     let capacity = u64::from(config.cache_max_gb) * GIB;
-    let store = LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
-        StoreError::Locked => "stop the running worker first".to_owned(),
-        error => format!("cache: {error}"),
-    })?;
+    let store =
+        LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
+            StoreError::Locked => "stop the running worker first".to_owned(),
+            error => format!("cache: {error}"),
+        })?;
     let before = store.usage().used;
     let after = store.shrink_to(0);
     println!("已释放 {} MiB", before.saturating_sub(after) / MIB);
@@ -497,7 +529,11 @@ fn benchmark(dirs: &Dirs, config: &Config) -> Outcome {
     }
     let names: BTreeSet<&String> = toolchains.keys().collect();
     for name in names {
-        let report = toolchains[name].benchmark(&*sandbox, &dirs.cache.join("probe"), lean_threads(config))?;
+        let report = toolchains[name].benchmark(
+            &*sandbox,
+            &dirs.cache.join("probe"),
+            lean_threads(config),
+        )?;
         println!(
             "{name}：{:.1} 秒，峰值内存 {} MiB",
             report.wall_time.as_secs_f64(),
@@ -513,6 +549,40 @@ mod tests {
 
     fn args(list: &[&str]) -> Result<(String, Option<PathBuf>), String> {
         parse_args(list.iter().map(|arg| (*arg).to_owned()).collect())
+    }
+
+    #[test]
+    fn plain_http_packs_need_a_plain_loopback_server() {
+        let token = Token::parse("pmt_unit_test_token").unwrap();
+        for (server, expected) in [
+            ("http://127.0.0.1:8792", true),
+            ("HTTP://[::1]:1/prefix", true),
+            ("https://127.0.0.1:8792", false),
+            ("https://edge.example.org", false),
+        ] {
+            let client = EdgeClient::new(server, &token).unwrap();
+            assert_eq!(
+                fetch_config(&client).allow_loopback_http,
+                expected,
+                "{server}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_node_that_could_work_counts_as_regressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("status.json");
+        assert!(!could_work_before(&file));
+        for (text, expected) in [
+            (r#"{"capabilities":["lean4:l1-draft"]}"#, true),
+            (r#"{"capabilities":[]}"#, false),
+            (r#"{"capabilities":"x"}"#, false),
+            ("{", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(could_work_before(&file), expected, "{text}");
+        }
     }
 
     #[test]

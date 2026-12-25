@@ -1,7 +1,7 @@
 use crate::common::*;
 use pmev_contract::{
     edge_v2::TrustState,
-    pm_v1::{InternalJobState, JobState, Outcome},
+    pm_v1::{JobState, Outcome},
     tier::MemoryTier,
 };
 use pmev_store::*;
@@ -88,116 +88,6 @@ fn quarantine_persists_and_is_reported_until_acknowledged() {
     assert_eq!(f.store.due_quarantine_reports(T0 + 9, 10).unwrap(), []);
     assert!(f.store.release_quarantine("a").unwrap());
     assert_eq!(f.store.touch_worker("a", T0 + 9), Ok(TrustState::Probation));
-}
-
-#[test]
-fn quorum_needs_equal_votes_from_different_members_and_networks() {
-    let f = Fixture::new();
-    f.enqueue("r");
-    let one = f.run("a", T0);
-    assert_eq!(
-        f.submit(&one, vote("x", "a"), T0),
-        Ok(SubmitOutcome::AwaitingQuorum { votes: 1 })
-    );
-    let view = f.store.job_status(LANE, "r").unwrap().unwrap().view;
-    assert_eq!((view.state, view.attempts), (JobState::Leased, 1));
-    assert_eq!(f.try_claim("a", T0), None);
-    let mut neighbour = filter("b");
-    neighbour.ip_prefix_16 = "net-a".into();
-    assert_eq!(f.store.claim(neighbour, T0), Ok(None));
-
-    let two = f.run("b", T0);
-    assert_eq!(
-        f.submit(&two, vote("y", "b"), T0),
-        Ok(SubmitOutcome::AwaitingQuorum { votes: 2 })
-    );
-    let three = f.run("c", T0);
-    assert!(matches!(
-        f.submit(&three, kproof(), T0),
-        Err(StoreError::VerdictNotPermitted(_))
-    ));
-    assert_eq!(
-        f.submit(&three, vote("x", "c"), T0),
-        Ok(SubmitOutcome::QuorumReached)
-    );
-    assert_eq!((three.attempt, f.attempts("r")), (1, 1));
-    f.settle(&three, Outcome::Passed, None, T0).unwrap();
-    f.store
-        .job_status(LANE, "r")
-        .unwrap()
-        .unwrap()
-        .view
-        .validate()
-        .unwrap();
-    assert_eq!(f.store.quorum_votes(LANE, "r").unwrap().len(), 3);
-}
-
-#[test]
-fn votes_of_a_quarantined_worker_do_not_count() {
-    let f = Fixture::new();
-    f.enqueue("r");
-    let one = f.run("a", T0);
-    f.submit(&one, vote("x", "a"), T0).unwrap();
-    let two = f.run("b", T0);
-    assert_eq!(
-        f.submit(&two, vote("x", "b"), T0),
-        Ok(SubmitOutcome::QuorumReached)
-    );
-    quarantine(&f, "a");
-    assert!(matches!(
-        f.settle(&two, Outcome::Passed, None, T0),
-        Err(StoreError::VerdictNotPermitted(_))
-    ));
-}
-
-#[test]
-fn a_split_vote_is_reported() {
-    let f = Fixture::new();
-    f.enqueue("r");
-    for (worker, result) in [("a", "x"), ("b", "y")] {
-        let lease = f.run(worker, T0);
-        f.submit(&lease, vote(result, worker), T0).unwrap();
-    }
-    let last = f.run("c", T0);
-    assert_eq!(
-        f.submit(&last, vote("z", "c"), T0),
-        Ok(SubmitOutcome::QuorumSplit)
-    );
-    let state = f.store.job(LANE, "r").unwrap().unwrap().state;
-    assert_eq!(state, InternalJobState::VerifyingCentral);
-    assert!(matches!(
-        f.settle(&last, Outcome::Passed, None, T0),
-        Err(StoreError::VerdictNotPermitted(_))
-    ));
-}
-
-#[test]
-fn spot_audits_stay_in_range_and_resolve_once() {
-    let f = Fixture::new();
-    f.enqueue("r");
-    let lease = f.run("a", T0);
-    f.submit(&lease, vote("x", "a"), T0).unwrap();
-    let audit = |id: &str, byte_offset, byte_len| NewSpotAudit {
-        audit_id: id.into(),
-        lease_id: lease.lease_id.clone(),
-        byte_offset,
-        byte_len,
-        deadline_ms: T0 + 10,
-    };
-    for (offset, len) in [(0, 0), (0, 1_001), (1_000, 1), (u64::MAX, 1), (1, u64::MAX)] {
-        let result = f.store.open_spot_audit(audit("bad", offset, len), T0);
-        assert!(
-            matches!(result, Err(StoreError::Invalid(_))),
-            "{offset} {len}"
-        );
-    }
-    f.store.open_spot_audit(audit("s1", 0, 1_000), T0).unwrap();
-    assert_eq!(f.store.pending_spot_audits(Some("b"), 10).unwrap(), []);
-    assert_eq!(f.store.pending_spot_audits(None, 10).unwrap().len(), 1);
-    assert!(f.store.resolve_spot_audit("s1", false, T0).unwrap());
-    assert!(!f.store.resolve_spot_audit("s1", true, T0).unwrap());
-    let worker = f.store.worker("a").unwrap().unwrap();
-    assert_eq!((worker.spot_audit_passed, worker.spot_audit_failed), (0, 1));
 }
 
 #[test]

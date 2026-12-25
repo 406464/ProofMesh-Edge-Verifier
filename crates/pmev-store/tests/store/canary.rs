@@ -2,6 +2,7 @@ use crate::common::*;
 use pmev_contract::{
     edge_v2::TrustState,
     pm_v1::{FailureClass, InternalJobState, JobState, Outcome},
+    tier::MemoryTier,
 };
 use pmev_store::*;
 use std::sync::{
@@ -105,7 +106,7 @@ fn canaries_look_like_real_jobs_to_the_worker_and_do_not_exist_for_the_host() {
     // The same report gets the same answer.
     let answer = f.submit(&real, kproof(), T0).unwrap();
     assert_eq!(f.submit(&fake, kproof(), T0), Ok(answer));
-    let pending = f.store.pending_verifications(10).unwrap();
+    let pending = f.store.pending_verifications(None, 10).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].lease.lease_id, real.lease_id);
 }
@@ -268,7 +269,7 @@ fn a_canary_its_worker_cannot_run_is_withdrawn() {
     let f = Fixture::new();
     give(&f, "c", "a");
     let lease = run(&f, "c", "a", T0);
-    f.submit(&lease, oom(), T0).unwrap();
+    f.submit(&lease, oom(Some(MemoryTier::T2_32G)), T0).unwrap();
     assert_eq!(outstanding(&f, "a"), None);
     assert_eq!(f.store.reported_canaries(10).unwrap(), []);
     assert_eq!(claim(&f, "c", "a", T0 + 10 * TTL), None);
@@ -329,7 +330,7 @@ fn a_conviction_takes_everything_unverified_from_the_worker() {
     let running = f.run("a", T0);
     let lease = run(&f, "c", "a", T0);
     f.submit(&lease, kproof(), T0).unwrap();
-    assert_eq!(f.store.pending_verifications(10).unwrap().len(), 1);
+    assert_eq!(f.store.pending_verifications(None, 10).unwrap().len(), 1);
 
     assert_eq!(convict(&f, "c", "a"), Ok(true));
     assert_eq!(convict(&f, "c", "a"), Ok(false), "counted once");
@@ -341,7 +342,7 @@ fn a_conviction_takes_everything_unverified_from_the_worker() {
     assert_eq!(due.len(), 1);
 
     // Both real jobs are back, and neither lost an attempt.
-    assert_eq!(f.store.pending_verifications(10).unwrap(), []);
+    assert_eq!(f.store.pending_verifications(None, 10).unwrap(), []);
     for (id, old) in [("submitted", &submitted), ("running", &running)] {
         let view = f.store.job_status(LANE, id).unwrap().unwrap().view;
         assert_eq!((view.state, view.attempts), (JobState::Queued, 0), "{id}");
@@ -496,7 +497,7 @@ fn origins_are_passed_real_jobs_with_a_payload() {
     let mut last = job("faulty", FORMAL);
     last.schedule.max_attempts = 1;
     f.store.enqueue(last, T0).unwrap();
-    let lease = f.run("b", T0 + 2);
+    let lease = f.run_trusted("b", T0 + 2);
     f.submit(&lease, fault(), T0 + 2).unwrap();
     let class = Some(FailureClass::Environment);
     f.settle(&lease, Outcome::InfraFault, class, T0 + 2)

@@ -1655,6 +1655,121 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn kept_pack_serves_later_installs_without_requests() {
+        let fixture = Fixture::new();
+        let (server, pack) = pack_server(&fixture);
+        let trust = fixture.trust();
+        let toolchain = &fixture.pack.manifest.toolchain;
+        let root = fixture.pack.manifest.lcas_root;
+        let len = fixture.pack.manifest.lcas_len;
+        let names: Vec<_> = fixture.modules.iter().map(|m| m.name.as_str()).collect();
+        let keeping = HttpFetcher::new(FetchConfig {
+            keep_packs: true,
+            ..config()
+        });
+        let install = |http: &HttpFetcher, names: &[&str], store: &LocalStore| {
+            let result = http.install_pack(&pack, toolchain, names, &trust, store);
+            assert_eq!(result.unwrap().len(), names.len());
+        };
+
+        // 需要的部分不到一半时不取整包。
+        let (_dir, small) = store();
+        install(&keeping, &names[3..], &small);
+        assert!(!small.contains(&root));
+        // 空间不宽裕时照常安装，但不留整包。
+        let dir = tempfile::tempdir().unwrap();
+        let tight = LocalStore::open(dir.path().join("cas"), len * 2).unwrap();
+        let before = server.ranges().len();
+        let _ = keeping.install_pack(&pack, toolchain, &names[..3], &trust, &tight);
+        assert!(!tight.contains(&root));
+        assert!(server.ranges()[before..]
+            .iter()
+            .all(|range| *range != (0..len)));
+
+        let (_dir, store) = store();
+        let before = server.ranges().len();
+        install(&keeping, &names[..3], &store);
+        assert_eq!(server.ranges()[before..], [0..len]);
+        // 之后的模块直接从本地整包取，不论是否仍要求保留。
+        install(&fetcher(), &names[3..], &store);
+        assert_eq!(server.ranges().len(), before + 1);
+
+        // 本地整包损坏时弃用它并改走网络。
+        let (_dir, store) = self::store();
+        let path = store.put_bytes(root, &fixture.pack.lcas).unwrap().path();
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        let mut bytes = fixture.pack.lcas.clone();
+        bytes.iter_mut().for_each(|byte| *byte ^= 1);
+        std::fs::write(&path, bytes).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let before = server.ranges().len();
+        install(&fetcher(), &names[3..], &store);
+        assert_eq!(server.ranges().len(), before + 1);
+        assert!(!store.contains(&root));
+    }
+
+    /// 从给定对象交出若干组的来源。
+    struct Scripted {
+        data: Vec<u8>,
+        outboard: Outboard,
+        offsets: Vec<u64>,
+    }
+
+    impl RangeSource for Scripted {
+        fn stream(
+            &self,
+            _: &Outboard,
+            _: Range<u64>,
+            _: &AtomicBool,
+            sink: &mut dyn FnMut(VerifiedGroup<'_>) -> io::Result<()>,
+        ) -> io::Result<()> {
+            for offset in &self.offsets {
+                let start = *offset as usize;
+                let group = &self.data[start..start + GROUP_LEN];
+                // 忽略 sink 的错误，验证调用方不依赖实现自觉停下。
+                let _ = sink(self.outboard.verify_group(*offset, group).unwrap());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn extra_source_cannot_reorder_substitute_or_overrun() {
+        let (data, outboard) = sample(GROUP_LEN * 4);
+        let other: Vec<u8> = data.iter().map(|byte| !byte).collect();
+        let foreign = Outboard::create(&other).unwrap();
+        let cases = [
+            // (来源用别的对象, 交出的组, HTTPS 应补的起点)
+            (false, vec![], Some(0)),
+            (false, vec![0, G], Some(G * 2)),
+            (false, vec![G, 0, G * 3], Some(G)),
+            (false, vec![0, 0, G, G * 2, G * 3], None),
+            (true, vec![0, G], Some(0)),
+        ];
+        for (swap, offsets, resume) in cases {
+            let body = data.clone();
+            let server = Server::start(move |request| serve(&body, request));
+            let source = Scripted {
+                data: if swap { other.clone() } else { data.clone() },
+                outboard: if swap {
+                    foreign.clone()
+                } else {
+                    outboard.clone()
+                },
+                offsets,
+            };
+            let http = fetcher().with_source(Arc::new(source));
+            // 只要前三组，来源多给的第四组必须丢弃。
+            let ranges = http.fetch_ranges(&server.url("/p"), &outboard, &[0..G * 3]);
+            assert_eq!(ranges.unwrap()[0].data(), &data[..GROUP_LEN * 3]);
+            let expected: Vec<_> = resume.map(|start| start..G * 3).into_iter().collect();
+            assert_eq!(server.ranges(), expected);
+        }
+    }
+
+    #[test]
     fn full_store_is_reported_as_such() {
         let fixture = Fixture::new();
         let (_server, pack) = pack_server(&fixture);

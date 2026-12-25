@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
-//! Repository checks. Run with `cargo run -p xtask -- check-layers [Cargo.toml]`.
+//! Repository checks: `cargo run -p xtask -- check-layers [Cargo.toml]`.
+//! Release signing: `cargo run -p xtask -- release <command>`, see `deploy/release/README.md`.
 
 mod layers;
+mod release;
 
 use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|command| command == "release").is_some() {
+        return release::main(args.collect());
+    }
     match (args.next().as_deref(), args.next(), args.next()) {
         (Some("check-layers"), manifest, None) => {
             let manifest = manifest.map_or_else(

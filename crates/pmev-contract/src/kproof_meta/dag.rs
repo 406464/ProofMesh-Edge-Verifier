@@ -45,14 +45,31 @@ pub enum Level {
 pub enum Expr<'a> {
     BVar(u32),
     Sort(u32),
-    Const { name: u32, levels: Vec<u32> },
+    Const {
+        name: u32,
+        levels: Vec<u32>,
+    },
     App(u32, u32),
-    Lam { ty: u32, body: u32 },
-    Forall { ty: u32, body: u32 },
-    Let { ty: u32, value: u32, body: u32 },
+    Lam {
+        ty: u32,
+        body: u32,
+    },
+    Forall {
+        ty: u32,
+        body: u32,
+    },
+    Let {
+        ty: u32,
+        value: u32,
+        body: u32,
+    },
     Nat(&'a [u8]),
     Str(&'a str),
-    Proj { name: u32, index: u32, structure: u32 },
+    Proj {
+        name: u32,
+        index: u32,
+        structure: u32,
+    },
 }
 
 impl Expr<'_> {
@@ -674,7 +691,11 @@ impl Digests<'_, '_> {
                     numbers(&[(*k).into(), (*is_unsafe).into()]),
                 ]);
                 for rule in rules {
-                    parts.extend([self.name(rule.ctor), numbers(&[rule.fields]), exprs[&rule.rhs]]);
+                    parts.extend([
+                        self.name(rule.ctor),
+                        numbers(&[rule.fields]),
+                        exprs[&rule.rhs],
+                    ]);
                 }
                 46
             }

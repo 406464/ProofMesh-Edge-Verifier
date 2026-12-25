@@ -13,6 +13,7 @@ use std::fmt;
 
 use pmev_contract::pm_v1::{FailureClass, Outcome};
 use pmev_contract::tier::MemoryTier;
+use serde::{Deserialize, Serialize};
 
 /// Believed untrusted reports per member and window.
 pub const REPORT_QUOTA: usize = 6;
@@ -96,7 +97,7 @@ pub enum TerminalCause {
     Runaway,
     /// No time left for another run.
     DeadlineExceeded,
-    /// Even trusted nodes returned reports that contradict themselves.
+    /// Even a trusted node sent a report that contradicts itself.
     Unverifiable,
 }
 
@@ -144,7 +145,8 @@ pub enum Decision {
 }
 
 /// The one report an untrusted member may file on a job.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reporter {
     worker_id: String,
     member_id: String,
@@ -154,36 +156,45 @@ struct Reporter {
     believed: bool,
 }
 
-/// Limits fixed when the job is queued.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Limits fixed when the job first ran. Waiting for that first run costs nothing, see
+/// decision D29.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EscalationPolicy {
     /// Zero for glue checks, which must answer within the Host's 20 s wait.
     pub max_escalations: u8,
-    /// Absolute end of the total budget, below the Host's node lease (1800 s by default).
+    /// Absolute end of the total budget, counted from the first start.
     pub deadline_ms: u64,
-    /// Shortest run worth starting. A job with less time left finishes immediately.
+    /// Shortest run worth starting. With less time left the job ends as soon as enough
+    /// nodes have reported it.
     pub min_run_ms: u64,
 }
 
+/// Run budgets, counted from the first start. Jobs should be queued with the same value,
+/// so that one nobody can take any more ends as well.
+pub const LEAF_BUDGET_MS: u64 = 1_500_000;
+pub const GLUE_BUDGET_MS: u64 = 18_000;
+
 impl EscalationPolicy {
-    pub fn leaf(queued_at_ms: u64) -> Self {
+    pub fn leaf(first_start_ms: u64) -> Self {
         Self {
             max_escalations: 3,
-            deadline_ms: queued_at_ms.saturating_add(1_500_000),
+            deadline_ms: first_start_ms.saturating_add(LEAF_BUDGET_MS),
             min_run_ms: 60_000,
         }
     }
 
-    pub fn glue(queued_at_ms: u64) -> Self {
+    pub fn glue(first_start_ms: u64) -> Self {
         Self {
             max_escalations: 0,
-            deadline_ms: queued_at_ms.saturating_add(18_000),
+            deadline_ms: first_start_ms.saturating_add(GLUE_BUDGET_MS),
             min_run_ms: 2_000,
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EscalationState {
     policy: EscalationPolicy,
     min_tier: MemoryTier,
@@ -207,6 +218,22 @@ impl EscalationState {
         }
     }
 
+    pub fn restrict_to_trusted(&mut self) {
+        self.trusted_only = true;
+    }
+
+    /// For the store, which returns it unchanged after a restart. It stays small: only a
+    /// few members can report before trusted nodes take over.
+    pub fn to_json(&self) -> String {
+        // A plain struct with string keys always serializes.
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// `None` for anything [`EscalationState::to_json`] did not write.
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
     pub fn min_tier(&self) -> MemoryTier {
         self.min_tier
     }
@@ -224,17 +251,19 @@ impl EscalationState {
         self.reporters.iter().map(|r| r.member_id.clone()).collect()
     }
 
-    /// Ends a queued job once too little time is left, for example because no T4 node is
-    /// online. Call it periodically and before each lease.
-    pub fn check_deadline(&self, attempt: u32, now_ms: u64) -> Option<Terminal> {
-        (now_ms.saturating_add(self.policy.min_run_ms) > self.policy.deadline_ms)
-            .then(|| self.terminal(TerminalCause::DeadlineExceeded, attempt))
+    /// Whether too little time is left for another run.
+    fn out_of_time(&self, now_ms: u64) -> bool {
+        now_ms.saturating_add(self.policy.min_run_ms) > self.policy.deadline_ms
     }
 
+    /// `central` says whether a machine of the center can take the job. Then its result
+    /// decides. Otherwise two members have to agree before the job ends; one alone only
+    /// sends it back to the queue, see decision D33.
     pub fn observe(
         &mut self,
         budget: &mut ReportBudget,
         report: &ResourceReport<'_>,
+        central: bool,
         now_ms: u64,
     ) -> Decision {
         if report.worker_tier < self.min_tier {
@@ -245,17 +274,11 @@ impl EscalationState {
             && self
                 .reporters
                 .iter()
-                .any(|r| r.member_id == report.member_id);
+                .any(|r| r.member_id.eq_ignore_ascii_case(report.member_id));
         let believed = report.consistent()
             && !repeated
             && (report.trusted || budget.spend(report.member_id, now_ms));
         let runaway = report.runaway();
-        let confirmed = believed
-            && (report.trusted
-                || self
-                    .reporters
-                    .iter()
-                    .any(|r| r.believed && r.runaway == runaway && r.tier == report.worker_tier));
         if !repeated && !report.trusted {
             self.reporters.push(Reporter {
                 worker_id: report.worker_id.to_owned(),
@@ -271,18 +294,27 @@ impl EscalationState {
             .worker_tier
             .next()
             .filter(|_| self.escalations < self.policy.max_escalations);
+        // Tiers matter only while a larger one could still help.
+        let one_tier = !runaway && self.policy.max_escalations > 0;
+        let agree = |same_tier: bool| {
+            let same = |r: &&Reporter| {
+                r.believed && r.runaway == runaway && (!same_tier || r.tier == report.worker_tier)
+            };
+            report.trusted || (!central && self.reporters.iter().filter(same).count() >= 2)
+        };
+        let (confirmed, may_give_up) = (agree(one_tier), agree(false));
         let mut escalated = false;
         let cause = if !believed {
             if report.trusted && self.trusted_only {
                 Some(TerminalCause::Unverifiable)
             } else {
                 self.unconfirmed = self.unconfirmed.saturating_add(1);
-                self.trusted_only |= report.trusted || self.unconfirmed >= MAX_UNCONFIRMED;
+                self.trusted_only |= central && self.unconfirmed >= MAX_UNCONFIRMED;
                 None
             }
         } else if runaway {
             // The limits are the same on every tier, so a larger machine does not help.
-            self.trusted_only = true;
+            self.trusted_only |= central;
             confirmed.then_some(TerminalCause::Runaway)
         } else if let Some(next) = next_tier {
             self.min_tier = next;
@@ -290,7 +322,7 @@ impl EscalationState {
             escalated = true;
             None
         } else {
-            self.trusted_only = true;
+            self.trusted_only |= central;
             confirmed.then_some(if report.worker_tier.next().is_none() {
                 TerminalCause::TopTier
             } else {
@@ -300,8 +332,9 @@ impl EscalationState {
         if let Some(cause) = cause {
             return Decision::Finish(self.terminal(cause, report.attempt));
         }
-        if let Some(terminal) = self.check_deadline(report.attempt, now_ms) {
-            return Decision::Finish(terminal);
+        if may_give_up && self.out_of_time(now_ms) {
+            let cause = TerminalCause::DeadlineExceeded;
+            return Decision::Finish(self.terminal(cause, report.attempt));
         }
         Decision::Retry {
             attempt: report.attempt,
@@ -426,62 +459,97 @@ mod tests {
     fn climbs_every_tier_without_spending_attempts_then_ends() {
         let (mut s, mut b) = (leaf(T1), ReportBudget::new());
         assert_eq!(
-            s.observe(&mut b, &oom("a", T1, false), 0),
+            s.observe(&mut b, &oom("a", T1, false), true, 0),
             retry(T2, false, true)
         );
         assert_eq!(
-            s.observe(&mut b, &oom("b", T2, false), 0),
+            s.observe(&mut b, &oom("b", T2, false), true, 0),
             retry(T3, false, true)
         );
         assert_eq!(
-            s.observe(&mut b, &oom("c", T3, false), 0),
+            s.observe(&mut b, &oom("c", T3, false), true, 0),
             retry(T4, false, true)
         );
         assert_eq!(s.escalations(), 3);
         assert_eq!(s.excluded_members(), ["a", "b", "c"]);
         // One untrusted T4 report is not enough; a trusted one is.
         assert_eq!(
-            s.observe(&mut b, &oom("d", T4, false), 0),
+            s.observe(&mut b, &oom("d", T4, false), true, 0),
             retry(T4, true, false)
         );
-        let end = s.observe(&mut b, &oom("center", T4, true), 0);
+        let end = s.observe(&mut b, &oom("center", T4, true), true, 0);
         assert_eq!(cause(end), Some(TerminalCause::TopTier));
         assert_eq!(Terminal::OUTCOME, Outcome::InfraFault);
         assert_eq!(Terminal::FAILURE_CLASS, FailureClass::ResourceLimit);
     }
 
     #[test]
+    fn saved_state_goes_on_exactly_where_it_stopped() {
+        let (mut s, mut b) = (leaf(T3), ReportBudget::new());
+        s.observe(&mut b, &oom("a", T3, false), true, 0);
+        s.observe(&mut b, &oom("b", T4, false), true, 0);
+        let text = s.to_json();
+        let mut restored = EscalationState::from_json(&text).unwrap();
+        assert_eq!(restored, s);
+        assert_eq!(restored.excluded_members(), ["a", "b"]);
+        assert!(restored.trusted_only());
+        // The first T4 report still counts, so the second member settles it.
+        let end = restored.observe(&mut b, &oom("c", T4, false), false, 0);
+        assert_eq!(cause(end), Some(TerminalCause::TopTier));
+        for bad in [
+            String::new(),
+            "{}".into(),
+            text.replacen('{', "{\"x\":1,", 1),
+            text.replace("\"min_tier\":4", "\"min_tier\":9"),
+        ] {
+            assert_ne!(bad, text);
+            assert_eq!(EscalationState::from_json(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn second_independent_member_confirms_the_top_tier() {
         let (mut s, mut b) = (leaf(T4), ReportBudget::new());
-        s.observe(&mut b, &oom("a", T4, false), 0);
+        s.observe(&mut b, &oom("a", T4, false), false, 0);
         // The same member on another machine confirms nothing.
         let mut again = oom("a", T4, false);
         again.worker_id = "a2";
-        assert_eq!(cause(s.observe(&mut b, &again, 0)), None);
+        assert_eq!(cause(s.observe(&mut b, &again, false, 0)), None);
         assert_eq!(
-            cause(s.observe(&mut b, &oom("b", T4, false), 0)),
+            cause(s.observe(&mut b, &oom("b", T4, false), false, 0)),
             Some(TerminalCause::TopTier)
         );
+        // While the center can take the job, its result decides.
+        let mut s = leaf(T4);
+        for member in ["a", "b", "c"] {
+            let decision = s.observe(&mut b, &oom(member, T4, false), true, 0);
+            assert_eq!(decision, retry(T4, true, false));
+        }
+        let end = s.observe(&mut b, &oom("center", T4, true), true, 0);
+        assert_eq!(cause(end), Some(TerminalCause::TopTier));
     }
 
     #[test]
     fn escalates_past_the_tier_that_actually_failed() {
         let (mut s, mut b) = (leaf(T1), ReportBudget::new());
         assert_eq!(
-            s.observe(&mut b, &oom("a", T3, false), 0),
+            s.observe(&mut b, &oom("a", T3, false), true, 0),
             retry(T4, false, true)
         );
         assert_eq!(s.escalations(), 1);
-        assert_eq!(s.observe(&mut b, &oom("b", T1, false), 0), Decision::Stale);
+        assert_eq!(
+            s.observe(&mut b, &oom("b", T1, false), true, 0),
+            Decision::Stale
+        );
         assert_eq!(s.min_tier(), T4);
     }
 
     #[test]
     fn one_member_moves_a_job_at_most_one_tier() {
         let (mut s, mut b) = (leaf(T1), ReportBudget::new());
-        s.observe(&mut b, &oom("evil", T1, false), 0);
+        s.observe(&mut b, &oom("evil", T1, false), true, 0);
         for _ in 0..5 {
-            s.observe(&mut b, &oom("evil", T2, false), 0);
+            s.observe(&mut b, &oom("evil", T2, false), true, 0);
         }
         assert_eq!((s.min_tier(), s.escalations()), (T2, 1));
         assert!(s.trusted_only());
@@ -492,14 +560,17 @@ mod tests {
         let mut b = ReportBudget::new();
         let mut raised = |now| {
             let mut s = EscalationState::new(EscalationPolicy::leaf(now), T1, 0);
-            s.observe(&mut b, &oom("evil", T1, false), now) == retry(T2, false, true)
+            s.observe(&mut b, &oom("evil", T1, false), true, now) == retry(T2, false, true)
         };
         assert_eq!((0..50).filter(|_| raised(0)).count(), REPORT_QUOTA);
         assert!(!raised(REPORT_WINDOW_MS - 1));
         assert!(raised(REPORT_WINDOW_MS));
         // Another member and a trusted node are unaffected.
         for r in [oom("good", T1, false), oom("evil", T1, true)] {
-            assert_eq!(leaf(T1).observe(&mut b, &r, 0), retry(T2, false, true));
+            assert_eq!(
+                leaf(T1).observe(&mut b, &r, true, 0),
+                retry(T2, false, true)
+            );
         }
     }
 
@@ -524,7 +595,7 @@ mod tests {
                 limit_bytes,
                 ..oom("a", T1, false)
             };
-            let decision = leaf(T1).observe(&mut ReportBudget::new(), &report, 0);
+            let decision = leaf(T1).observe(&mut ReportBudget::new(), &report, true, 0);
             assert_eq!(decision, retry(T1, false, false), "{evidence:?}");
         }
         let report = ResourceReport {
@@ -532,7 +603,7 @@ mod tests {
             peak_bytes: 4 * GIB,
             ..oom("a", T1, false)
         };
-        let decision = leaf(T1).observe(&mut ReportBudget::new(), &report, 0);
+        let decision = leaf(T1).observe(&mut ReportBudget::new(), &report, true, 0);
         assert_eq!(decision, retry(T2, false, true));
     }
 
@@ -544,19 +615,19 @@ mod tests {
             ..oom(member, T1, trusted)
         };
         assert_eq!(
-            s.observe(&mut b, &bad("a", false), 0),
+            s.observe(&mut b, &bad("a", false), true, 0),
             retry(T1, false, false)
         );
         assert_eq!(
-            s.observe(&mut b, &bad("b", false), 0),
+            s.observe(&mut b, &bad("b", false), true, 0),
             retry(T1, false, false)
         );
         assert_eq!(
-            s.observe(&mut b, &bad("c", false), 0),
+            s.observe(&mut b, &bad("c", false), true, 0),
             retry(T1, true, false)
         );
         assert_eq!(
-            cause(s.observe(&mut b, &bad("center", true), 0)),
+            cause(s.observe(&mut b, &bad("center", true), true, 0)),
             Some(TerminalCause::Unverifiable)
         );
     }
@@ -577,11 +648,11 @@ mod tests {
                 ..oom(member, T1, trusted)
             };
             assert_eq!(
-                s.observe(&mut b, &report("a", false), 0),
+                s.observe(&mut b, &report("a", false), true, 0),
                 retry(T1, true, false)
             );
             assert_eq!(
-                cause(s.observe(&mut b, &report("center", true), 0)),
+                cause(s.observe(&mut b, &report("center", true), true, 0)),
                 Some(TerminalCause::Runaway)
             );
         }
@@ -592,32 +663,84 @@ mod tests {
         let mut s = EscalationState::new(EscalationPolicy::glue(0), T1, 0);
         let mut b = ReportBudget::new();
         assert_eq!(
-            s.observe(&mut b, &oom("a", T1, false), 1_000),
+            s.observe(&mut b, &oom("a", T1, false), true, 1_000),
             retry(T1, true, false)
         );
         assert_eq!(
-            cause(s.observe(&mut b, &oom("center", T1, true), 2_000)),
+            cause(s.observe(&mut b, &oom("center", T1, true), true, 2_000)),
             Some(TerminalCause::EscalationNotAllowed)
         );
         assert_eq!(s.escalations(), 0);
     }
 
     #[test]
+    fn without_central_nodes_a_second_member_decides_and_no_job_is_reserved() {
+        let mut b = ReportBudget::new();
+        let policy = EscalationPolicy::leaf(0);
+        let mut s = EscalationState::new(policy, T4, 0);
+        let first = s.observe(&mut b, &oom("a", T4, false), false, 0);
+        assert_eq!(first, retry(T4, false, false));
+        let end = s.observe(&mut b, &oom("b", T4, false), false, 0);
+        assert_eq!(cause(end), Some(TerminalCause::TopTier));
+
+        // Runaway growth and glue checks fail alike on every tier.
+        let runaway = |member, tier| ResourceReport {
+            evidence: ResourceEvidence::RssSlope {
+                bytes_per_second: 3 * GIB,
+            },
+            ..oom(member, tier, false)
+        };
+        let mut s = EscalationState::new(policy, T1, 0);
+        let first = s.observe(&mut b, &runaway("a", T1), false, 0);
+        assert_eq!(first, retry(T1, false, false));
+        let end = s.observe(&mut b, &runaway("b", T3), false, 0);
+        assert_eq!(cause(end), Some(TerminalCause::Runaway));
+        let mut s = EscalationState::new(EscalationPolicy::glue(0), T1, 0);
+        let first = s.observe(&mut b, &oom("a", T1, false), false, 0);
+        assert_eq!(first, retry(T1, false, false));
+        let end = s.observe(&mut b, &oom("b", T2, false), false, 0);
+        assert_eq!(cause(end), Some(TerminalCause::EscalationNotAllowed));
+
+        // However many members send reports that do not add up, the job stays open.
+        let bad = |member| ResourceReport {
+            peak_bytes: 0,
+            ..oom(member, T1, false)
+        };
+        let mut s = EscalationState::new(policy, T1, 0);
+        for member in ["a", "a", "a", "b", "c", "d"] {
+            let decision = s.observe(&mut b, &bad(member), false, 0);
+            assert_eq!(decision, retry(T1, false, false));
+        }
+        // A lower tier's report does not confirm one on the largest.
+        let mut s = EscalationState::new(policy, T3, 0);
+        s.observe(&mut b, &oom("d", T3, false), false, 0);
+        let decision = s.observe(&mut b, &oom("e", T4, false), false, 0);
+        assert_eq!(decision, retry(T4, false, false));
+    }
+
+    #[test]
     fn the_time_budget_ends_the_chain() {
         let policy = EscalationPolicy::leaf(1_000);
         let last_start = policy.deadline_ms - policy.min_run_ms;
-        let s = EscalationState::new(policy, T1, 0);
-        assert_eq!(s.check_deadline(2, last_start), None);
-        assert!(s.check_deadline(2, last_start + 1).is_some());
-        assert!(s.check_deadline(2, u64::MAX).is_some());
         let mut b = ReportBudget::new();
-        let report = oom("a", T1, false);
+        let central = oom("center", T1, true);
+        let new = || EscalationState::new(policy, T1, 0);
         assert_eq!(
-            s.clone().observe(&mut b, &report, last_start),
+            new().observe(&mut b, &central, true, last_start),
             retry(T2, false, true)
         );
         assert_eq!(
-            cause(s.clone().observe(&mut b, &report, last_start + 1)),
+            cause(new().observe(&mut b, &central, true, last_start + 1)),
+            Some(TerminalCause::DeadlineExceeded)
+        );
+        // One member alone cannot end the job, however late it reports.
+        let mut s = new();
+        assert_eq!(
+            s.observe(&mut b, &oom("a", T1, false), false, u64::MAX),
+            retry(T2, false, true)
+        );
+        assert_eq!(
+            cause(s.observe(&mut b, &oom("b", T2, false), false, u64::MAX)),
             Some(TerminalCause::DeadlineExceeded)
         );
     }
@@ -625,7 +748,7 @@ mod tests {
     #[test]
     fn only_a_clear_trusted_run_contradicts_a_report() {
         let (mut s, mut b) = (leaf(T1), ReportBudget::new());
-        s.observe(&mut b, &oom("a", T1, false), 0);
+        s.observe(&mut b, &oom("a", T1, false), true, 0);
         assert!(s.contradicted_by(false, GIB).is_empty());
         assert!(s.contradicted_by(true, 4 * GIB + 1).is_empty());
         assert!(s.contradicted_by(true, 0).is_empty());

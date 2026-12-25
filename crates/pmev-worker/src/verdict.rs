@@ -57,9 +57,14 @@ impl Message {
             && self.end_pos.is_none()
             && self.pos.line == 1
             && self.pos.column == 0
-            && ["unknown module prefix ", "object file ", "failed to ", "import "]
-                .iter()
-                .any(|prefix| self.data.starts_with(prefix))
+            && [
+                "unknown module prefix ",
+                "object file ",
+                "failed to ",
+                "import ",
+            ]
+            .iter()
+            .any(|prefix| self.data.starts_with(prefix))
     }
 }
 
@@ -200,9 +205,7 @@ pub fn stopped_by_limits(report: &ExecReport, memory_bytes: u64) -> Option<Verdi
             out_of_memory(report, memory_bytes, OomTrigger::PsiThrash)
         }
         // 决策 D12：增长过快和写盘超限是资源问题，不判证明有错。
-        Termination::Killed(KillReason::MemoryGrowth) => {
-            Verdict::resource("memory grew too fast")
-        }
+        Termination::Killed(KillReason::MemoryGrowth) => Verdict::resource("memory grew too fast"),
         Termination::Killed(KillReason::FileSizeLimit) => {
             Verdict::resource("output exceeded the file size limit")
         }
@@ -429,25 +432,41 @@ mod tests {
     fn good() -> Vec<String> {
         vec![
             message("information", "'a' does not depend on any axioms"),
-            message("information", "'N.b' depends on axioms: [propext,\n Quot.sound]"),
+            message(
+                "information",
+                "'N.b' depends on axioms: [propext,\n Quot.sound]",
+            ),
             message("information", "ProofMeshSelfcheckLean:4.36.0\n"),
         ]
     }
 
-    fn fault(verdict: Verdict) -> FailureClass {
+    fn oom(verdict: Verdict) -> OomReport {
         match verdict {
-            Verdict::Fault(Submission {
-                result: EdgeResult::InfraFault(fault),
-                ..
-            }) => fault.failure_class,
-            other => panic!("not an infra fault: {other:?}"),
+            Verdict::Fault(submission) => match *submission.result {
+                EdgeResult::OomExceededTier(oom) => oom,
+                other => panic!("not out of memory: {other:?}"),
+            },
+            other => panic!("not a fault: {other:?}"),
+        }
+    }
+
+    fn fault(verdict: Verdict) -> FailureClass {
+        match &verdict {
+            Verdict::Fault(submission) => match &*submission.result {
+                EdgeResult::InfraFault(fault) => fault.failure_class,
+                other => panic!("not an infra fault: {other:?}"),
+            },
+            other => panic!("not a fault: {other:?}"),
         }
     }
 
     #[test]
     fn passing_needs_every_piece_of_evidence() {
         let ok = Termination::Exited(0);
-        assert!(matches!(judge(&report(ok, &good())), Verdict::Passed(Some(_))));
+        assert!(matches!(
+            judge(&report(ok, &good())),
+            Verdict::Passed(Some(_))
+        ));
         // 去掉任何一条都不算通过，也不能算证明有错。
         for missing in 0..3 {
             let mut lines = good();
@@ -457,17 +476,32 @@ mod tests {
         // 提前 exit 0、重复的报告、版本不符、标记之后还有输出。
         assert_eq!(fault(judge(&report(ok, &[]))), FailureClass::Environment);
         let mut forged = good();
-        forged.insert(0, message("information", "'a' does not depend on any axioms"));
-        assert_eq!(fault(judge(&report(ok, &forged))), FailureClass::Environment);
+        forged.insert(
+            0,
+            message("information", "'a' does not depend on any axioms"),
+        );
+        assert_eq!(
+            fault(judge(&report(ok, &forged))),
+            FailureClass::Environment
+        );
         let mut version = good();
         version[2] = message("information", "ProofMeshSelfcheckLean:4.35.0");
-        assert_eq!(fault(judge(&report(ok, &version))), FailureClass::Environment);
+        assert_eq!(
+            fault(judge(&report(ok, &version))),
+            FailureClass::Environment
+        );
         let mut trailing = good();
         trailing.push(message("information", "more"));
-        assert_eq!(fault(judge(&report(ok, &trailing))), FailureClass::Environment);
+        assert_eq!(
+            fault(judge(&report(ok, &trailing))),
+            FailureClass::Environment
+        );
         let mut with_error = good();
         with_error.insert(0, message("error", "boom"));
-        assert_eq!(fault(judge(&report(ok, &with_error))), FailureClass::Environment);
+        assert_eq!(
+            fault(judge(&report(ok, &with_error))),
+            FailureClass::Environment
+        );
     }
 
     #[test]
@@ -487,7 +521,9 @@ mod tests {
         let mut axiom = good();
         axiom[0] = message("information", "'a' depends on axioms: [propext, cheat]");
         match judge(&report(ok, &axiom)) {
-            Verdict::Rejected(text) => assert!(text.contains("cheat") && !text.contains("Selfcheck")),
+            Verdict::Rejected(text) => {
+                assert!(text.contains("cheat") && !text.contains("Selfcheck"))
+            }
             other => panic!("{other:?}"),
         }
         let draft = [
@@ -495,7 +531,10 @@ mod tests {
             message("information", TEMPLATE_EVIDENCE),
             message("information", "ProofMeshSelfcheckLean:4.36.0"),
         ];
-        assert!(matches!(judge_with(&report(ok, &draft), true), Verdict::Passed(_)));
+        assert!(matches!(
+            judge_with(&report(ok, &draft), true),
+            Verdict::Passed(_)
+        ));
         assert_eq!(
             fault(judge_with(&report(ok, &draft[..1]), true)),
             FailureClass::Environment
@@ -512,8 +551,15 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        for odd in [Termination::Exited(2), Termination::Exited(-1), Termination::Signaled(11)] {
-            assert_eq!(fault(judge(&report(odd, &lines))), FailureClass::Environment);
+        for odd in [
+            Termination::Exited(2),
+            Termination::Exited(-1),
+            Termination::Signaled(11),
+        ] {
+            assert_eq!(
+                fault(judge(&report(odd, &lines))),
+                FailureClass::Environment
+            );
         }
         assert_eq!(
             fault(judge(&report(Termination::Exited(1), &[]))),
@@ -537,13 +583,8 @@ mod tests {
             (MemoryLimit, OomTrigger::MemoryMax),
             (MemoryPressure, OomTrigger::PsiThrash),
         ] {
-            match judge(&killed(reason)) {
-                Verdict::Fault(Submission {
-                    result: EdgeResult::OomExceededTier(oom),
-                    ..
-                }) => assert_eq!((oom.trigger, oom.peak_rss_mb), (trigger, 900)),
-                other => panic!("{other:?}"),
-            }
+            let oom = oom(judge(&killed(reason)));
+            assert_eq!((oom.trigger, oom.peak_rss_mb), (trigger, 900));
         }
         for (reason, class) in [
             (MemoryGrowth, FailureClass::ResourceLimit),
@@ -572,13 +613,7 @@ mod tests {
         let abort = "libc++abi: terminating due to uncaught exception of type lean::memory_exception: excessive memory consumption detected at 'interpreter' (potential solution: increase memory consumption threshold)";
         let mut run = report(Termination::Exited(-1_073_740_791), &[]);
         run.stderr.bytes = abort.into();
-        assert!(matches!(
-            judge(&run),
-            Verdict::Fault(Submission {
-                result: EdgeResult::OomExceededTier(_),
-                ..
-            })
-        ));
+        oom(judge(&run));
         let quoted = report(Termination::Exited(1), &[message("error", abort)]);
         assert!(matches!(judge(&quoted), Verdict::Rejected(_)));
     }
@@ -586,7 +621,11 @@ mod tests {
     #[test]
     fn paths_and_tokens_are_removed_before_truncation() {
         let mut redact = Redactor::default();
-        let root = if cfg!(windows) { r"C:\Users\alice\jobs" } else { "/home/alice/jobs" };
+        let root = if cfg!(windows) {
+            r"C:\Users\alice\jobs"
+        } else {
+            "/home/alice/jobs"
+        };
         redact.add(std::path::Path::new(root), "<job>");
         let text = redact.clean(&format!("at {root}/x and {root}"));
         assert_eq!(text, "at <job>/x and <job>");
@@ -596,7 +635,12 @@ mod tests {
         }
         // 让令牌跨过每一个可能的切口。
         for pad in 1_900..2_200 {
-            let data = format!("{}pmt_{}{}", "x".repeat(pad), "s".repeat(60), "\u{4e2d}".repeat(3_000));
+            let data = format!(
+                "{}pmt_{}{}",
+                "x".repeat(pad),
+                "s".repeat(60),
+                "\u{4e2d}".repeat(3_000)
+            );
             let mut lines = good();
             lines.insert(0, message("warning", &data));
             match judge(&report(Termination::Exited(0), &lines)) {
@@ -613,7 +657,8 @@ mod tests {
     #[test]
     fn hostile_output_is_ignored_not_trusted() {
         let mut run = report(Termination::Exited(1), &[]);
-        run.stdout.bytes = b"\xff\xfe{\"severity\":\"error\"}\n[1,2]\n{\"severity\":3}\nnull".to_vec();
+        run.stdout.bytes =
+            b"\xff\xfe{\"severity\":\"error\"}\n[1,2]\n{\"severity\":3}\nnull".to_vec();
         assert_eq!(fault(judge(&run)), FailureClass::Environment);
         for bad in [
             "'a' depends on axioms: [",

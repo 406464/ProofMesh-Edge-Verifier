@@ -110,6 +110,15 @@ impl Fixture {
         lease
     }
 
+    pub fn run_trusted(&self, worker: &str, now: u64) -> JobLease {
+        let claimed = self.store.claim(trusted(worker), now).unwrap();
+        let lease = claimed.expect("a job").lease;
+        self.store
+            .start(&lease.lease_ref(), worker, TTL, now)
+            .unwrap();
+        lease
+    }
+
     pub fn submit(
         &self,
         lease: &JobLease,
@@ -165,9 +174,20 @@ pub fn filter(worker: &str) -> ClaimFilter {
         lane_id: LANE.into(),
         worker_id: worker.into(),
         capabilities: vec![FORMAL.into(), DRAFT.into()],
+        environment_ids: vec!["lean436".into()],
         ip_prefix_16: format!("net-{worker}"),
         start_ttl_ms: TTL,
+        trusted: false,
+        memory_cap_mb: 4_096,
         request_id: None,
+    }
+}
+
+/// For a machine of the center.
+pub fn trusted(worker: &str) -> ClaimFilter {
+    ClaimFilter {
+        trusted: true,
+        ..filter(worker)
     }
 }
 
@@ -177,7 +197,6 @@ pub fn submission(lease: &JobLease, report: WorkerReport) -> Submission {
         worker_id: lease.worker_id.clone(),
         digest: sha(&format!("{report:?}")),
         report,
-        settle_ttl_ms: TTL,
     }
 }
 
@@ -227,24 +246,18 @@ pub fn failed() -> WorkerReport {
     }
 }
 
-pub fn oom() -> WorkerReport {
+/// The usual decision on an untrusted report: the next tier, without this member.
+pub fn oom(next: Option<MemoryTier>) -> WorkerReport {
     WorkerReport::OomExceededTier {
         detail: "oom".into(),
-    }
-}
-
-/// Votes agree when `result` is the same.
-pub fn vote(result: &str, node: &str) -> WorkerReport {
-    WorkerReport::QuorumReceipt {
-        evidence: VoteEvidence {
-            kproof_sha256: sha(node),
-            kproof_size_bytes: 1_000,
-            bao_root_hash: sha(node),
-            public_olean_sha256: sha(result),
-            local_receipt_hash: sha(result),
-        },
-        required: 2,
-        max_votes: 3,
+        next: next.map_or(ResourceDecision::Finish, |min_tier| {
+            ResourceDecision::Retry {
+                min_tier,
+                trusted_only: false,
+            }
+        }),
+        exclude_member: true,
+        state: "state".into(),
     }
 }
 

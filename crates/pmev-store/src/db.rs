@@ -1,6 +1,7 @@
 //! Opening, migrations, the writer thread and the reader pool.
 use crate::{
     error::{Result, StoreError},
+    job_repo::{MAX_JOB_LIMIT_MS, MIN_JOB_LIMIT_MS},
     payload::{create_private_dir, PayloadStore},
 };
 use rusqlite::{config::DbConfig, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -8,6 +9,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc, Condvar, Mutex, PoisonError,
     },
@@ -32,8 +34,20 @@ pub struct StoreOptions {
     pub reader_connections: usize,
     /// `enqueue` fails with `CapacityExceeded` beyond this many unfinished jobs.
     pub max_unsettled_jobs: u64,
-    /// How long a worker may not reclaim a job it faulted on or let expire.
+    /// How long a worker may not reclaim a job it let expire before the start, and a
+    /// trusted one a job it faulted on.
     pub retry_backoff_ms: u64,
+    /// How long no worker of a member may reclaim a job on which one of them reported a
+    /// fault or went silent, unless it was a trusted one.
+    pub member_backoff_ms: u64,
+    /// How long a formal job is retried, counted from its enqueueing, but at least one
+    /// hour from its first start. A job nobody ever started has no limit. One hour to
+    /// 30 days.
+    pub job_limit_ms: u64,
+    /// After how many `postpone` calls in a row a job is isolated.
+    pub max_transient_failures: u32,
+    /// How often the center tries to check one certificate.
+    pub max_central_attempts: u32,
     /// Longest time a lease may be renewed without being started.
     pub max_unstarted_ms: u64,
     /// A started lease ends at most this long after the timeout of its job. Leaves
@@ -47,6 +61,10 @@ impl Default for StoreOptions {
             reader_connections: 8,
             max_unsettled_jobs: 200_000,
             retry_backoff_ms: 30_000,
+            member_backoff_ms: 600_000,
+            job_limit_ms: 86_400_000,
+            max_transient_failures: 20,
+            max_central_attempts: 5,
             max_unstarted_ms: 600_000,
             run_grace_ms: 600_000,
         }
@@ -64,6 +82,7 @@ pub(crate) struct Inner {
     readers: ReaderPool,
     pub payloads: PayloadStore,
     writer: Writer,
+    damaged: AtomicBool,
 }
 
 /// State owned by the writer thread.
@@ -73,15 +92,21 @@ pub(crate) struct WriterCtx {
     pub unsettled: u64,
     pub max_unsettled: u64,
     pub retry_backoff_ms: u64,
+    pub member_backoff_ms: u64,
+    pub max_central_attempts: u32,
     pub max_unstarted_ms: u64,
     pub run_grace_ms: u64,
+    pub job_limit_ms: u64,
+    pub max_transient_failures: u32,
 }
 
 impl WriterCtx {
     /// Numbers are never reused, not even when the claiming transaction fails.
     pub fn take_lease_seq(&mut self) -> Result<u64> {
         if self.next_lease_seq >= self.lease_seq_reserved {
-            return Err(StoreError::Corrupt("lease numbers exhausted".into()));
+            return Err(StoreError::DatabaseCorrupt(
+                "lease numbers exhausted".into(),
+            ));
         }
         let seq = self.next_lease_seq;
         self.next_lease_seq += 1;
@@ -93,6 +118,9 @@ impl Store {
     /// Open or create the store in `dir`. Fails closed on a foreign, damaged or
     /// newer database and when another process has the directory open.
     pub fn open(dir: &Path, options: StoreOptions) -> Result<Self> {
+        if !(MIN_JOB_LIMIT_MS..=MAX_JOB_LIMIT_MS).contains(&options.job_limit_ms) {
+            return Err(StoreError::Invalid("job_limit_ms"));
+        }
         create_private_dir(dir)?;
         let lock = lock_directory(&dir.join(LOCK_FILE))?;
         let db_path = dir.join(DB_FILE);
@@ -122,7 +150,7 @@ impl Store {
         let reserved = u64::try_from(reserved)
             .ok()
             .filter(|v| *v >= 1)
-            .ok_or_else(|| StoreError::Corrupt("invalid lease watermark".into()))?;
+            .ok_or_else(|| StoreError::DatabaseCorrupt("invalid lease watermark".into()))?;
         let unsettled: i64 = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM jobs
                       WHERE state IN ('queued', 'awaiting_quorum') AND canary_kind IS NULL)
@@ -137,6 +165,10 @@ impl Store {
             unsettled: unsettled.unsigned_abs(),
             max_unsettled: options.max_unsettled_jobs,
             retry_backoff_ms: options.retry_backoff_ms,
+            member_backoff_ms: options.member_backoff_ms,
+            max_central_attempts: options.max_central_attempts,
+            job_limit_ms: options.job_limit_ms,
+            max_transient_failures: options.max_transient_failures,
             max_unstarted_ms: options.max_unstarted_ms,
             run_grace_ms: options.run_grace_ms,
         };
@@ -149,6 +181,7 @@ impl Store {
                 readers,
                 payloads,
                 writer,
+                damaged: AtomicBool::new(false),
             }),
         })
     }
@@ -159,7 +192,7 @@ impl Store {
             let report: String =
                 conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
             if report != "ok" {
-                return Err(StoreError::Corrupt(report));
+                return Err(StoreError::DatabaseCorrupt(report));
             }
             let orphan = conn
                 .query_row("PRAGMA foreign_key_check", [], |row| {
@@ -167,7 +200,9 @@ impl Store {
                 })
                 .optional()?;
             match orphan {
-                Some(table) => Err(StoreError::Corrupt(format!("orphan row in {table}"))),
+                Some(table) => Err(StoreError::DatabaseCorrupt(format!(
+                    "orphan row in {table}"
+                ))),
                 None => Ok(()),
             }
         })
@@ -175,7 +210,7 @@ impl Store {
 
     /// Run `f` against one consistent snapshot.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.inner.readers.with(f)
+        self.unless_damaged(|| self.inner.readers.with(f))
     }
 
     /// Run `f` on the writer thread in its own savepoint and wait for the commit.
@@ -184,7 +219,24 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Connection, &mut WriterCtx) -> Result<T> + Send + 'static,
     {
-        self.inner.writer.submit(durability, f)
+        self.unless_damaged(|| self.inner.writer.submit(durability, f))
+    }
+
+    /// Whether SQLite found the database damaged since it was opened. All calls fail with
+    /// `DatabaseCorrupt` then, so no part of the server goes on with half of the truth.
+    pub fn is_damaged(&self) -> bool {
+        self.inner.damaged.load(Ordering::Acquire)
+    }
+
+    fn unless_damaged<T>(&self, call: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.is_damaged() {
+            return Err(StoreError::DatabaseCorrupt("found damaged earlier".into()));
+        }
+        let result = call();
+        if matches!(result, Err(StoreError::DatabaseCorrupt(_))) {
+            self.inner.damaged.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
@@ -218,7 +270,9 @@ fn check_identity(conn: &Connection) -> Result<()> {
     let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
     let ours = pragma_i64(conn, "application_id")? == APPLICATION_ID;
     if version < 0 || (tables > 0 && !ours) || (version == 0) != (tables == 0) {
-        return Err(StoreError::Corrupt("not a pmev-store database".into()));
+        return Err(StoreError::DatabaseCorrupt(
+            "not a pmev-store database".into(),
+        ));
     }
     Ok(())
 }
@@ -508,7 +562,7 @@ impl WriterLoop {
             .lease_seq_reserved
             .checked_add(LEASE_BLOCK)
             .and_then(|v| i64::try_from(v).ok())
-            .ok_or_else(|| StoreError::Corrupt("lease numbers exhausted".into()))?;
+            .ok_or_else(|| StoreError::DatabaseCorrupt("lease numbers exhausted".into()))?;
         self.set_durability(Durability::Full)?;
         self.conn.execute(
             "UPDATE meta SET value = ?1 WHERE key = 'lease_seq_reserved'",

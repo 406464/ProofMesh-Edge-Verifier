@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use blake3::Hash;
 
 use crate::bao_verify::{Outboard, VerifiedGroup, GROUP_LEN};
-use crate::packfile::{FileKind, ModuleEntry, MAX_TOC_LEN};
+use crate::packfile::{FileKind, Manifest, ModuleEntry, MAX_TOC_LEN};
 
 const TMP_DIR: &str = ".tmp";
 const PARTIAL_DIR: &str = ".partial";
@@ -398,9 +398,16 @@ impl LocalStore {
         }
     }
 
-    /// 本地已有的全部对象，用于上报缓存画像。
+    /// 本地已有的全部对象，按最近使用从新到旧排列，用于上报缓存画像。
     pub fn hashes(&self) -> Vec<Hash> {
-        self.0.lock().objects.keys().copied().collect()
+        let state = self.0.lock();
+        let mut used: Vec<_> = state
+            .objects
+            .iter()
+            .map(|(h, o)| (o.last_use, *h))
+            .collect();
+        used.sort_unstable_by_key(|(last_use, _)| std::cmp::Reverse(*last_use));
+        used.into_iter().map(|(_, hash)| hash).collect()
     }
 
     pub fn contains(&self, hash: &Hash) -> bool {
@@ -624,19 +631,37 @@ impl LocalStore {
         fs::read(path).ok()
     }
 
-    /// 缓存的全部 `.ltoc` 原文，同样未经验证。
-    #[cfg(feature = "p2p")]
-    pub(crate) fn cached_manifests(&self) -> io::Result<Vec<Vec<u8>>> {
-        let mut manifests = Vec::new();
-        for entry in fs::read_dir(self.0.root.join(MANIFEST_DIR))? {
-            let name = entry?.file_name();
-            let root = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".ltoc"))
-                .and_then(hex_name);
-            manifests.extend(root.and_then(|root| self.cached_manifest(&root)));
+    /// 已缓存 `.ltoc` 的各包根哈希，只看文件名，按哈希排序。读不了目录时返回空表。
+    ///
+    /// 仅供上报：清单在缓存中不代表包内文件都在本地。
+    pub fn cached_pack_roots(&self) -> Vec<Hash> {
+        let Ok(entries) = fs::read_dir(self.0.root.join(MANIFEST_DIR)) else {
+            return Vec::new();
+        };
+        let mut roots: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                hex_name(name.to_str()?.strip_suffix(".ltoc")?)
+            })
+            .collect();
+        roots.sort_unstable_by_key(|root| *root.as_bytes());
+        roots
+    }
+
+    /// 缓存的清单列出的全部文件哈希，已去重。没有缓存、无法解析或不是这个包的清单时返回 `None`。
+    ///
+    /// 不验签，仅供上报，不得据此信任任何内容。
+    pub fn pack_files(&self, bao_root: &Hash) -> Option<Vec<Hash>> {
+        let manifest = Manifest::decode_unverified(&self.cached_manifest(bao_root)?).ok()?;
+        if manifest.lcas_root != *bao_root {
+            return None;
         }
-        Ok(manifests)
+        let files = manifest.modules.iter().flat_map(|module| &module.files);
+        let mut hashes: Vec<_> = files.map(|file| file.hash).collect();
+        hashes.sort_unstable_by_key(|hash| *hash.as_bytes());
+        hashes.dedup();
+        Some(hashes)
     }
 
     /// 缓存一份 `.ltoc` 原文，总量超限时先删最旧的。
@@ -975,6 +1000,50 @@ mod tests {
             .readonly());
         assert!(OpenOptions::new().write(true).open(pinned.path()).is_err());
         assert_eq!(files_in(&store.root().join(TMP_DIR)), 0);
+    }
+
+    #[test]
+    fn hashes_run_from_most_to_least_recently_used() {
+        let (dir, store) = store(1 << 20);
+        let hashes: Vec<_> = (0..5).map(|n| put(&store, &sample(n, 10)).hash()).collect();
+        let order = |indexes: [usize; 5]| indexes.map(|index| hashes[index]).to_vec();
+        assert_eq!(store.hashes(), order([4, 3, 2, 1, 0]));
+        store.get(&hashes[1]).unwrap();
+        assert_eq!(store.hashes(), order([1, 4, 3, 2, 0]));
+        assert_eq!(store.hashes(), store.hashes());
+        drop(store);
+        let store = LocalStore::open(dir.path().join("cas"), 1 << 20).unwrap();
+        assert_eq!(store.hashes().len(), 5);
+    }
+
+    #[test]
+    fn cached_packs_are_listed_without_trusting_them() {
+        let fixture = crate::packfile::testing::Fixture::new();
+        let manifest = &fixture.pack.manifest;
+        let (dir, store) = store(1 << 20);
+        assert!(store.cached_pack_roots().is_empty());
+        assert_eq!(store.pack_files(&manifest.lcas_root), None);
+
+        let garbage = blake3::hash(b"garbage");
+        let renamed = blake3::hash(b"renamed");
+        let signed = fixture.signed_toc();
+        store.cache_manifest(&manifest.lcas_root, &signed).unwrap();
+        store.cache_manifest(&renamed, &signed).unwrap();
+        store.cache_manifest(&garbage, b"garbage").unwrap();
+        fs::write(store.root().join(MANIFEST_DIR).join("x.ltoc"), b"").unwrap();
+        drop(store);
+        let store = LocalStore::open(dir.path().join("cas"), 1 << 20).unwrap();
+        let mut roots = vec![manifest.lcas_root, renamed, garbage];
+        roots.sort_unstable_by_key(|root| *root.as_bytes());
+        assert_eq!(store.cached_pack_roots(), roots);
+
+        let files = store.pack_files(&manifest.lcas_root).unwrap();
+        let listed = manifest.modules.iter().flat_map(|m| &m.files);
+        let expected: std::collections::HashSet<_> = listed.map(|file| file.hash).collect();
+        assert_eq!(files.len(), expected.len());
+        assert!(files.iter().all(|hash| expected.contains(hash)));
+        assert_eq!(store.pack_files(&garbage), None);
+        assert_eq!(store.pack_files(&renamed), None);
     }
 
     #[test]

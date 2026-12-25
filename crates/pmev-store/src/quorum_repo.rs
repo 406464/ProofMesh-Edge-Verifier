@@ -1,287 +1,168 @@
-//! Votes on certificates that stay on the workers, and random recalls of them.
+//! State of the quorums that stand in when the center cannot check a certificate.
+//!
+//! The scheduler owns the state and its encoding. Here it is opaque, belongs to one
+//! lease in `verifying_central`, and closes together with that lease. A quorum never
+//! proves anything, see decision D28: `complete` accepts only `infra_fault` after it.
 use crate::{
-    convert::{after, check, enum_text, int, parse_enum, small, uint},
+    convert::{check, int, uint},
     db::{Durability, Store},
     error::{Result, StoreError},
+    job_repo::{check_lease, lease_from_row, Held, JobLease, LEASE_COLUMNS},
 };
-use pmev_contract::pm_v1::{is_valid_identifier, is_valid_lease_id, is_valid_sha256_hex};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use pmev_contract::{edge_v2::LeaseRef, pm_v1::Outcome};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashSet;
 
-/// What a voter claims about its local certificate. All digests are 64 lowercase
-/// hex characters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VoteEvidence {
-    pub kproof_sha256: String,
-    pub kproof_size_bytes: u64,
-    pub bao_root_hash: String,
-    pub public_olean_sha256: String,
-    /// Digest of the canonical receipt summary. Not of the receipt file, which holds
-    /// local paths and differs between machines, see decision D17.
-    pub local_receipt_hash: String,
-}
-
-impl VoteEvidence {
-    pub(crate) fn validate(&self) -> Result<()> {
-        check(
-            [
-                &self.kproof_sha256,
-                &self.bao_root_hash,
-                &self.public_olean_sha256,
-                &self.local_receipt_hash,
-            ]
-            .into_iter()
-            .all(|digest| is_valid_sha256_hex(digest)),
-            "invalid vote digest",
-        )?;
-        check(self.kproof_size_bytes >= 1, "invalid kproof size")?;
-        int(self.kproof_size_bytes).map(drop)
-    }
-}
+const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AUDITS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuorumVote {
-    pub lease_id: String,
-    pub worker_id: String,
-    pub member_id: String,
-    pub ip_prefix_16: String,
-    pub evidence: VoteEvidence,
-    pub voted_at_ms: u64,
-}
-
-/// Votes count as equal when receipt and public interface agree. The certificates
-/// themselves may differ between machines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VoteTally {
-    pub votes: u32,
-    /// Votes equal to the one asked about, including it.
-    pub agreeing: u32,
-    pub required: u32,
-    pub max_votes: u32,
-}
-
-pub(crate) struct Voter<'a> {
-    pub job_id: i64,
-    pub lease_id: &'a str,
-    pub worker_id: &'a str,
-    pub member_id: &'a str,
-    pub ip_prefix_16: &'a str,
-}
-
-pub(crate) fn tally(conn: &Connection, job_id: i64, lease_id: &str) -> Result<VoteTally> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT (SELECT COUNT(*) FROM quorum_votes v WHERE v.job_id = j.job_id),
-                    (SELECT COUNT(*) FROM quorum_votes v JOIN quorum_votes mine
-                       ON mine.lease_id = ?2 AND mine.job_id = v.job_id
-                      AND mine.local_receipt_hash = v.local_receipt_hash
-                      AND mine.public_olean_sha256 = v.public_olean_sha256
-                     WHERE v.job_id = j.job_id),
-                    j.quorum_required, j.quorum_max_votes
-             FROM jobs j WHERE j.job_id = ?1",
-        )?
-        .query_row(params![job_id, lease_id], |r| {
-            Ok(VoteTally {
-                votes: small(r.get(0)?),
-                agreeing: small(r.get(1)?),
-                required: small(r.get(2)?),
-                max_votes: small(r.get(3)?),
-            })
-        })?)
-}
-
-/// Store a vote and turn the job into a quorum job on the first one. The quorum
-/// size given with the first vote stays in force.
-pub(crate) fn record_vote(
-    conn: &Connection,
-    voter: &Voter<'_>,
-    evidence: &VoteEvidence,
-    (required, max_votes): (u32, u32),
-    now: i64,
-) -> Result<VoteTally> {
-    conn.prepare_cached(
-        "UPDATE jobs SET verification_mode = 'quorum_das', quorum_required = ?2, quorum_max_votes = ?3
-         WHERE job_id = ?1 AND verification_mode <> 'quorum_das'",
-    )?
-    .execute(params![voter.job_id, required, max_votes])?;
-    conn.prepare_cached(
-        "INSERT INTO quorum_votes (lease_id, job_id, worker_id, member_id, ip_prefix_16,
-            kproof_sha256, local_receipt_hash, public_olean_sha256, bao_root_hash,
-            kproof_size_bytes, voted_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?
-    .execute(params![
-        voter.lease_id,
-        voter.job_id,
-        voter.worker_id,
-        voter.member_id,
-        voter.ip_prefix_16,
-        evidence.kproof_sha256,
-        evidence.local_receipt_hash,
-        evidence.public_olean_sha256,
-        evidence.bao_root_hash,
-        int(evidence.kproof_size_bytes)?,
-        now,
-    ])?;
-    tally(conn, voter.job_id, voter.lease_id)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuditState {
-    Pending,
-    Passed,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewSpotAudit {
-    pub audit_id: String,
-    /// Lease of the vote being audited.
-    pub lease_id: String,
-    pub byte_offset: u64,
-    pub byte_len: u64,
-    pub deadline_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpotAudit {
-    pub audit_id: String,
-    pub lease_id: String,
+pub struct StoredQuorum {
     pub lane_id: String,
-    pub request_id: String,
-    pub worker_id: String,
-    pub byte_offset: u64,
-    pub byte_len: u64,
-    pub state: AuditState,
-    pub deadline_ms: u64,
+    /// The lease whose certificate the center could not check. Not a voter's.
+    pub lease: JobLease,
+    /// Pass to [`Store::update_quorum`]. Starts at 1.
+    pub revision: u64,
+    pub state: Vec<u8>,
+    /// False once the lease is over. The state can no longer change then.
+    pub open: bool,
+}
+
+pub(crate) fn has_quorum(conn: &Connection, lease_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM quorums WHERE lease_id = ?1)")?
+        .query_row([lease_id], |r| r.get(0))?)
+}
+
+fn check_state(state: &[u8]) -> Result<()> {
+    check(
+        (1..=MAX_STATE_BYTES).contains(&state.len()),
+        "invalid quorum state size",
+    )
+}
+
+fn stored_quorum(r: &Row<'_>) -> Result<StoredQuorum> {
+    Ok(StoredQuorum {
+        lease: lease_from_row(r)?,
+        lane_id: r.get(7)?,
+        revision: uint(r.get(8)?),
+        state: r.get(9)?,
+        open: r.get(10)?,
+    })
+}
+
+fn select(filter: &str) -> String {
+    format!(
+        "SELECT {LEASE_COLUMNS}, j.lane_id, q.revision, q.state, l.released_at_ms IS NULL
+         FROM quorums q JOIN job_leases l USING (lease_id) JOIN jobs j USING (job_id)
+         WHERE {filter}"
+    )
 }
 
 impl Store {
-    pub fn quorum_votes(&self, lane_id: &str, request_id: &str) -> Result<Vec<QuorumVote>> {
-        self.read(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT v.lease_id, v.worker_id, v.member_id, v.ip_prefix_16, v.kproof_sha256,
-                        v.kproof_size_bytes, v.bao_root_hash, v.public_olean_sha256,
-                        v.local_receipt_hash, v.voted_at_ms
-                 FROM quorum_votes v JOIN jobs j USING (job_id)
-                 WHERE j.lane_id = ?1 AND j.request_id = ?2 ORDER BY v.lease_id",
-            )?;
-            let rows = stmt.query_map([lane_id, request_id], |r| {
-                Ok(QuorumVote {
-                    lease_id: r.get(0)?,
-                    worker_id: r.get(1)?,
-                    member_id: r.get(2)?,
-                    ip_prefix_16: r.get(3)?,
-                    evidence: VoteEvidence {
-                        kproof_sha256: r.get(4)?,
-                        kproof_size_bytes: uint(r.get(5)?),
-                        bao_root_hash: r.get(6)?,
-                        public_olean_sha256: r.get(7)?,
-                        local_receipt_hash: r.get(8)?,
-                    },
-                    voted_at_ms: uint(r.get(9)?),
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    /// Record a request for certificate bytes from a voter. `byte_offset..+byte_len`
-    /// must lie inside the certificate it claimed.
-    pub fn open_spot_audit(&self, audit: NewSpotAudit, now_ms: u64) -> Result<()> {
-        check(is_valid_identifier(&audit.audit_id), "invalid audit_id")?;
-        check(is_valid_lease_id(&audit.lease_id), "invalid lease_id")?;
-        let end = after(audit.byte_offset, audit.byte_len)?;
-        let (now, deadline) = (int(now_ms)?, int(audit.deadline_ms)?);
-        self.write(Durability::Full, move |conn, _| {
-            let vote: Option<(i64, String, i64)> = conn
-                .prepare_cached(
-                    "SELECT job_id, worker_id, kproof_size_bytes FROM quorum_votes WHERE lease_id = ?1",
-                )?
-                .query_row([&audit.lease_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?;
-            let (job_id, worker_id, size) = vote.ok_or(StoreError::StaleLease("no such vote"))?;
-            check(audit.byte_len >= 1 && end <= size, "audit range out of bounds")?;
-            conn.prepare_cached(
-                "INSERT INTO spot_audits (audit_id, lease_id, job_id, worker_id, byte_offset,
-                    byte_len, created_at_ms, deadline_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?
-            .execute(params![
-                audit.audit_id,
-                audit.lease_id,
-                job_id,
-                worker_id,
-                int(audit.byte_offset)?,
-                int(audit.byte_len)?,
-                now,
-                deadline,
-            ])?;
-            Ok(())
-        })
-    }
-
-    /// Pending audits: those of one worker, or of all workers when `None`; earliest
-    /// deadline first. The caller fails the ones past their deadline.
-    pub fn pending_spot_audits(
+    /// Open a quorum on a lease in `verifying_central` whose certificate was uploaded.
+    /// Call it only after the center itself ran out of memory or time on it; the store
+    /// cannot check that. Returns false, and stores nothing, if the lease has a quorum
+    /// already: go on with that one, because a second draw would let voters be picked.
+    ///
+    /// `worker_id` is the holder of the lease, here and in `update_quorum`.
+    pub fn open_quorum(
         &self,
-        worker_id: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<SpotAudit>> {
+        lease: &LeaseRef,
+        worker_id: &str,
+        state: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<bool> {
+        check_lease(lease, worker_id)?;
+        check_state(&state)?;
+        let now = int(now_ms)?;
+        let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
+        self.write(Durability::Full, move |conn, _| {
+            let held = Held::awaiting_verdict(conn, &lease, &worker_id)?;
+            if held.is_draft()
+                || !held.escalation_allowed
+                || held.reported_outcome != Some(Outcome::Passed)
+            {
+                return Err(StoreError::VerdictNotPermitted("job may not use a quorum"));
+            }
+            let added = conn
+                .prepare_cached(
+                    "INSERT INTO quorums (lease_id, revision, state, created_at_ms, updated_at_ms)
+                     VALUES (?1, 1, ?2, ?3, ?3) ON CONFLICT (lease_id) DO NOTHING",
+                )?
+                .execute(params![lease.lease_id, state, now])?;
+            Ok(added == 1)
+        })
+    }
+
+    /// Replace the state read at `expected_revision` and count the audits it resolved,
+    /// given as voter and result, in one synced transaction. Returns the new revision.
+    /// `RevisionConflict` means somebody else was faster: read, apply the event and try
+    /// again. Answer a voter only after this has succeeded.
+    pub fn update_quorum(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        expected_revision: u64,
+        state: Vec<u8>,
+        audits: Vec<(String, bool)>,
+        now_ms: u64,
+    ) -> Result<u64> {
+        check_lease(lease, worker_id)?;
+        check_state(&state)?;
+        let voters: HashSet<&str> = audits.iter().map(|(voter, _)| voter.as_str()).collect();
+        check(
+            audits.len() <= MAX_AUDITS && voters.len() == audits.len(),
+            "invalid audits",
+        )?;
+        let (now, expected) = (int(now_ms)?, int(expected_revision)?);
+        let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
+        self.write(Durability::Full, move |conn, _| {
+            Held::awaiting_verdict(conn, &lease, &worker_id)?;
+            let revision: Option<i64> = conn
+                .prepare_cached(
+                    "UPDATE quorums SET state = ?3, revision = revision + 1, updated_at_ms = ?4
+                     WHERE lease_id = ?1 AND revision = ?2 RETURNING revision",
+                )?
+                .query_row(params![lease.lease_id, expected, state, now], |r| r.get(0))
+                .optional()?;
+            let revision = revision.ok_or(StoreError::RevisionConflict)?;
+            for (voter, passed) in &audits {
+                let known = conn
+                    .prepare_cached(
+                        "UPDATE workers SET spot_audit_passed = spot_audit_passed + ?2,
+                                spot_audit_failed = spot_audit_failed + ?3 WHERE worker_id = ?1",
+                    )?
+                    .execute(params![voter, passed, !passed])?;
+                if known == 0 {
+                    return Err(StoreError::UnknownWorker);
+                }
+            }
+            Ok(uint(revision))
+        })
+    }
+
+    /// The quorum of a lease, also after it closed.
+    pub fn quorum(&self, lease_id: &str) -> Result<Option<StoredQuorum>> {
         self.read(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT a.audit_id, a.lease_id, j.lane_id, j.request_id, a.worker_id, a.byte_offset,
-                        a.byte_len, a.audit_state, a.deadline_ms
-                 FROM spot_audits a JOIN jobs j USING (job_id)
-                 WHERE a.audit_state = 'pending' AND (?1 IS NULL OR a.worker_id = ?1)
-                 ORDER BY a.deadline_ms LIMIT ?2",
-            )?;
-            let mut rows = stmt.query(params![worker_id, limit])?;
+            let mut stmt = conn.prepare_cached(&select("q.lease_id = ?1"))?;
+            let mut rows = stmt.query([lease_id])?;
+            rows.next()?.map(stored_quorum).transpose()
+        })
+    }
+
+    /// Quorums still running, oldest first. Resume these after a restart.
+    pub fn open_quorums(&self, limit: u32) -> Result<Vec<StoredQuorum>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(&select(
+                "l.released_at_ms IS NULL ORDER BY q.lease_id LIMIT ?1",
+            ))?;
+            let mut rows = stmt.query([limit])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                out.push(SpotAudit {
-                    audit_id: r.get(0)?,
-                    lease_id: r.get(1)?,
-                    lane_id: r.get(2)?,
-                    request_id: r.get(3)?,
-                    worker_id: r.get(4)?,
-                    byte_offset: uint(r.get(5)?),
-                    byte_len: uint(r.get(6)?),
-                    state: parse_enum(r.get(7)?)?,
-                    deadline_ms: uint(r.get(8)?),
-                });
+                out.push(stored_quorum(r)?);
             }
             Ok(out)
-        })
-    }
-
-    /// Record the result of an audit and count it for the worker. A resolved audit
-    /// does not change; returns false in that case.
-    pub fn resolve_spot_audit(&self, audit_id: &str, passed: bool, now_ms: u64) -> Result<bool> {
-        let now = int(now_ms)?;
-        let audit_id = audit_id.to_owned();
-        self.write(Durability::Full, move |conn, _| {
-            let state = if passed {
-                AuditState::Passed
-            } else {
-                AuditState::Failed
-            };
-            let worker_id: Option<String> = conn
-                .prepare_cached(
-                    "UPDATE spot_audits SET audit_state = ?2, resolved_at_ms = ?3
-                     WHERE audit_id = ?1 AND audit_state = 'pending' RETURNING worker_id",
-                )?
-                .query_row(params![audit_id, enum_text(&state)?, now], |r| r.get(0))
-                .optional()?;
-            let Some(worker_id) = worker_id else {
-                return Ok(false);
-            };
-            conn.prepare_cached(
-                "UPDATE workers SET spot_audit_passed = spot_audit_passed + ?2,
-                        spot_audit_failed = spot_audit_failed + ?3 WHERE worker_id = ?1",
-            )?
-            .execute(params![worker_id, passed, !passed])?;
-            Ok(true)
         })
     }
 }

@@ -236,7 +236,13 @@ fn walk(
             return Err(BaseError::Mismatch(format!("{relative} is a link")));
         }
         if kind.is_dir() {
-            walk(root, &entry.path(), &format!("{relative}/"), depth + 1, found)?;
+            walk(
+                root,
+                &entry.path(),
+                &format!("{relative}/"),
+                depth + 1,
+                found,
+            )?;
         } else if is_olean_name(&relative) {
             if !kind.is_file() || !root.files.contains_key(&relative) {
                 return Err(BaseError::Mismatch(format!("{relative} is not listed")));

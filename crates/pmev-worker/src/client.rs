@@ -6,10 +6,13 @@
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pmev_contract::edge_v2::*;
+use sha2::{Digest, Sha256};
 use ureq::http::{header, HeaderMap};
 use url::{Host, Url};
 
@@ -21,6 +24,8 @@ const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_GRACE: Duration = Duration::from_secs(20);
 const CLAIM_BODY_TIMEOUT: Duration = Duration::from_secs(180);
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
+/// 上传期间多久看一次要不要中断。
+const ABORT_POLL: Duration = Duration::from_millis(100);
 const MAX_ERROR_BODY: u64 = 4 * 1024;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// `Date` 头只有秒级精度，再给传输留一点余量。
@@ -131,7 +136,7 @@ pub struct Renewed {
 #[derive(Debug, Clone)]
 pub struct EncodedSubmission {
     content_type: String,
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
 }
 
 impl EncodedSubmission {
@@ -139,9 +144,16 @@ impl EncodedSubmission {
         meta: &SubmitResultRequest,
         attachments: &[(&'static str, Vec<u8>)],
     ) -> Result<Self, EdgeCodecError> {
-        let meta = meta.encode()?;
-        let mut parts: Vec<(&str, &str, &[u8])> = vec![(PART_META, "application/json", &meta)];
-        for (name, bytes) in attachments {
+        let blobs: Vec<_> = attachments
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.as_slice()))
+            .collect();
+        Ok(Self::multipart(&meta.encode()?, &blobs))
+    }
+
+    fn multipart(meta: &[u8], blobs: &[(&str, &[u8])]) -> Self {
+        let mut parts: Vec<(&str, &str, &[u8])> = vec![(PART_META, "application/json", meta)];
+        for (name, bytes) in blobs {
             parts.push((name, "application/octet-stream", bytes));
         }
         let boundary = loop {
@@ -167,10 +179,25 @@ impl EncodedSubmission {
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-        Ok(Self {
+        Self {
             content_type: format!("multipart/form-data; boundary={boundary}"),
-            body,
-        })
+            body: Arc::new(body),
+        }
+    }
+}
+
+/// 发送途中可以中断的请求体。
+struct Abortable<'a> {
+    bytes: &'a [u8],
+    abort: &'a AtomicBool,
+}
+
+impl Read for Abortable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.abort.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("upload aborted"));
+        }
+        self.bytes.read(buffer)
     }
 }
 
@@ -193,9 +220,12 @@ impl Reply {
 pub fn system_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
+#[derive(Clone)]
 pub struct EdgeClient {
     agent: ureq::Agent,
     base: String,
@@ -253,12 +283,23 @@ impl EdgeClient {
         })
     }
 
+    /// 中心是否为本机明文 HTTP 服务，只见于开发和测试。
+    pub fn is_plain_loopback(&self) -> bool {
+        // `new` 只放行回环地址的 HTTP，`Url` 已把协议名转成小写。
+        self.base.starts_with("http://")
+    }
+
     pub fn worker_id(&self) -> &str {
         &self.worker_id
     }
 
     pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatResponse, CallError> {
-        let reply = self.message(PATH_HEARTBEAT, request, CALL_TIMEOUT, HeartbeatResponse::MAX_BYTES)?;
+        let reply = self.message(
+            PATH_HEARTBEAT,
+            request,
+            CALL_TIMEOUT,
+            HeartbeatResponse::MAX_BYTES,
+        )?;
         decode(&reply)
     }
 
@@ -273,6 +314,7 @@ impl EdgeClient {
             wait,
             CLAIM_BODY_TIMEOUT,
             ClaimAssignment::MAX_BYTES,
+            &AtomicBool::new(false),
         )?;
         if reply.status == 204 {
             return Ok(None);
@@ -312,7 +354,12 @@ impl EdgeClient {
             zram_used_mb: 0,
             psi_some_avg10,
         };
-        let reply = self.message(PATH_RENEW, &request, RENEW_TIMEOUT, RenewResponse::MAX_BYTES)?;
+        let reply = self.message(
+            PATH_RENEW,
+            &request,
+            RENEW_TIMEOUT,
+            RenewResponse::MAX_BYTES,
+        )?;
         let response: RenewResponse = decode(&reply)?;
         Ok(Renewed {
             deadline: reply.deadline(response.expires_at_ms),
@@ -327,21 +374,114 @@ impl EdgeClient {
             lease: lease.clone(),
             reason,
         };
-        self.message(PATH_DECLINE, &request, RENEW_TIMEOUT, MAX_ERROR_BODY as usize)?;
+        self.message(
+            PATH_DECLINE,
+            &request,
+            RENEW_TIMEOUT,
+            MAX_ERROR_BODY as usize,
+        )?;
         Ok(())
     }
 
-    pub fn submit(&self, submission: &EncodedSubmission) -> Result<SubmitResultResponse, CallError> {
-        let upload = Duration::from_secs(submission.body.len() as u64 / MIN_UPLOAD_BYTES_PER_SEC);
-        let reply = self.post(
+    /// `abort` 的含义同 [`Self::kproof_chunk`]。
+    pub fn submit(
+        &self,
+        submission: &EncodedSubmission,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<SubmitResultResponse, CallError> {
+        let reply = self.upload(
             PATH_SUBMIT_RESULT,
-            &submission.content_type,
-            &submission.body,
-            Duration::from_secs(60) + upload,
-            CALL_TIMEOUT,
+            submission,
             SubmitResultResponse::MAX_BYTES,
+            abort,
         )?;
         decode(&reply)
+    }
+
+    /// 发送凭证的一块，或只询问进度；返回服务端还缺的块，升序。
+    /// `abort` 变为真时中断正在发送的请求，此时返回可重试的错误。
+    pub fn kproof_chunk(
+        &self,
+        lease: &LeaseRef,
+        kproof: &KproofReport,
+        chunk: Option<(u32, &[u8])>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Vec<u32>, CallError> {
+        let request = KproofChunkRequest {
+            protocol_version: EDGE_PROTOCOL_VERSION,
+            worker_id: self.worker_id.clone(),
+            lease: lease.clone(),
+            kproof: kproof.clone(),
+            chunk: chunk.map(|(index, bytes)| ChunkRef {
+                index,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            }),
+        };
+        let blobs: Vec<_> = chunk
+            .iter()
+            .map(|(_, bytes)| (PART_CHUNK, *bytes))
+            .collect();
+        let encoded = EncodedSubmission::multipart(&encode(&request)?, &blobs);
+        let reply = self.upload(
+            PATH_KPROOF_CHUNK,
+            &encoded,
+            KproofChunkResponse::MAX_BYTES,
+            abort,
+        )?;
+        let missing = decode::<KproofChunkResponse>(&reply)?.missing;
+        // 升序已由契约检查。
+        if missing
+            .last()
+            .is_some_and(|last| *last >= kproof.chunk_count())
+        {
+            return Err(CallError::Protocol(
+                "the server wants a chunk past the end".into(),
+            ));
+        }
+        Ok(missing)
+    }
+
+    fn upload(
+        &self,
+        path: &str,
+        encoded: &EncodedSubmission,
+        max_reply: usize,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Reply, CallError> {
+        let sending = Duration::from_secs(encoded.body.len() as u64 / MIN_UPLOAD_BYTES_PER_SEC);
+        // 链路停住时发送会一直阻塞到超时，长达几分钟，所以放到单独的线程里。
+        // 中断后不等它：它在下一次读请求体或超时的时候自行结束。
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (answer, answered) = mpsc::channel();
+        let (client, path, encoded) = (self.clone(), path.to_owned(), encoded.clone());
+        let flag = Arc::clone(&aborted);
+        thread::Builder::new()
+            .name("upload".into())
+            .spawn(move || {
+                let _ = answer.send(client.post(
+                    &path,
+                    &encoded.content_type,
+                    &encoded.body,
+                    Duration::from_secs(60) + sending,
+                    CALL_TIMEOUT,
+                    max_reply,
+                    &flag,
+                ));
+            })
+            .map_err(|error| CallError::transient(format!("upload thread: {}", error.kind())))?;
+        loop {
+            match answered.recv_timeout(ABORT_POLL) {
+                Ok(reply) => return reply,
+                Err(mpsc::RecvTimeoutError::Timeout) if abort() => {
+                    aborted.store(true, Ordering::SeqCst);
+                    return Err(CallError::transient("upload aborted"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CallError::transient("the upload thread failed"));
+                }
+            }
+        }
     }
 
     fn message<M: EdgeMessage>(
@@ -352,10 +492,19 @@ impl EdgeClient {
         max_reply: usize,
     ) -> Result<Reply, CallError> {
         let body = encode(request)?;
-        self.post(path, "application/json", &body, timeout, timeout, max_reply)
+        self.post(
+            path,
+            "application/json",
+            &body,
+            timeout,
+            timeout,
+            max_reply,
+            &AtomicBool::new(false),
+        )
     }
 
     /// `respond` 覆盖发送请求和等到响应头，`receive` 覆盖读响应体。
+    #[allow(clippy::too_many_arguments)]
     fn post(
         &self,
         path: &str,
@@ -364,12 +513,16 @@ impl EdgeClient {
         respond: Duration,
         receive: Duration,
         max_reply: usize,
+        abort: &AtomicBool,
     ) -> Result<Reply, CallError> {
+        let mut source = Abortable { bytes: body, abort };
         let response = self
             .agent
             .post(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
             .header(header::CONTENT_TYPE, content_type)
+            // 从 `Read` 发送时 ureq 不知道长度，不写明就会改用分块传输编码。
+            .header(header::CONTENT_LENGTH, body.len())
             .header(header::ACCEPT_ENCODING, "identity")
             .config()
             .timeout_send_request(Some(respond))
@@ -378,7 +531,7 @@ impl EdgeClient {
             .timeout_recv_body(Some(receive))
             .timeout_global(Some(respond + receive))
             .build()
-            .send(body)
+            .send(ureq::SendBody::from_reader(&mut source))
             .map_err(|error| CallError::transient(describe(&error)))?;
         let at = Instant::now();
         let status = response.status().as_u16();
@@ -419,7 +572,10 @@ fn encode(request: &impl EdgeMessage) -> Result<Vec<u8>, CallError> {
 
 fn decode<M: EdgeMessage>(reply: &Reply) -> Result<M, CallError> {
     if reply.status != 200 {
-        return Err(CallError::Protocol(format!("unexpected status {}", reply.status)));
+        return Err(CallError::Protocol(format!(
+            "unexpected status {}",
+            reply.status
+        )));
     }
     M::decode(&reply.body).map_err(|error| match error {
         EdgeCodecError::UnsupportedVersion => CallError::Edge(EdgeErrorCode::UnsupportedVersion),
@@ -438,7 +594,7 @@ fn refusal(status: u16, body: &[u8], retry_after: Option<Duration>) -> CallError
                 InvalidRequest => 400,
                 Unauthorized => 401,
                 WorkerQuarantined => 403,
-                StaleLease | NotStarted | AlreadyStarted => 409,
+                StaleLease | NotStarted | AlreadyStarted | IncompleteUpload => 409,
                 PayloadTooLarge => 413,
                 UnsupportedVersion => 426,
                 ServerBusy => 503,
@@ -498,7 +654,12 @@ mod tests {
 
     #[test]
     fn only_https_or_loopback_servers_are_accepted() {
-        for good in ["https://edge.example.org", "https://e.org/prefix/", "http://127.0.0.1:8792", "http://[::1]:1"] {
+        for good in [
+            "https://edge.example.org",
+            "https://e.org/prefix/",
+            "http://127.0.0.1:8792",
+            "http://[::1]:1",
+        ] {
             assert!(EdgeClient::new(good, &token()).is_ok(), "{good}");
         }
         for bad in [
@@ -558,7 +719,10 @@ mod tests {
         assert!(refusal(500, b"<html>", None).is_transient());
         assert!(matches!(refusal(404, b"", None), CallError::Protocol(_)));
         assert!(matches!(refusal(302, b"", None), CallError::Protocol(_)));
-        assert_eq!(refusal(401, b"", None), CallError::Edge(EdgeErrorCode::Unauthorized));
+        assert_eq!(
+            refusal(401, b"", None),
+            CallError::Edge(EdgeErrorCode::Unauthorized)
+        );
     }
 
     #[test]
@@ -571,9 +735,46 @@ mod tests {
             at,
         };
         // 本机时钟与服务端差了几十年也不影响剩余时间。
-        assert_eq!(reply(Some(1_000)).deadline(61_000), at + Duration::from_secs(58));
+        assert_eq!(
+            reply(Some(1_000)).deadline(61_000),
+            at + Duration::from_secs(58)
+        );
         assert_eq!(reply(Some(61_000)).deadline(1_000), at);
-        assert_eq!(reply(Some(0)).deadline(u64::MAX), at + MAX_LEASE - LEASE_MARGIN);
+        assert_eq!(
+            reply(Some(0)).deadline(u64::MAX),
+            at + MAX_LEASE - LEASE_MARGIN
+        );
+    }
+
+    #[test]
+    fn a_stalled_upload_can_be_abandoned() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = EdgeClient::new(&url, &Token::parse("pmt_abort_test").unwrap()).unwrap();
+        let lease = LeaseRef {
+            lease_id: "lease-0000000000000001".into(),
+            request_id: format!("job-{:048x}", 1),
+            epoch: 1,
+            attempt: 1,
+        };
+        let size = MAX_DIRECT_KPROOF_BYTES + 1;
+        let report = KproofReport {
+            kproof_sha256: "0".repeat(64),
+            kproof_size_bytes: size,
+            encoding: BlobEncoding::Identity,
+            encoded_size_bytes: size,
+        };
+        let chunk = vec![7; KPROOF_CHUNK_BYTES as usize];
+        // 对端收下连接却从不读取，发送会一直卡在缓冲区里。
+        let began = Instant::now();
+        let abort = || began.elapsed() > Duration::from_millis(500);
+        let error = client
+            .kproof_chunk(&lease, &report, Some((0, &chunk)), &abort)
+            .unwrap_err();
+        assert!(error.is_transient(), "{error}");
+        assert!(began.elapsed() > Duration::from_millis(500), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
+        drop(listener);
     }
 
     #[test]
@@ -596,7 +797,10 @@ mod tests {
         let mut parts = Vec::new();
         let marker = format!("--{boundary}");
         let mut rest = &encoded.body[..];
-        while let Some(at) = rest.windows(marker.len()).position(|w| w == marker.as_bytes()) {
+        while let Some(at) = rest
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+        {
             parts.push(&rest[..at]);
             rest = &rest[at + marker.len()..];
         }

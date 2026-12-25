@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use pmev_contract::edge_v2::TrustState;
-use pmev_store::{LaneStats, Store, WorkerRecord};
+use pmev_store::{LaneStats, Store, StoreError, WorkerRecord};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -77,19 +77,19 @@ async fn metrics(State(admin): State<Admin>) -> Result<Response, ApiError> {
     let text = admin
         .gate
         .run(move || {
-            let now = now_ms();
-            let mut lanes = Vec::new();
-            for id in &reader.lanes {
-                let stats = reader.store.lane_stats(id, now).map_err(store_error)?;
-                lanes.push((id.clone(), stats));
-            }
-            let online = reader
-                .store
-                .list_workers(now.saturating_sub(ONLINE_WINDOW_MS), MAX_WORKERS)
-                .map_err(store_error)?;
-            let mut text = String::new();
-            render_lanes(&mut text, &lanes);
-            render_workers(&mut text, &online);
+            let mut text = match store_metrics(&reader) {
+                // The alarm must get out although nothing can be read any more.
+                Err(StoreError::DatabaseCorrupt(_)) => String::new(),
+                result => result.map_err(store_error)?,
+            };
+            header(
+                &mut text,
+                "pmev_database_damaged",
+                "gauge",
+                "1 after SQLite found the database damaged. All work has stopped then.",
+            );
+            let damaged = u8::from(reader.store.is_damaged());
+            let _ = writeln!(text, "pmev_database_damaged {damaged}");
             reader.metrics.render(&mut text);
             Ok(text)
         })
@@ -100,6 +100,28 @@ async fn metrics(State(admin): State<Admin>) -> Result<Response, ApiError> {
         text,
     )
         .into_response())
+}
+
+fn store_metrics(admin: &AdminState) -> Result<String, StoreError> {
+    let now = now_ms();
+    let mut lanes = Vec::new();
+    for id in &admin.lanes {
+        lanes.push((id.clone(), admin.store.lane_stats(id, now)?));
+    }
+    let since = now.saturating_sub(ONLINE_WINDOW_MS);
+    let online = admin.store.list_workers(since, MAX_WORKERS)?;
+    let isolated = admin.store.isolated_count()?;
+    let mut text = String::new();
+    render_lanes(&mut text, &lanes);
+    render_workers(&mut text, &online);
+    header(
+        &mut text,
+        "pmev_jobs_isolated",
+        "gauge",
+        "Jobs taken out of dispatch after repeated trouble of the center.",
+    );
+    let _ = writeln!(text, "pmev_jobs_isolated {isolated}");
+    Ok(text)
 }
 
 fn render_lanes(out: &mut String, lanes: &[(String, LaneStats)]) {

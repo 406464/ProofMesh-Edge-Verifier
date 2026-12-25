@@ -3,6 +3,7 @@
 
 pub mod chbl_router;
 pub mod custody;
+pub mod dag_l2;
 pub mod digest;
 pub mod escalation;
 

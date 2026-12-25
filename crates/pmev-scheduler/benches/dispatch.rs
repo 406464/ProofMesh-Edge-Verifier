@@ -3,14 +3,16 @@
 //! `cargo bench -p pmev-scheduler --bench dispatch`. Prints median, P99 and maximum of
 //! single calls to `Router::route`, against the 0.5 ms design target. The catalogue is
 //! synthetic: log-uniform sizes and random node contents, so caches are cold in the CPU
-//! sense and early termination has little to exploit.
+//! sense and early termination has little to exploit. Nodes report at most as many keys as
+//! the center accepts, and the filters of all nodes stay within its memory budget.
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pmev_contract::tier::MemoryTier;
 use pmev_scheduler::chbl_router::{Closure, JobDemand, ModuleWeight, NodeSpec, Route, Router};
-use pmev_scheduler::digest::{Baseline, BaselineFilter, Delta};
+use pmev_scheduler::digest::{Baseline, BaselineFilter, Delta, MAX_REPORTED_KEYS};
 
 const NODES: usize = 1_000;
 const MODULES: usize = 500_000;
@@ -51,7 +53,7 @@ fn worker(i: usize) -> String {
     format!("draft-{i:012x}")
 }
 
-fn build_router(rng: &mut Rng, catalogue: &[ModuleWeight], keep_percent: usize) -> Router {
+fn build_router(rng: &mut Rng, catalogue: &[ModuleWeight], held: usize) -> Router {
     let mut router = Router::new();
     for i in 0..NODES {
         let id = worker(i);
@@ -70,28 +72,31 @@ fn build_router(rng: &mut Rng, catalogue: &[ModuleWeight], keep_percent: usize) 
         };
         router.register(spec, 0).expect("register");
         router.set_waiting(&id, true);
-        let keys: Vec<u64> = catalogue
-            .iter()
-            .filter(|_| rng.below(100) < keep_percent)
-            .map(|m| m.key)
+        let keys: Vec<u64> = (0..held)
+            .map(|_| catalogue[rng.below(MODULES)].key)
             .collect();
-        let digest = router.digest_mut(&id).expect("registered");
-        digest.apply_baseline(Baseline {
+        let baseline = Baseline {
             incarnation: 1,
             generation: 0,
             covers_seq: 0,
             filter: BaselineFilter::build(&keys).expect("build"),
-        });
-        let added = (0..2_000)
+        };
+        router
+            .apply_baseline(&id, baseline)
+            .expect("registered")
+            .expect("baseline");
+        let added = (0..1_000)
             .map(|_| catalogue[rng.below(MODULES)].key)
             .collect();
-        digest
-            .apply_delta(Delta {
-                incarnation: 1,
-                seq: 1,
-                added,
-                evicted: Vec::new(),
-            })
+        let delta = Delta {
+            incarnation: 1,
+            seq: 1,
+            added,
+            evicted: Vec::new(),
+        };
+        router
+            .apply_delta(&id, delta)
+            .expect("registered")
             .expect("delta");
     }
     router
@@ -102,14 +107,10 @@ fn build_jobs(rng: &mut Rng, catalogue: &[ModuleWeight], size: usize) -> Vec<Job
         .map(|i| {
             let modules: Vec<ModuleWeight> =
                 (0..size).map(|_| catalogue[rng.below(MODULES)]).collect();
+            let closure = Closure::new(&[], &modules).expect("closure");
             JobDemand {
-                closure: Closure::new(&[], &modules).expect("closure"),
-                min_tier: MemoryTier::T1_16G,
                 submitter: Some(format!("member-{}", i % 500)),
-                trusted_only: false,
-                excluded_members: Vec::new(),
-                urgent: false,
-                queued_at_ms: 0,
+                ..JobDemand::new(Arc::new(closure), MemoryTier::T1_16G)
             }
         })
         .collect()
@@ -125,9 +126,10 @@ fn main() {
         })
         .collect();
 
-    for keep_percent in [25, 80] {
-        println!("\n{NODES} nodes, {MODULES} modules, each node holds {keep_percent}%");
-        let mut router = build_router(&mut rng, &catalogue, keep_percent);
+    for held in [8_000, MAX_REPORTED_KEYS] {
+        println!("\n{NODES} nodes, {MODULES} modules, each node reports {held}");
+        let mut router = build_router(&mut rng, &catalogue, held);
+        println!("digests: {} bytes", router.digest_bytes());
         for size in [16, 128, 512, 2_048, 8_192] {
             let jobs = build_jobs(&mut rng, &catalogue, size);
             for ready_percent in [100, 20, 1] {
@@ -167,9 +169,15 @@ fn main() {
             times,
         );
     }
-    let keys: Vec<u64> = catalogue.iter().map(|m| m.key).collect();
+    let keys: Vec<u64> = catalogue[..MAX_REPORTED_KEYS]
+        .iter()
+        .map(|m| m.key)
+        .collect();
     let wire = BaselineFilter::build(&keys).expect("build").encode();
-    println!("baseline for {MODULES} keys: {} bytes", wire.len());
+    println!(
+        "baseline for {MAX_REPORTED_KEYS} keys: {} bytes",
+        wire.len()
+    );
     let times = (0..200)
         .map(|_| {
             let start = Instant::now();
@@ -177,5 +185,5 @@ fn main() {
             start.elapsed()
         })
         .collect();
-    report("BaselineFilter::decode (every 5 min per node)", times);
+    report("BaselineFilter::decode", times);
 }

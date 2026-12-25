@@ -1,0 +1,31 @@
+# Runs the real Host client against pmev-server. Not a workspace member: it needs a
+# checkout of ProofMesh next to this repository, see docs/HOST_E2E.md.
+[package]
+name = "pmev-host-e2e"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+pmev-contract = { path = "../../crates/pmev-contract" }
+pmev-server = { path = "../../crates/pmev-server" }
+pmev-store = { path = "../../crates/pmev-store" }
+pm-data = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-data" }
+pm-domain = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-domain" }
+pm-router = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-router" }
+pm-service = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-service" }
+async-trait = "0.1"
+axum = "0.8"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[patch.crates-io]
+sqlx-sqlite = { path = "no-sqlite" }
+
+[profile.dev]
+debug = "line-tables-only"

@@ -27,6 +27,7 @@ const LAYERS: [(&str, &[&str]); 9] = [
             "pmev-contract",
             "pmev-store",
             "pmev-cas",
+            "pmev-sandbox",
             "pmev-scheduler",
             "pmev-arbiter",
         ],
@@ -308,7 +309,7 @@ mod tests {
         // Reached through pmev-cas as well.
         assert!(found
             .iter()
-            .any(|v| v.starts_with("pmev-server must not reach pmev-sandbox")));
+            .any(|v| v.starts_with("pmev-scheduler must not reach pmev-sandbox")));
     }
 
     #[test]

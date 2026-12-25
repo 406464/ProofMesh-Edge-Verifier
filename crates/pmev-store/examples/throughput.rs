@@ -71,8 +71,11 @@ fn filter(worker: &str) -> ClaimFilter {
         lane_id: "l1".into(),
         worker_id: worker.into(),
         capabilities: vec![CAPABILITY.into()],
+        environment_ids: vec!["lean436".into()],
         ip_prefix_16: worker.into(),
         start_ttl_ms: TTL,
+        trusted: false,
+        memory_cap_mb: 4_096,
         request_id: None,
     }
 }
@@ -208,7 +211,6 @@ fn main() {
                     sha256: sha("kproof"),
                     size_bytes: 1,
                 },
-                settle_ttl_ms: TTL,
             };
             store.submit(submission, NOW + 5).map(drop)
         })

@@ -32,7 +32,7 @@ pub(crate) fn enum_text<T: Serialize>(value: &T) -> Result<String> {
 
 pub(crate) fn parse_enum<T: DeserializeOwned>(text: String) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(text))
-        .map_err(|_| StoreError::Corrupt("unexpected enum value".into()))
+        .map_err(|_| StoreError::BadRecord("unexpected enum value".into()))
 }
 
 pub(crate) fn check(ok: bool, message: &'static str) -> Result<()> {

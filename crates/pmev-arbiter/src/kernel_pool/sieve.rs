@@ -15,7 +15,7 @@ const TOLERATED_TAINT: &str = "olean_library_unsafe_skipped";
 /// Codes that mean a declaration was checked and is wrong. A code that is not listed, also
 /// one a later kernel adds, says nothing about the proof: calling it rejected would end the
 /// author's delivery for good (docs/DECISIONS.md D15).
-const REJECTED_CODES: [&str; 16] = [
+const REJECTED_CODES: [&str; 15] = [
     "TYPE_MISMATCH",
     "LAM_DOM_MISMATCH",
     "FUNCTION_EXPECTED",
@@ -77,7 +77,9 @@ fn parse(line: &[u8]) -> Result<Value, Fault> {
 fn parse_for(line: &[u8], id: &str) -> Result<Value, Fault> {
     let value = parse(line)?;
     if value["id"] != id {
-        return Err(Fault::Protocol("response belongs to another request".into()));
+        return Err(Fault::Protocol(
+            "response belongs to another request".into(),
+        ));
     }
     Ok(value)
 }
@@ -127,9 +129,7 @@ fn read_verdict(value: &Value) -> Result<Reply, Fault> {
             let kind = match code(&error) {
                 Some("DISALLOWED_AXIOM") => KernelFailureKind::NotAllowed,
                 Some(code) if REJECTED_CODES.contains(&code) => KernelFailureKind::ProofRejected,
-                Some(code) if MISSING_CODES.contains(&code) => {
-                    KernelFailureKind::MissingDependency
-                }
+                Some(code) if MISSING_CODES.contains(&code) => KernelFailureKind::MissingDependency,
                 _ => KernelFailureKind::NotChecked,
             };
             return failure(kind, error);
@@ -186,7 +186,10 @@ fn read_verdict(value: &Value) -> Result<Reply, Fault> {
 
 /// `CODE` in `[CODE] text`.
 fn code(error: &str) -> Option<&str> {
-    error.strip_prefix('[')?.split_once(']').map(|(code, _)| code)
+    error
+        .strip_prefix('[')?
+        .split_once(']')
+        .map(|(code, _)| code)
 }
 
 fn strings(value: &Value) -> Option<Vec<String>> {
@@ -315,7 +318,10 @@ mod tests {
     #[test]
     fn oneshot_reports_must_match_the_exit_code() {
         let report = json!({"runs": [accepted()]}).to_string();
-        assert!(read_oneshot(report.as_bytes(), Some(0)).unwrap().result.is_ok());
+        assert!(read_oneshot(report.as_bytes(), Some(0))
+            .unwrap()
+            .result
+            .is_ok());
         for exit in [Some(1), None] {
             assert!(read_oneshot(report.as_bytes(), exit).is_err());
         }

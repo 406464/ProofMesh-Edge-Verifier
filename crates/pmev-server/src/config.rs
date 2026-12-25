@@ -134,8 +134,14 @@ pub struct ServerConfig {
     pub admin: Option<AdminConfig>,
     pub edge: Option<EdgeConfig>,
     pub limits: ConnectionLimits,
-    /// How long settled jobs stay answerable.
-    pub retention: Duration,
+    /// Delete jobs this long after they settled. `None` keeps them.
+    pub retention: Option<Duration>,
+    /// Off during a trial run next to the previous verifier: notices are stored, but
+    /// the Host is not told to demote anyone.
+    pub deliver_quarantine: bool,
+    /// How long a formal job is retried after a fault, counted from its enqueueing.
+    /// Then it ends with a signed fault. Jobs nobody started are not affected.
+    pub job_limit: Duration,
 }
 
 const DEFAULT_BIND: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8791);
@@ -199,13 +205,16 @@ impl ServerConfig {
             limits.max_connections as u64,
         )? as usize;
 
-        // The Host treats an unknown request as lost, so it must be able to stay away
-        // for days without missing a verdict.
-        let retention = Duration::from_secs(env.number(
-            "PM_VERIFY_RETENTION_SECS",
-            3_600..=31_536_000,
-            7 * 86_400,
-        )?);
+        // The Host treats an unknown request as lost, so nothing expires by default.
+        let retention = match env.number("PM_VERIFY_RETENTION_SECS", 0..=315_360_000, 0)? {
+            0 => None,
+            seconds if seconds < 86_400 => {
+                return err("PM_VERIFY_RETENTION_SECS must be 0 or at least 86400")
+            }
+            seconds => Some(Duration::from_secs(seconds)),
+        };
+        let deliver_quarantine = !env.flag("PM_VERIFY_HOLD_QUARANTINE_NOTICES")?;
+        let job_limit = env.number("PM_VERIFY_JOB_LIMIT_SECS", 3_600..=2_592_000, 86_400)?;
 
         let edge = EdgeConfig::load(&env)?;
         if edge.is_some() && callback.is_none() {
@@ -221,6 +230,8 @@ impl ServerConfig {
             edge,
             limits,
             retention,
+            deliver_quarantine,
+            job_limit: Duration::from_secs(job_limit),
         };
         config.check_isolation(allow_non_loopback)?;
         Ok(config)
@@ -361,10 +372,9 @@ fn lane_from(
         return err(format!("{} is not a valid identifier", var("ENVIRONMENT")));
     }
     let lane = match LeanLane::from_scope(&capability, &environment) {
-        Some(LeanLane::L1Draft) | None => {
-            return err(format!("{prefix}* does not describe a supported lane"))
-        }
-        Some(lane) => lane,
+        // Drafts share the L1 lane; DAG jobs have an interface of their own.
+        Some(lane) if !lane.is_draft() && !lane.is_dag() => lane,
+        _ => return err(format!("{prefix}* does not describe a supported lane")),
     };
     let id = if capability == "lean4:l1-glue" {
         "L1_GLUE"
@@ -446,7 +456,7 @@ fn retired_keys(
 
 /// Typed access to variables, shared with the other listeners of this crate.
 pub(crate) struct Env<'a> {
-    lookup: &'a dyn Fn(&str) -> Result<Option<String>, ConfigError>,
+    pub(crate) lookup: &'a dyn Fn(&str) -> Result<Option<String>, ConfigError>,
 }
 
 impl Env<'_> {
@@ -532,7 +542,7 @@ impl Env<'_> {
     }
 }
 
-fn existing_directory(name: &str, raw: &str) -> Result<PathBuf, ConfigError> {
+pub(crate) fn existing_directory(name: &str, raw: &str) -> Result<PathBuf, ConfigError> {
     let path = Path::new(raw);
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return err(format!("{name} must be an absolute path without `..`"));
@@ -546,7 +556,7 @@ fn existing_directory(name: &str, raw: &str) -> Result<PathBuf, ConfigError> {
 
 /// HTTPS anywhere, or plain HTTP to a literal loopback address. No credentials,
 /// path, query or fragment.
-fn validate_origin(name: &str, raw: &str) -> Result<String, ConfigError> {
+pub(crate) fn validate_origin(name: &str, raw: &str) -> Result<String, ConfigError> {
     let invalid = || {
         ConfigError(format!(
             "{name} must be an https:// origin, or http:// on a loopback address"
@@ -628,6 +638,8 @@ mod tests {
         assert_eq!(config.lanes[0].id, "L1");
         assert_eq!(config.lanes[0].bind, "127.0.0.1:8791".parse().unwrap());
         assert!(config.admin.is_none() && config.callback.is_none());
+        assert!(config.retention.is_none(), "verdicts are kept");
+        assert!(config.deliver_quarantine);
     }
 
     #[test]
@@ -717,6 +729,7 @@ mod tests {
             ("PM_VERIFY_CAPABILITY", "lean4:l1-draft", "supported lane"),
             ("PM_VERIFY_CAPABILITY", "python", "supported lane"),
             ("PM_VERIFY_MAX_CONNECTIONS", "0", "between"),
+            ("PM_VERIFY_RETENTION_SECS", "3600", "at least 86400"),
             ("PM_VERIFY_ALLOW_NON_LOOPBACK", "yes", "0 or 1"),
             ("PM_VERIFY_HOST_URL", "https://host.example", "set together"),
             ("PM_VERIFY_ADMIN_BIND", "127.0.0.1:9100", "set together"),

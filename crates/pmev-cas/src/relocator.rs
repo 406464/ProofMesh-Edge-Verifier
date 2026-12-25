@@ -147,7 +147,7 @@ pub fn parse_header(bytes: &[u8], part: usize) -> Result<Header, OleanError> {
     let mut githash = [0; 40];
     githash.copy_from_slice(&bytes[40..80]);
     let base_addr = u64_at(bytes, 80).ok_or(OleanError::Truncated { part })?;
-    if base_addr % REGION_ALIGN != 0 || base_addr >= ADDRESS_LIMIT {
+    if !base_addr.is_multiple_of(REGION_ALIGN) || base_addr >= ADDRESS_LIMIT {
         return Err(OleanError::BadBase {
             part,
             base: base_addr,
@@ -174,7 +174,7 @@ impl Part {
     }
 
     fn is_start(&self, offset: u64) -> bool {
-        offset % 8 == 0
+        offset.is_multiple_of(8)
             && usize::try_from(offset / 512)
                 .ok()
                 .and_then(|word| self.starts.get(word))
@@ -279,7 +279,7 @@ impl<F: FnMut(usize, usize, u64)> Scan<'_, F> {
         match tag {
             0..=TAG_MAX_CTOR => {
                 let fields = usize::from(other);
-                if small_size % 8 != 0 || small_size < 8 + 8 * fields {
+                if !small_size.is_multiple_of(8) || small_size < 8 + 8 * fields {
                     return Err(self.bad(start, "invalid constructor size"));
                 }
                 let size = fits(small_size)?;
@@ -410,7 +410,7 @@ fn scan<F: FnMut(usize, usize, u64)>(
             Some(end) if base == next_base && end <= ADDRESS_LIMIT => next_base = end,
             _ => return Err(OleanError::BadBase { part: index, base }),
         }
-        if bytes.len() < FIRST_OBJECT || bytes.len() % 8 != 0 {
+        if bytes.len() < FIRST_OBJECT || !bytes.len().is_multiple_of(8) {
             return Err(OleanError::Truncated { part: index });
         }
         scan.index = index;
@@ -461,7 +461,7 @@ pub fn relocate_group(
         part: 0,
         base: new_base,
     };
-    if new_base % REGION_ALIGN != 0 || new_base >= ADDRESS_LIMIT {
+    if !new_base.is_multiple_of(REGION_ALIGN) || new_base >= ADDRESS_LIMIT {
         return Err(bad_base);
     }
     if let Some(index) = parts.iter().position(|p| p.len() > MAX_PART_BYTES) {
@@ -775,7 +775,7 @@ impl SlotTable {
             let slot = Slot { base, size };
             if !size.is_power_of_two()
                 || size < REGION_ALIGN
-                || base % size != 0
+                || !base.is_multiple_of(size)
                 || !free.take(slot)
             {
                 return Err(SlotError::BadSlot(name));
@@ -1205,7 +1205,7 @@ mod tests {
         slots.sort_by_key(|slot| slot.base);
         for slot in &slots {
             let end = slot.base + slot.size;
-            assert!(slot.size.is_power_of_two() && slot.base % slot.size == 0);
+            assert!(slot.size.is_power_of_two() && slot.base.is_multiple_of(slot.size));
             assert!(slot.base >= POOL_START && end <= POOL_END);
             assert!(end <= POOL_HOLE_START || slot.base >= POOL_HOLE_END);
         }

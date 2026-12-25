@@ -135,8 +135,12 @@ pub async fn start(
             .map_err(|error| StartError::Signer(lane.id.clone(), error))?;
         signers.push((lane.id.clone(), signer));
     }
-    let store = Store::open(&config.state_dir.join("store"), StoreOptions::default())
-        .map_err(StartError::Store)?;
+    let options = StoreOptions {
+        job_limit_ms: u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX),
+        ..StoreOptions::default()
+    };
+    let store =
+        Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
     let metrics = Arc::new(Metrics::default());
     let wake = Arc::new(Notify::new());
     let gates = StoreGates::default();
@@ -198,6 +202,9 @@ pub async fn start(
             shutdown: shutdown.clone(),
         })
         .map_err(StartError::Edge)?;
+        // Finish what nodes have already delivered before anything can expire or be
+        // handed out again (D32). Meanwhile the Host can submit and ask for its jobs.
+        service.recover.await;
         for task in service.tasks {
             server.tasks.spawn(task);
         }
@@ -221,6 +228,9 @@ pub async fn start(
         shutdown.clone(),
     ));
     match &config.callback {
+        Some(_) if !config.deliver_quarantine => tracing::warn!(
+            "PM_VERIFY_HOLD_QUARANTINE_NOTICES is set; quarantine notices are stored but not delivered"
+        ),
         Some(callback) => {
             let client = QuarantineClient::new(callback).map_err(|_| StartError::Callback)?;
             server
@@ -234,7 +244,9 @@ pub async fn start(
     Ok(server)
 }
 
-/// End expired leases once per second.
+/// End expired leases once per second. Also the one place that reports a damaged
+/// database: from then on the store refuses every call, while the process stays up so
+/// that it is not restarted into the same damage over and over.
 async fn run_reaper(
     store: Store,
     gate: BlockingGate,
@@ -243,6 +255,12 @@ async fn run_reaper(
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
+        if store.is_damaged() {
+            tracing::error!(
+                "the database is damaged; all work has stopped until it is restored from a backup"
+            );
+            return stopped(&mut shutdown).await;
+        }
         let pass = {
             let store = store.clone();
             gate.run(move || {
@@ -253,7 +271,7 @@ async fn run_reaper(
             .await
         };
         if let Ok(summary) = pass {
-            let ended = summary.requeued.len() + summary.exhausted.len();
+            let ended = summary.requeued.len() + summary.exhausted.len() + summary.timed_out.len();
             metrics.leases_reaped.add(ended as u64);
             if !summary.requeued.is_empty() {
                 wake.notify_waiters();
@@ -273,18 +291,22 @@ async fn run_reaper(
 async fn run_pruner(
     store: Store,
     signers: Vec<(String, ReceiptSigner)>,
-    retention: Duration,
+    retention: Option<Duration>,
     gate: BlockingGate,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let signers = Arc::new(signers);
-    let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
     {
         let store = store.clone();
         let _ = gate
             .run(move || store.sweep_payloads().map_err(store_error))
             .await;
     }
+    let Some(retention) = retention else {
+        stopped(&mut shutdown).await;
+        return;
+    };
+    let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
     loop {
         let pass = {
             let (store, signers) = (store.clone(), signers.clone());

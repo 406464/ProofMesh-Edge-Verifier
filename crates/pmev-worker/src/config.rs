@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use pmev_contract::edge_v2::MAX_CLAIM_TOOLCHAINS;
 use pmev_contract::pm_v1::{is_valid_identifier, is_valid_lean_toolchain};
 use serde::Deserialize;
 
@@ -18,10 +19,7 @@ const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("{context}: {source}")]
-    Io {
-        context: String,
-        source: io::Error,
-    },
+    Io { context: String, source: io::Error },
     #[error("invalid config: {0}")]
     Invalid(String),
     #[error("no access token: set {TOKEN_ENV} or run `pmev-worker enroll`")]
@@ -54,7 +52,9 @@ impl fmt::Debug for Token {
 impl Token {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         let raw = raw.trim();
-        if raw.is_empty() || raw.len() > MAX_TOKEN_BYTES || !raw.bytes().all(|b| b.is_ascii_graphic())
+        if raw.is_empty()
+            || raw.len() > MAX_TOKEN_BYTES
+            || !raw.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err(ConfigError::BadToken);
         }
@@ -72,7 +72,9 @@ impl Token {
             return Self::parse(&raw);
         }
         let opened = match open_no_follow(file) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(ConfigError::NoToken),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(ConfigError::NoToken)
+            }
             other => other.map_err(io_error("open token file"))?,
         };
         if !is_owner_only(&opened, file).map_err(io_error("inspect token file"))? {
@@ -227,7 +229,7 @@ pub struct PackTrustRoot {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct YieldPolicy {
-    /// 主人正在使用机器时不领新任务。已经开始的任务以低优先级跑完。
+    /// 主人正在使用机器时不领新任务。已经开始的任务会跑完。
     pub when_active: bool,
     /// 键鼠空闲多久算离开。
     pub idle_secs: u64,
@@ -248,6 +250,17 @@ impl Default for YieldPolicy {
     }
 }
 
+/// `kproof-export` 程序。没有它就只接草稿任务。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KproofExport {
+    /// 请放在专用目录里：Windows 上会给所在目录加一条沙箱只读权限。
+    pub program: PathBuf,
+    pub sha256: String,
+    /// 构建它的 Lean 版本，例如 `4.36.0`。olean 格式随版本变化。
+    pub lean_version: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -260,6 +273,8 @@ pub struct Config {
     /// 工具链名到安装目录。Windows 上会给目录加一条沙箱只读权限，请指定专用副本。
     #[serde(default)]
     pub toolchains: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub kproof_export: Option<KproofExport>,
     /// 同时执行的任务数。
     #[serde(default = "default_slots")]
     pub slots: u16,
@@ -358,6 +373,23 @@ impl Config {
                 .iter()
                 .all(|(name, path)| is_valid_lean_toolchain(name) && path.is_absolute()),
             "toolchains must map leanprover/lean4:vX.Y.Z to absolute paths",
+        )?;
+        // 领单时要逐个报给中心，协议有上限。
+        require(
+            self.toolchains.len() <= MAX_CLAIM_TOOLCHAINS,
+            "too many toolchains",
+        )?;
+        require(
+            self.kproof_export.as_ref().is_none_or(|export| {
+                export.program.is_absolute()
+                    && export.sha256.len() == 64
+                    && export.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && is_valid_lean_toolchain(&format!(
+                        "leanprover/lean4:v{}",
+                        export.lean_version
+                    ))
+            }),
+            "kproof_export needs an absolute program path, its SHA-256 and a Lean version",
         )
     }
 }
@@ -390,10 +422,13 @@ mod tests {
             r#","isp_region_tag":"a b""#,
             r#","toolchains":{"leanprover/lean4:v4.36.0":"relative"}"#,
             r#","toolchains":{"../x":"/abs"}"#,
+            r#","kproof_export":{"program":"relative","sha256":"","lean_version":"4.36.0"}"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        let error = parse(r#","pmt_secretvalue":"pmt_other""#).unwrap_err().to_string();
+        let error = parse(r#","pmt_secretvalue":"pmt_other""#)
+            .unwrap_err()
+            .to_string();
         assert!(!error.contains("pmt_"), "{error}");
     }
 
@@ -409,7 +444,10 @@ mod tests {
         let file = dir.path().join("token");
         let env = Token::load(Some("pmt_env".into()), &file).unwrap();
         assert_eq!(env.expose(), "pmt_env");
-        assert!(matches!(Token::load(None, &file), Err(ConfigError::NoToken)));
+        assert!(matches!(
+            Token::load(None, &file),
+            Err(ConfigError::NoToken)
+        ));
     }
 
     #[cfg(any(unix, windows))]

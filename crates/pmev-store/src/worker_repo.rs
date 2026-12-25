@@ -144,7 +144,7 @@ fn worker_record(r: &Row<'_>) -> Result<WorkerRecord> {
             member_id: r.get(1)?,
             display_name: r.get(2)?,
             memory_tier: MemoryTier::try_from(r.get::<_, u8>(3)?)
-                .map_err(|_| StoreError::Corrupt("invalid memory tier".into()))?,
+                .map_err(|_| StoreError::BadRecord("invalid memory tier".into()))?,
             total_ram_mb: count(4)?,
             sandbox_cap_ram_mb: count(5)?,
             zram_cap_mb: count(6)?,
@@ -210,11 +210,6 @@ pub(crate) fn quarantine(
         params![id, canary_id],
     )?;
     let revoked = revoke_worker_leases(conn, id, now)?;
-    conn.execute(
-        "DELETE FROM quorum_votes WHERE worker_id = ?1 AND job_id IN
-            (SELECT job_id FROM jobs WHERE state NOT IN ('completed', 'exhausted'))",
-        [id],
-    )?;
     conn.execute(
         "INSERT INTO quarantine_outbox (worker_id, member_id, reason, canary_kind,
             sample_request_id, detected_at_ms, next_retry_at_ms)
