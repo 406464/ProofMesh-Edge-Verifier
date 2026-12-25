@@ -257,6 +257,10 @@ impl Center {
     }
 
     fn attach(&mut self) {
+        self.attach_with_threads(1);
+    }
+
+    fn attach_with_threads(&mut self, threads: usize) {
         self.round += 1;
         let dir = self.dir.path().join(format!("central-{}", self.round));
         let toolchain = dir.join("toolchain");
@@ -272,7 +276,7 @@ impl Center {
         let base = Arc::new(BaseInventory::new(TOOLCHAIN, vec![root]).unwrap());
         let staging = Staging::open(&dir.join("staging")).unwrap();
         let limits = PoolLimits {
-            workers: 1,
+            workers: threads,
             max_waiting: 8,
             queue_timeout: Duration::from_secs(60),
             startup_timeout: Duration::from_secs(60),
@@ -315,9 +319,20 @@ impl Center {
             reviewer: Arc::new(reviewer),
             sieve,
             official,
-            threads: 1,
+            threads,
         };
         self.review.attach("env-v1", kernels).unwrap();
+    }
+
+    fn wait_ready(&self) {
+        let start = Instant::now();
+        while self.review.pass().unwrap() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "kernels never ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn enqueue(&self, id: &str) {
@@ -736,4 +751,156 @@ async fn running_reviews_are_recorded_before_the_end() {
         .unwrap();
     // Too late for new kernels.
     assert!(lock(&center.review.attached).is_none());
+}
+
+#[test]
+fn round_robin_fairness_interleaves_members_on_single_thread() {
+    let mut center = Center::new();
+    center.attach_with_threads(1);
+    center.wait_ready();
+
+    // Deliver 3 certificates from member-a first, then 2 from member-b.
+    for id in ["a1", "a2", "a3"] {
+        center.enqueue(id);
+        assert!(center.deliver("a", id, PROOF));
+    }
+    for id in ["b1", "b2"] {
+        center.enqueue(id);
+        assert!(center.deliver("b", id, PROOF));
+    }
+
+    let mut dispatched_members = Vec::new();
+    for step in 0..5 {
+        center.review.pass().unwrap();
+        let active: Vec<(String, String)> = lock(&center.review.state)
+            .reviewing
+            .iter()
+            .map(|(req, work)| (req.clone(), work.member_id.clone()))
+            .collect();
+        assert_eq!(active.len(), 1, "step {step}: {active:?}");
+        dispatched_members.push(active[0].1.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock(&center.review.inbox.results).is_empty() {
+            assert!(Instant::now() < deadline, "step {step} never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // Record the final result.
+    center.review.pass().unwrap();
+    for id in ["a1", "a2", "a3", "b1", "b2"] {
+        assert_eq!(center.state(id), COMPLETED, "{id}");
+    }
+    // Strict member alternation: A, B, A, B, A instead of A, A, A, B, B.
+    assert_eq!(
+        dispatched_members,
+        vec!["member-a", "member-b", "member-a", "member-b", "member-a"]
+    );
+}
+
+#[test]
+fn slow_member_does_not_starve_other_member_with_multiple_threads() {
+    let mut center = Center::new();
+    // Add a second worker belonging to the SAME member (mixed case to test normalization).
+    center
+        .store
+        .register_worker(
+            WorkerProfile {
+                worker_id: "worker-a2".into(),
+                member_id: "MEMBER-A".into(),
+                display_name: None,
+                memory_tier: MemoryTier::T1_16G,
+                total_ram_mb: 16_384,
+                sandbox_cap_ram_mb: 8_192,
+                zram_cap_mb: 0,
+                cpu_logical_cores: 8,
+                nat_type: NatType::Cone,
+                uplink_kbps: 20_000,
+                isp_region_tag: "test".into(),
+                iroh_node_id: None,
+            },
+            now_ms(),
+        )
+        .unwrap();
+
+    center.attach_with_threads(2);
+    center.wait_ready();
+
+    // Hold sieve so member-a's first certificate stays active on thread 1.
+    let hold = center.sieve.dir.path().join("hold");
+    fs::write(&hold, "").unwrap();
+
+    center.enqueue("a1");
+    assert!(center.deliver("a", "a1", PROOF));
+    center.review.pass().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while center.sieve.checks() < 1 {
+        assert!(Instant::now() < deadline, "a1 never reached sieve");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Queue a second certificate for member-a (via worker-a2 / MEMBER-A) and one for member-b.
+    center.enqueue("a2");
+    assert!(center.deliver("a2", "a2", PROOF));
+    center.enqueue("b1");
+    assert!(center.deliver("b", "b1", PROOF));
+
+    // Even if the round-robin cursor currently favors member-a next, per_member_cap = 1
+    // prevents member-a from taking the second thread while member-b is waiting.
+    lock(&center.review.state)
+        .last_member
+        .insert("env-v1".into(), "member-b".into());
+
+    center.review.pass().unwrap();
+    let active: BTreeSet<String> = lock(&center.review.state)
+        .reviewing
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        active,
+        BTreeSet::from(["a1".to_owned(), "b1".to_owned()]),
+        "member-b must get the second thread instead of member-a's second cert"
+    );
+
+    // Release sieve and let all three finish cleanly.
+    fs::remove_file(&hold).unwrap();
+    center.until("all certificates complete", |c| {
+        ["a1", "a2", "b1"].iter().all(|id| c.state(id) == COMPLETED)
+    });
+    for id in ["a1", "a2", "b1"] {
+        assert_eq!(center.receipt(id).outcome, Outcome::Passed);
+    }
+}
+
+#[test]
+fn single_waiting_member_uses_all_threads_without_wasting_capacity() {
+    let mut center = Center::new();
+    center.attach_with_threads(2);
+    center.wait_ready();
+
+    let hold = center.sieve.dir.path().join("hold");
+    fs::write(&hold, "").unwrap();
+
+    for id in ["a1", "a2"] {
+        center.enqueue(id);
+        assert!(center.deliver("a", id, PROOF));
+    }
+    center.review.pass().unwrap();
+    let active: BTreeSet<String> = lock(&center.review.state)
+        .reviewing
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        active,
+        BTreeSet::from(["a1".to_owned(), "a2".to_owned()]),
+        "solo waiting member should utilize all available review threads"
+    );
+
+    fs::remove_file(&hold).unwrap();
+    center.until("both complete", |c| {
+        ["a1", "a2"].iter().all(|id| c.state(id) == COMPLETED)
+    });
 }
