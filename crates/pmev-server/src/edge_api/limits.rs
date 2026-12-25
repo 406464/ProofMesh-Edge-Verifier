@@ -1,5 +1,11 @@
 //! Token buckets per source address and per node, and the address they are keyed by.
 
+// Exposed here so `p2p_directory` compiles and tests without touching `edge_api.rs`
+// prior to integration; Lead hooks `p2p_directory` into `edge_api.rs` during merge.
+#[allow(dead_code)]
+#[path = "p2p_directory.rs"]
+pub mod p2p_directory;
+
 use axum::http::HeaderMap;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -133,6 +139,86 @@ pub fn source_key(address: IpAddr) -> IpAddr {
     }
 }
 
+/// Whether `address` is a globally routable public unicast IP (D37 §3).
+///
+/// Rejects unspecified, loopback, private, link-local, CGNAT (`100.64.0.0/10`),
+/// multicast, broadcast, documentation, benchmarking, reserved IPv4 blocks, and
+/// non-global IPv6 ranges (ULA `fc00::/7`, link-local `fe80::/10`, multicast, etc.).
+#[allow(dead_code)]
+pub fn is_public_unicast(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let this_network = a == 0;
+            let cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            let ietf_protocol = a == 192 && b == 0 && c == 0;
+            let benchmarking = a == 198 && (b == 18 || b == 19);
+            let reserved_or_broadcast = a >= 240;
+            !(this_network
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || cgnat
+                || ietf_protocol
+                || benchmarking
+                || reserved_or_broadcast)
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, ..] = v6.segments();
+            // Globally routable IPv6 unicast space is 2000::/3, excluding special-purpose
+            // non-global allocations (documentation 2001:db8::/32, benchmarking 2001:2::/48,
+            // ORCHID/ORCHIDv2 2001:10::/28 and 2001:20::/28). This also excludes ::, ::1,
+            // ULA (fc00::/7), link-local (fe80::/10), site-local, discard, NAT64, and multicast.
+            let global_unicast_range = (s0 & 0xe000) == 0x2000;
+            let documentation = s0 == 0x2001 && s1 == 0x0db8;
+            let benchmarking = s0 == 0x2001 && s1 == 0x0002 && s2 == 0;
+            let orchid = s0 == 0x2001 && ((s1 & 0xfff0) == 0x0010 || (s1 & 0xfff0) == 0x0020);
+            global_unicast_range && !(documentation || benchmarking || orchid)
+        }
+    }
+}
+
+/// Derive a node's P2P-advertisable source IP from an authenticated connection (D37 §3).
+///
+/// - When `peer` is NOT in `trusted_proxies`, `X-Forwarded-For` is ignored completely and
+///   `peer` is returned only if it is a public unicast IP (so an unconfigured private or
+///   loopback reverse proxy returns `None` and is never advertised).
+/// - When `peer` IS in `trusted_proxies`, walks `X-Forwarded-For` from right to left to
+///   find the rightmost untrusted hop, returning it only if it is a public unicast IP.
+///   Missing, malformed, or proxy-only `X-Forwarded-For` headers return `None` so a proxy's
+///   own address is never advertised as a node address.
+#[allow(dead_code)]
+pub fn p2p_source_ip(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpAddr],
+) -> Option<IpAddr> {
+    let is_proxy = |addr: IpAddr| trusted_proxies.iter().any(|p| p.to_canonical() == addr);
+    let peer = peer.to_canonical();
+    if !is_proxy(peer) {
+        return is_public_unicast(peer).then_some(peer);
+    }
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(value) = value.to_str() else {
+            return None;
+        };
+        for hop in value.rsplit(',') {
+            let Ok(address) = hop.trim().parse::<IpAddr>() else {
+                return None;
+            };
+            let canonical = address.to_canonical();
+            if !is_proxy(canonical) {
+                return is_public_unicast(canonical).then_some(canonical);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +294,111 @@ mod tests {
         assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
         assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
         assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
+    }
+
+    #[test]
+    fn public_unicast_rejects_non_public_and_special_ranges() {
+        let ok = |s: &str| is_public_unicast(s.parse().unwrap());
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "::ffff:93.184.216.34",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(ok(public), "expected public unicast: {public}");
+        }
+        for rejected in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.7",
+            "203.0.113.9",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "100::1",
+            "64:ff9b::1",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+        ] {
+            assert!(!ok(rejected), "expected rejected: {rejected}");
+        }
+    }
+
+    #[test]
+    fn p2p_source_ip_enforces_trusted_proxies_and_never_exposes_proxy_ip() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "6.6.6.6, 93.184.216.34".parse().unwrap());
+        headers.append("x-forwarded-for", "10.0.0.2".parse().unwrap());
+        let proxies = [ip("10.0.0.1"), ip("10.0.0.2")];
+
+        // Direct public client: XFF ignored, direct peer returned.
+        assert_eq!(
+            p2p_source_ip(ip("1.1.1.1"), &headers, &proxies),
+            Some(ip("1.1.1.1"))
+        );
+        // Untrusted private proxy: XFF ignored, private peer rejected.
+        assert_eq!(p2p_source_ip(ip("10.0.0.1"), &headers, &[]), None);
+        // Trusted proxy chain: rightmost untrusted public hop extracted.
+        assert_eq!(
+            p2p_source_ip(ip("10.0.0.1"), &headers, &proxies),
+            Some(ip("93.184.216.34"))
+        );
+        assert_eq!(
+            p2p_source_ip(ip("::ffff:10.0.0.1"), &headers, &proxies),
+            Some(ip("93.184.216.34"))
+        );
+        // Public trusted proxy with missing or proxy-only XFF must never expose proxy IP.
+        let public_proxies = [ip("198.41.0.10")];
+        assert_eq!(
+            p2p_source_ip(ip("198.41.0.10"), &HeaderMap::new(), &public_proxies),
+            None
+        );
+        let mut only_proxy = HeaderMap::new();
+        only_proxy.append("x-forwarded-for", "198.41.0.10".parse().unwrap());
+        assert_eq!(
+            p2p_source_ip(ip("198.41.0.10"), &only_proxy, &public_proxies),
+            None
+        );
+        // Trusted proxy with private client hop returns None (does not walk left to spoofed IP).
+        let mut private_client = HeaderMap::new();
+        private_client.append("x-forwarded-for", "1.1.1.1, 192.168.1.9".parse().unwrap());
+        assert_eq!(
+            p2p_source_ip(ip("10.0.0.1"), &private_client, &proxies),
+            None
+        );
+        // Trusted proxy with malformed XFF returns None.
+        let mut garbage = HeaderMap::new();
+        garbage.append("x-forwarded-for", "93.184.216.34, garbage".parse().unwrap());
+        assert_eq!(p2p_source_ip(ip("10.0.0.1"), &garbage, &proxies), None);
     }
 }
