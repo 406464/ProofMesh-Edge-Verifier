@@ -9,6 +9,7 @@ pub mod central_review;
 pub mod central_setup;
 pub mod config;
 pub mod dag_api;
+pub mod dag_driver;
 pub mod edge_api;
 pub mod http_util;
 pub mod internal_api;
