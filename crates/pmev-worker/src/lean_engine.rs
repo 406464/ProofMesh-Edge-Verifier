@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use pmev_cas::local_store::{LocalStore, ResolvedFile, StoreError};
 use pmev_cas::packfile::{
-    ExpectedPack, FileKind, TrustRoot, TrustRootSpec, TrustStore, BASE_NAMESPACES,
+    ExpectedPack, FileKind, TrustRoot, TrustRootLedger, TrustRootSpec, TrustStore, BASE_NAMESPACES,
 };
 use pmev_cas::r2_fetcher::{FetchError, FetchErrorKind, HttpFetcher};
 use pmev_cas::Hash;
@@ -188,7 +188,7 @@ fn sandbox_limits(memory: u64, swap: u64, wall: Duration, fsize_mb: u32) -> Limi
 
 // ---------------------------------------------------------------- 信任根
 
-pub fn trust_store(config: &PackTrustRoot) -> Result<TrustStore, ConfigError> {
+pub fn trust_root(config: &PackTrustRoot) -> Result<TrustRoot, ConfigError> {
     let bad = |message: String| ConfigError::Invalid(format!("pack_trust_root: {message}"));
     let keys = |keys: &[String]| -> Result<Vec<[u8; 32]>, ConfigError> {
         keys.iter()
@@ -203,7 +203,7 @@ pub fn trust_store(config: &PackTrustRoot) -> Result<TrustStore, ConfigError> {
     let mut reserved: BTreeSet<String> =
         BASE_NAMESPACES.iter().map(|name| (*name).into()).collect();
     reserved.extend(config.reserved_namespaces.iter().cloned());
-    let root = TrustRoot::new(TrustRootSpec {
+    TrustRoot::new(TrustRootSpec {
         version: config.version,
         base_keys: keys(&config.base_keys)?,
         base_threshold: config.base_threshold,
@@ -211,8 +211,7 @@ pub fn trust_store(config: &PackTrustRoot) -> Result<TrustStore, ConfigError> {
         extension_threshold: config.extension_threshold,
         reserved_namespaces: reserved.into_iter().collect(),
     })
-    .map_err(|error| bad(error.to_string()))?;
-    Ok(TrustStore::new(root))
+    .map_err(|error| bad(error.to_string()))
 }
 
 // ---------------------------------------------------------------- 引擎
@@ -223,14 +222,23 @@ pub struct EngineConfig {
     /// 必须与 `store` 在同一个卷上，才能硬链接。
     pub jobs_root: PathBuf,
     pub fetcher: HttpFetcher,
-    /// 没有信任根时，凡是需要依赖包的任务一律拒绝。
-    pub trust: Option<TrustStore>,
+    /// 持久化的信任根账本；没有信任根时，凡是需要依赖包的任务一律拒绝。
+    pub trust: Option<TrustRootLedger>,
+    /// 可选的信任根轮转基地址（未配置时仍可采信中心在认证心跳里下发的地址）。
+    pub trust_root_base_url: Option<String>,
     pub threads: u16,
     pub home: Option<PathBuf>,
 }
 
 pub struct LeanEngine {
-    config: EngineConfig,
+    toolchains: BTreeMap<String, Toolchain>,
+    store: LocalStore,
+    jobs_root: PathBuf,
+    fetcher: HttpFetcher,
+    trust: Option<Mutex<TrustRootLedger>>,
+    trust_root_base_url: Option<String>,
+    threads: u16,
+    home: Option<PathBuf>,
     sandbox: Box<dyn SandboxRunner>,
     exporter: Option<Box<dyn KproofExporter>>,
     /// 本机从源码编译过的模块：键为模块名和公开 olean 的哈希，值为整组产物。
@@ -264,7 +272,14 @@ impl LeanEngine {
             log!("removed {removed} leftover job directories");
         }
         Ok(Self {
-            config,
+            toolchains: config.toolchains,
+            store: config.store,
+            jobs_root: config.jobs_root,
+            fetcher: config.fetcher,
+            trust: config.trust.map(Mutex::new),
+            trust_root_base_url: config.trust_root_base_url,
+            threads: config.threads,
+            home: config.home,
             sandbox,
             exporter: None,
             builds: Mutex::default(),
@@ -276,7 +291,7 @@ impl LeanEngine {
     /// 领单时能力与工具链是分开上报的，说不出“只有某个版本能做正式档”，
     /// 所以有一个工具链导不出就整体不接正式档，免得接到做不了的任务。
     pub fn enable_export(&mut self, exporter: Box<dyn KproofExporter>) -> Result<(), String> {
-        for (name, toolchain) in &self.config.toolchains {
+        for (name, toolchain) in &self.toolchains {
             self.probe_export(&*exporter, toolchain)
                 .map_err(|error| format!("{name}: {error}"))?;
         }
@@ -290,8 +305,8 @@ impl LeanEngine {
         toolchain: &Toolchain,
     ) -> Result<(), String> {
         let workspace = JobWorkspace::assemble(
-            self.config.store.root(),
-            &self.config.jobs_root,
+            self.store.root(),
+            &self.jobs_root,
             "probe",
             &[],
             CrossVolume::Reject,
@@ -364,26 +379,26 @@ impl LeanEngine {
             return Ok(Vec::new());
         }
         let trust = self
-            .config
             .trust
             .as_ref()
-            .ok_or(FetchFailure::NoTrustRoot)?;
-        let fetcher = self
-            .config
-            .fetcher
-            .with_cancel(Arc::clone(control.cancel_flag()));
-        let store = &self.config.store;
+            .ok_or(FetchFailure::NoTrustRoot)?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store()
+            .clone();
+        let fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
+        let store = &self.store;
         let mut files: Vec<ResolvedFile> = Vec::new();
         for (pack, names) in wanted.into_values() {
             let all;
             let names: Vec<&str> = match &names {
                 Some(names) => names.iter().copied().collect(),
                 None => {
-                    all = whole_pack(&fetcher, pack, toolchain, trust, store)?;
+                    all = whole_pack(&fetcher, pack, toolchain, &trust, store)?;
                     all.iter().map(String::as_str).collect()
                 }
             };
-            for module in fetcher.install_pack(pack, toolchain, &names, trust, store)? {
+            for module in fetcher.install_pack(pack, toolchain, &names, &trust, store)? {
                 files.extend(module.files);
             }
         }
@@ -402,8 +417,8 @@ impl LeanEngine {
 
     fn assemble(&self, name: &str, files: &[ResolvedFile]) -> Result<JobWorkspace, SandboxError> {
         JobWorkspace::assemble(
-            self.config.store.root(),
-            &self.config.jobs_root,
+            self.store.root(),
+            &self.jobs_root,
             name,
             &entries(files),
             CrossVolume::Reject,
@@ -414,8 +429,8 @@ impl LeanEngine {
         let mut redact = Redactor::default();
         redact.add(workspace.root(), "<job>");
         redact.add(&toolchain.root, "<toolchain>");
-        redact.add(self.config.store.root(), "<cache>");
-        if let Some(home) = &self.config.home {
+        redact.add(self.store.root(), "<cache>");
+        if let Some(home) = &self.home {
             redact.add(home, "<home>");
         }
         redact
@@ -435,7 +450,7 @@ impl LeanEngine {
             "-M".to_owned(),
             spec.memory_cap_mb.to_string(),
             "-j".to_owned(),
-            self.config.threads.to_string(),
+            self.threads.to_string(),
             format!("-DmaxHeartbeats={}", spec.max_heartbeats),
             "-DautoImplicit=false".to_owned(),
             "--json".to_owned(),
@@ -500,7 +515,7 @@ impl LeanEngine {
                     "a compiled dependency differs from the expected module",
                 ));
             }
-            let file = self.config.store.put_bytes(hash, &bytes).map_err(|error| {
+            let file = self.store.put_bytes(hash, &bytes).map_err(|error| {
                 let class = match error {
                     StoreError::CapacityExceeded { .. } => FailureClass::ResourceLimit,
                     _ => FailureClass::Environment,
@@ -547,7 +562,7 @@ impl LeanEngine {
                 Some(ResolvedFile {
                     kind,
                     target: format!("{relative}{}", kind.extension()),
-                    file: self.config.store.get(&hash)?,
+                    file: self.store.get(&hash)?,
                 })
             })
             .collect()
@@ -592,7 +607,7 @@ impl LeanEngine {
         control: &JobControl,
     ) -> Result<Submission, Submission> {
         let spec = &job.execution_spec;
-        let toolchain = self.config.toolchains.get(&spec.toolchain).ok_or_else(|| {
+        let toolchain = self.toolchains.get(&spec.toolchain).ok_or_else(|| {
             infra_fault(FailureClass::Environment, "the toolchain is not installed")
         })?;
         let run = Run {
@@ -611,11 +626,7 @@ impl LeanEngine {
             let files = self.build_dependency(&build, &run, &prepared.workspace)?;
             prepared
                 .workspace
-                .add_library_files(
-                    self.config.store.root(),
-                    &entries(&files),
-                    CrossVolume::Reject,
-                )
+                .add_library_files(self.store.root(), &entries(&files), CrossVolume::Reject)
                 .map_err(|error| run.sandbox_fault(&error))?;
             prepared.files.extend(files);
         }
@@ -743,7 +754,7 @@ impl JobEngine for LeanEngine {
     type Prepared = PreparedJob;
 
     fn capabilities(&self) -> BTreeSet<String> {
-        if self.config.toolchains.is_empty() {
+        if self.toolchains.is_empty() {
             return BTreeSet::new();
         }
         let formal = self.exporter.as_ref().map(|_| FORMAL_CAPABILITIES);
@@ -756,7 +767,64 @@ impl JobEngine for LeanEngine {
     }
 
     fn toolchains(&self) -> BTreeSet<String> {
-        self.config.toolchains.keys().cloned().collect()
+        self.toolchains.keys().cloned().collect()
+    }
+
+    fn trust_root_version(&self) -> Option<u64> {
+        self.trust.as_ref().map(|ledger| {
+            ledger
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .version()
+        })
+    }
+
+    fn sync_trust_root(
+        &self,
+        min_version: u64,
+        announced_base_url: Option<&str>,
+    ) -> Result<u64, String> {
+        let Some(ledger) = &self.trust else {
+            return Err("no pack_trust_root configured".to_owned());
+        };
+        let mut guard = ledger.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.version() >= min_version {
+            return Ok(guard.version());
+        }
+        let mut candidates: Vec<&str> = Vec::with_capacity(2);
+        if let Some(configured) = self.trust_root_base_url.as_deref() {
+            candidates.push(configured);
+        }
+        if let Some(announced) = announced_base_url {
+            if !candidates.contains(&announced) {
+                candidates.push(announced);
+            }
+        }
+        if candidates.is_empty() {
+            return Err("no trust_root_base_url configured or announced".to_owned());
+        }
+        let mut last_error: Option<String> = None;
+        for base_url in candidates {
+            match self
+                .fetcher
+                .rotate_ledger(base_url, min_version, &mut guard)
+            {
+                Ok(version) if version >= min_version => return Ok(version),
+                Ok(version) => {
+                    last_error = Some(format!(
+                        "trust root reached v{version}, still below required v{min_version}"
+                    ));
+                }
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                }
+            }
+        }
+        if guard.version() >= min_version {
+            Ok(guard.version())
+        } else {
+            Err(last_error.unwrap_or_else(|| "trust root rotation failed".to_owned()))
+        }
     }
 
     fn prepare(
@@ -766,7 +834,7 @@ impl JobEngine for LeanEngine {
     ) -> Result<PreparedJob, DeclineReason> {
         let spec = &job.execution_spec;
         let lease = &job.lease.lease_id;
-        if !self.config.toolchains.contains_key(&spec.toolchain) {
+        if !self.toolchains.contains_key(&spec.toolchain) {
             log!("{lease}: toolchain {} is not installed", spec.toolchain);
             return Err(DeclineReason::UnsupportedEnvironment);
         }
@@ -829,7 +897,7 @@ impl JobEngine for LeanEngine {
     }
 
     fn store(&self) -> Option<&LocalStore> {
-        Some(&self.config.store)
+        Some(&self.store)
     }
 }
 
