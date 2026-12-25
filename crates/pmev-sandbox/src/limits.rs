@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::outcome::{KillReason, SandboxError};
@@ -56,12 +56,19 @@ pub fn reserve_memory_cap(
     (granted >= MIN_MEMORY_BYTES).then_some(granted)
 }
 
-/// In-process cumulative memory budget shared across concurrent `Sandbox::run`
-/// invocations so direct callers cannot overcommit [`HostMemory::sandbox_cap`].
+/// In-process cumulative memory budget shared across ALL `Sandbox` instances in this
+/// process (e.g. `CenterCompiler` + `CenterCanaryChecker`, or multi-slot workers) so
+/// concurrent sandboxes coordinate on [`HostMemory::sandbox_cap`] (O3).
 #[derive(Debug, Default)]
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) struct MemoryBudget {
     reserved: Mutex<u64>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) fn process_memory_budget() -> &'static MemoryBudget {
+    static PROCESS_BUDGET: LazyLock<MemoryBudget> = LazyLock::new(MemoryBudget::default);
+    &PROCESS_BUDGET
 }
 
 #[derive(Debug)]

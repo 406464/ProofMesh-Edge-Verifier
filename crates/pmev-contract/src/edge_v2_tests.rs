@@ -855,7 +855,21 @@ fn trust_root_fields_are_validated() {
         trust_root_base_url: Some("https://r2.example/roots".into()),
     });
     rejects::<HeartbeatResponse>(&resp, "/min_trust_root_version", json!(0));
-    rejects::<HeartbeatResponse>(&resp, "/trust_root_base_url", json!("http://evil.example/roots"));
+    rejects::<HeartbeatResponse>(
+        &resp,
+        "/trust_root_base_url",
+        json!("http://evil.example/roots"),
+    );
+    rejects::<HeartbeatResponse>(
+        &resp,
+        "/trust_root_base_url",
+        json!("https://r2.example/roots?token=1"),
+    );
+    rejects::<HeartbeatResponse>(
+        &resp,
+        "/trust_root_base_url",
+        json!("https://r2.example/roots#frag"),
+    );
     rejects::<HeartbeatResponse>(&resp, "/min_trust_root_version", json!(null));
 
     // Loopback HTTP is allowed for local testing, and trailing slashes are normalized.

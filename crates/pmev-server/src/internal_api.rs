@@ -335,6 +335,13 @@ async fn status(State(lane): State<Lane>, body: Body) -> Result<Response, ApiErr
                 .store
                 .job_status(&reader.id, &query.request_id)
                 .map_err(store_error)?
+                .filter(|job| {
+                    !LeanLane::from_scope(
+                        &job.view.request.capability,
+                        &job.view.request.environment_id,
+                    )
+                    .is_some_and(LeanLane::is_dag)
+                })
                 .ok_or(ApiError::NOT_FOUND)?
                 .view)
         })

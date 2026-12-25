@@ -270,8 +270,17 @@ fn no_receipt_is_accepted_for_a_module() {
         );
         let job = f.store.job(LANE, id).unwrap().unwrap();
         assert_eq!(job.state, InternalJobState::VerifyingCentral);
-        let view = f.store.job_status(LANE, id).unwrap().unwrap().view;
-        assert_eq!(view.signed, None);
+        // `lean4:dag-module` is internal and hidden from Host `/v1/status` (D30).
+        assert_eq!(f.store.job_status(LANE, id).unwrap(), None);
+        let receipt_json: Option<String> = f
+            .sql()
+            .query_row(
+                "SELECT signed_payload FROM jobs WHERE lane_id = ?1 AND request_id = ?2",
+                [LANE, id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipt_json, None);
     }
 }
 
@@ -326,9 +335,16 @@ fn conclude_dag_module_retires_every_state_idempotently_and_rejects_other_jobs()
         f.store.job(LANE, "dm-queued").unwrap().unwrap().state,
         InternalJobState::Exhausted
     );
-    let view = f.store.job_status(LANE, "dm-queued").unwrap().unwrap().view;
-    view.validate().unwrap();
-    assert_eq!(view.signed, None);
+    assert_eq!(f.store.job_status(LANE, "dm-queued").unwrap(), None);
+    let receipt_json: Option<String> = f
+        .sql()
+        .query_row(
+            "SELECT signed_payload FROM jobs WHERE lane_id = ?1 AND request_id = ?2",
+            [LANE, "dm-queued"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt_json, None);
 
     // 2. Claimed (unstarted) module job.
     f.store.enqueue(dag_module_job("dm-claimed"), T0).unwrap();
@@ -577,4 +593,43 @@ fn dag_settles_as_passed_only_via_complete_dag_passed_with_closure_digest() {
         f.store.dag(LANE, "d").unwrap().unwrap().state,
         InternalJobState::Completed
     );
+}
+
+#[test]
+fn dag_module_jobs_are_hidden_from_host_status_and_lane_stats() {
+    let f = Fixture::new();
+    f.store.enqueue(dag_module_job("dm-hidden"), T0).unwrap();
+
+    // Hidden from `/v1/status` and `/v1/stats` while queued (D30).
+    assert_eq!(f.store.job_status(LANE, "dm-hidden").unwrap(), None);
+    let stats = f.store.lane_stats(LANE, T0).unwrap();
+    assert_eq!(stats.formal.queued, 0);
+    assert_eq!(stats.formal.leased, 0);
+    assert!(stats.active_by_worker.is_empty());
+
+    // Still hidden while leased.
+    let claim = f
+        .store
+        .claim(
+            ClaimFilter {
+                capabilities: vec!["lean4:dag-module".into()],
+                ..filter("a")
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.lease.request_id, "dm-hidden");
+    assert_eq!(f.store.job_status(LANE, "dm-hidden").unwrap(), None);
+    let stats = f.store.lane_stats(LANE, T0 + 1).unwrap();
+    assert_eq!(stats.formal.queued, 0);
+    assert_eq!(stats.formal.leased, 0);
+    assert!(stats.active_by_worker.is_empty());
+
+    // Still hidden after retirement via `conclude_dag_module`.
+    assert_eq!(
+        f.store.conclude_dag_module(LANE, "dm-hidden", T0 + 2),
+        Ok(true)
+    );
+    assert_eq!(f.store.job_status(LANE, "dm-hidden").unwrap(), None);
 }

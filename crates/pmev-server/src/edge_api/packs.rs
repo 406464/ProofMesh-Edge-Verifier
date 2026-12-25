@@ -7,16 +7,14 @@
 use super::assign::EdgeEnvironment;
 use crate::metrics::Metrics;
 use pmev_cas::packfile::{
-    ExpectedPack, TrustRoot, TrustRootSpec, TrustStore, VerifiedManifest, BASE_NAMESPACES,
-    MAX_TRUST_ROOT_LEN,
+    ExpectedPack, TrustRoot, TrustRootLedger, TrustRootLedgerError, TrustRootSpec, TrustStore,
+    VerifiedManifest, BASE_NAMESPACES, MAX_TRUST_ROOT_LEN,
 };
 use pmev_cas::r2_fetcher::HttpFetcher;
 use pmev_cas::Hash;
 use pmev_contract::edge_v2::{trust_root_rotation_url, PackRef};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -77,10 +75,37 @@ pub(super) fn read_trust_root(path: &Path) -> Result<TrustStore, &'static str> {
     Ok(TrustStore::new(root))
 }
 
+enum TrustState {
+    InMemory(TrustStore),
+    Persisted(TrustRootLedger),
+}
+
+impl TrustState {
+    fn store(&self) -> &TrustStore {
+        match self {
+            Self::InMemory(store) => store,
+            Self::Persisted(ledger) => ledger.store(),
+        }
+    }
+
+    fn version(&self) -> u64 {
+        self.store().root().version()
+    }
+
+    fn apply_rotation(&mut self, signed: &[u8]) -> Result<u64, TrustRootLedgerError> {
+        match self {
+            Self::InMemory(store) => {
+                store.rotate(signed)?;
+                Ok(store.root().version())
+            }
+            Self::Persisted(ledger) => ledger.apply_rotation(signed),
+        }
+    }
+}
+
 pub struct PackIndex {
-    trust: Mutex<TrustStore>,
+    trust: Mutex<TrustState>,
     fetcher: HttpFetcher,
-    trust_roots_dir: Option<PathBuf>,
     trust_root_base_url: Option<String>,
     rotation_http: Option<reqwest::Client>,
     metrics: Option<Arc<Metrics>>,
@@ -90,23 +115,32 @@ pub struct PackIndex {
 
 impl PackIndex {
     pub fn new(trust: TrustStore, fetcher: HttpFetcher) -> Self {
-        Self::with_rotation(trust, fetcher, None, None, None)
+        Self {
+            trust: Mutex::new(TrustState::InMemory(trust)),
+            fetcher,
+            trust_root_base_url: None,
+            rotation_http: None,
+            metrics: None,
+            known: Mutex::default(),
+        }
     }
 
-    /// Creates a pack index that replays persisted `v<N>.pmroot` files from `trust_roots_dir`
-    /// on startup and optionally polls `trust_root_base_url` for future rotations.
+    /// Creates a pack index backed by [`TrustRootLedger`] when `trust_roots_dir` is set,
+    /// strictly replaying persisted `v<N>.pmroot` files on startup (failing closed on
+    /// corruption, symlinks, or version gaps) and optionally polling `trust_root_base_url`.
     pub fn with_rotation(
-        mut trust: TrustStore,
+        trust: TrustStore,
         fetcher: HttpFetcher,
         trust_roots_dir: Option<PathBuf>,
         trust_root_base_url: Option<String>,
         metrics: Option<Arc<Metrics>>,
-    ) -> Self {
-        if let Some(dir) = &trust_roots_dir {
-            replay_persisted_roots(&mut trust, dir);
-        }
+    ) -> Result<Self, TrustRootLedgerError> {
+        let state = match trust_roots_dir {
+            Some(dir) => TrustState::Persisted(TrustRootLedger::open(trust.root().clone(), dir)?),
+            None => TrustState::InMemory(trust),
+        };
         if let Some(metrics) = &metrics {
-            metrics.set_trust_root_version(trust.root().version());
+            metrics.set_trust_root_version(state.version());
         }
         let allow_loopback_http = trust_root_base_url
             .as_deref()
@@ -114,15 +148,14 @@ impl PackIndex {
         let rotation_http = trust_root_base_url
             .as_ref()
             .and_then(|_| build_rotation_client(allow_loopback_http).ok());
-        Self {
-            trust: Mutex::new(trust),
+        Ok(Self {
+            trust: Mutex::new(state),
             fetcher,
-            trust_roots_dir,
             trust_root_base_url,
             rotation_http,
             metrics,
             known: Mutex::default(),
-        }
+        })
     }
 
     /// Current active trust root version.
@@ -130,7 +163,6 @@ impl PackIndex {
         self.trust
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .root()
             .version()
     }
 
@@ -139,6 +171,7 @@ impl PackIndex {
         self.trust
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .store()
             .clone()
     }
 
@@ -157,8 +190,8 @@ impl PackIndex {
     }
 
     /// Poll `trust_root_base_url` for consecutive `v<N>.pmroot` rotation documents, verify
-    /// each via [`TrustStore::rotate`], persist it atomically when configured, and advance
-    /// the in-memory trust store. Returns how many rotations were accepted.
+    /// and persist each via [`TrustRootLedger::apply_rotation`], and advance the in-memory
+    /// trust store. Returns how many rotations were accepted.
     pub fn poll_trust_root(&self) -> usize {
         let Some(base_url) = self.trust_root_base_url.as_deref() else {
             return 0;
@@ -177,27 +210,23 @@ impl PackIndex {
                 RotationFetch::Error => break,
             };
             let mut guard = self.trust.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.root().version() != current {
+            if guard.version() != current {
                 continue;
             }
-            let mut candidate = guard.clone();
-            if let Err(error) = candidate.rotate(&bytes) {
-                tracing::warn!(version = next, %error, "refused pack trust root rotation document");
-                break;
-            }
-            if let Some(dir) = &self.trust_roots_dir {
-                if let Err(error) = persist_trust_root(dir, next, &bytes) {
-                    tracing::error!(version = next, %error, "cannot persist rotated pack trust root");
+            match guard.apply_rotation(&bytes) {
+                Ok(new_version) => {
+                    drop(guard);
+                    if let Some(metrics) = &self.metrics {
+                        metrics.set_trust_root_version(new_version);
+                    }
+                    tracing::info!(version = new_version, "rotated pack trust root");
+                    rotated += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(version = next, %error, "refused or failed to persist pack trust root rotation");
                     break;
                 }
             }
-            *guard = candidate;
-            drop(guard);
-            if let Some(metrics) = &self.metrics {
-                metrics.set_trust_root_version(next);
-            }
-            tracing::info!(version = next, "rotated pack trust root");
-            rotated += 1;
         }
         rotated
     }
@@ -408,79 +437,6 @@ async fn fetch_rotation_async(
     }
     tracing::warn!(url = %redacted_url(&url), "too many redirects fetching trust root rotation");
     RotationFetch::Error
-}
-
-fn replay_persisted_roots(trust: &mut TrustStore, dir: &Path) {
-    if !dir.exists() {
-        return;
-    }
-    while let Some(next) = trust.root().version().checked_add(1) {
-        let path = dir.join(format!("v{next}.pmroot"));
-        let bytes = match read_persisted_root(&path) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => break,
-            Err(error) => {
-                tracing::warn!(version = next, %error, "cannot read persisted pack trust root");
-                break;
-            }
-        };
-        if let Err(error) = trust.rotate(&bytes) {
-            tracing::warn!(version = next, %error, "refused persisted pack trust root");
-            break;
-        }
-        tracing::info!(version = next, "replayed persisted pack trust root");
-    }
-}
-
-/// Reads a persisted `.pmroot` file with `O_NOFOLLOW | O_NONBLOCK` on Unix and a strict
-/// [`MAX_TRUST_ROOT_LEN`] size ceiling. Returns `Ok(None)` when the file does not exist.
-fn read_persisted_root(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(not(unix))]
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(io::Error::other("not a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_TRUST_ROOT_LEN as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_TRUST_ROOT_LEN {
-        return Err(io::Error::other("trust root document exceeds size limit"));
-    }
-    Ok(Some(bytes))
-}
-
-/// Persists a verified rotation document atomically (`temp` + `sync_all` + `rename`).
-fn persist_trust_root(dir: &Path, version: u64, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".pmroot-tmp-")
-        .tempfile_in(dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    let target = dir.join(format!("v{version}.pmroot"));
-    temp.persist(&target).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    if let Ok(parent) = File::open(dir) {
-        let _ = parent.sync_all();
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -750,7 +706,8 @@ mod tests {
             Some(roots_dir.clone()),
             Some(base_url.clone()),
             Some(metrics.clone()),
-        );
+        )
+        .unwrap();
         assert_eq!(index.trust_root_version(), 1);
         // Before v2 is published, manifest signed by k2 is untrusted and 404 is benign.
         assert_eq!(index.refresh(&envs), 1);
@@ -765,7 +722,7 @@ mod tests {
         assert_eq!(index.refresh(&envs), 0);
         assert_eq!(index.trust_root_version(), 2);
         assert!(index.manifest(&root_hex).is_some());
-        assert_eq!(fs::read(roots_dir.join("v2.pmroot")).unwrap(), v2_doc);
+        assert_eq!(std::fs::read(roots_dir.join("v2.pmroot")).unwrap(), v2_doc);
 
         // Publish v3.pmroot as well and verify consecutive advance + metric update.
         files
@@ -783,7 +740,8 @@ mod tests {
 
         // Restart from genesis v1 with NO network base URL: persisted v2 and v3 replay cleanly.
         let restarted =
-            PackIndex::with_rotation(v1, HttpFetcher::new(fetch_cfg), Some(roots_dir), None, None);
+            PackIndex::with_rotation(v1, HttpFetcher::new(fetch_cfg), Some(roots_dir), None, None)
+                .unwrap();
         assert_eq!(restarted.trust_root_version(), 3);
     }
 
@@ -814,7 +772,8 @@ mod tests {
             Some(roots_dir.clone()),
             Some(base_url),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(index.poll_trust_root(), 0);
         assert_eq!(index.trust_root_version(), 1);
         assert!(!roots_dir.join("v2.pmroot").exists());
@@ -827,21 +786,22 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let roots_dir = dir.path().join("trust-roots");
-        fs::create_dir_all(&roots_dir).unwrap();
+        std::fs::create_dir_all(&roots_dir).unwrap();
         let k1 = key(1);
         let k2 = key(2);
         let real = dir.path().join("real.pmroot");
         let v2_doc = sign_trust_root(&root_spec(2, &k2), &[k1.clone(), k2]).unwrap();
-        fs::write(&real, &v2_doc).unwrap();
+        std::fs::write(&real, &v2_doc).unwrap();
         std::os::unix::fs::symlink(&real, roots_dir.join("v2.pmroot")).unwrap();
 
-        let index = PackIndex::with_rotation(
+        // Fail-closed: a symlinked persisted rotation causes startup refusal rather than silent rollback.
+        let result = PackIndex::with_rotation(
             TrustStore::new(root_spec(1, &k1)),
             HttpFetcher::new(FetchConfig::default()),
             Some(roots_dir),
             None,
             None,
         );
-        assert_eq!(index.trust_root_version(), 1);
+        assert!(result.is_err());
     }
 }

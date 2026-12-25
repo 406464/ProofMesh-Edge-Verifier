@@ -425,7 +425,12 @@ impl HttpFetcher {
         if current >= target_version {
             return Ok(current);
         }
-        // 提前校验基地址，避免拼出非法 URL 或发出明文 HTTP 请求。
+        // 提前校验基地址，避免拼出非法 URL、含 query/fragment 的地址或发出明文 HTTP 请求。
+        if base_url.contains(['?', '#']) {
+            return Err(FetchError::BadUrl(
+                "trust root base URL must not contain query or fragment",
+            ));
+        }
         self.parse_url(base_url)?;
         let cap = current
             .saturating_add(MAX_TRUST_ROOT_ROTATION_STEPS)

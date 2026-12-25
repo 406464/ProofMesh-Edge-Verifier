@@ -78,6 +78,29 @@ function Fail {
     Write-Error -Message $Message -ErrorAction Stop
 }
 
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList
+    )
+    # In Windows PowerShell 5.1, redirecting stderr (2>&1) while $ErrorActionPreference = 'Stop'
+    # turns any stderr line into an immediate terminating NativeCommandError before $LASTEXITCODE
+    # can be inspected. Temporarily lower ErrorActionPreference inside try/finally.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $FilePath @ArgumentList 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $text = ($raw | ForEach-Object { [string]$_ }) -join "`n"
+    return [pscustomobject]@{
+        ExitCode = $code
+        Output   = $text.Trim()
+    }
+}
+
 function Test-IsReparsePoint {
     param([Parameter(Mandatory = $true)][string]$LiteralPath)
     if (-not (Test-Path -LiteralPath $LiteralPath)) {
@@ -152,9 +175,9 @@ function Ensure-PrivateDirectory {
     }
 
     $grantArg = "*$($UserSid):(OI)(CI)F"
-    $output = & icacls.exe $Path /inheritance:r /grant:r $grantArg 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Fail "Failed to lock down ACLs on ${Path}: $output"
+    $res = Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path, '/inheritance:r', '/grant:r', $grantArg)
+    if ($res.ExitCode -ne 0) {
+        Fail "Failed to lock down ACLs on ${Path}: $($res.Output)"
     }
 }
 
@@ -171,9 +194,9 @@ function Write-Utf8NoBomAtomic {
     try {
         [System.IO.File]::WriteAllText($tempPath, $Content, $utf8NoBom)
         $grantArg = "*$($UserSid):F"
-        $output = & icacls.exe $tempPath /inheritance:r /grant:r $grantArg 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Fail "Failed to lock down ACLs on ${tempPath}: $output"
+        $res = Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($tempPath, '/inheritance:r', '/grant:r', $grantArg)
+        if ($res.ExitCode -ne 0) {
+            Fail "Failed to lock down ACLs on ${tempPath}: $($res.Output)"
         }
         Move-Item -LiteralPath $tempPath -Destination $Path -Force
     } finally {
@@ -264,16 +287,28 @@ function Read-TrustRootObject {
         $reserved = @($parsed.reserved_namespaces)
     }
 
+    $baseThreshold = [int]$parsed.base_threshold
+    if ($baseThreshold -lt 1 -or $baseThreshold -gt $baseKeys.Count) {
+        Fail "pack_trust_root.base_threshold ($baseThreshold) must be in 1..$($baseKeys.Count)."
+    }
+    $totalKeys = $baseKeys.Count + $extKeys.Count
+    $extThreshold = [int]$parsed.extension_threshold
+    if ($extThreshold -lt 1 -or $extThreshold -gt $totalKeys) {
+        Fail "pack_trust_root.extension_threshold ($extThreshold) must be in 1..$totalKeys."
+    }
+
     $obj = [ordered]@{
         version             = $version
         base_keys           = $baseKeys
-        base_threshold      = [int]$parsed.base_threshold
+        base_threshold      = $baseThreshold
         extension_keys      = $extKeys
-        extension_threshold = [int]$parsed.extension_threshold
+        extension_threshold = $extThreshold
         reserved_namespaces = $reserved
     }
     return $obj
 }
+
+$RunRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 function Remove-WorkerScheduledTask {
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -283,8 +318,19 @@ function Remove-WorkerScheduledTask {
         } catch {
             # Ignore if the task is not currently running.
         }
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Host "Removed scheduled task '$TaskName'."
+        try {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+            Write-Host "Removed scheduled task '$TaskName'."
+        } catch {
+            Write-Warning "Could not remove scheduled task '$TaskName' without elevation: $($_.Exception.Message)"
+        }
+    }
+    if (Test-Path -LiteralPath $RunRegPath) {
+        $prop = Get-ItemProperty -LiteralPath $RunRegPath -Name $TaskName -ErrorAction SilentlyContinue
+        if ($null -ne $prop) {
+            Remove-ItemProperty -LiteralPath $RunRegPath -Name $TaskName -ErrorAction SilentlyContinue
+            Write-Host "Removed per-user logon entry '$TaskName' from $RunRegPath."
+        }
     }
 }
 
@@ -301,15 +347,39 @@ function Install-WorkerScheduledTask {
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
 
-    Register-ScheduledTask `
-        -TaskName $TaskName `
-        -Action $action `
-        -Trigger $trigger `
-        -Principal $principal `
-        -Settings $settings `
-        -Description 'ProofMesh edge verifier worker (current user, non-elevated)' `
-        -Force | Out-Null
-    Write-Host "Registered per-user scheduled task '$TaskName' (runs at logon with Limited privileges)."
+    try {
+        Register-ScheduledTask `
+            -TaskName $TaskName `
+            -Action $action `
+            -Trigger $trigger `
+            -Principal $principal `
+            -Settings $settings `
+            -Description 'ProofMesh edge verifier worker (current user, non-elevated)' `
+            -Force | Out-Null
+        Write-Host "Registered per-user scheduled task '$TaskName' (runs at logon with Limited privileges)."
+    } catch {
+        # On Windows 10/11, LogonTrigger scheduled tasks require elevation; fall back to HKCU Run.
+        Write-Warning "Scheduled task registration requires elevation ($($_.Exception.Message)); registering per-user HKCU Run entry instead."
+        if (-not (Test-Path -LiteralPath $RunRegPath)) {
+            New-Item -Path $RunRegPath -Force | Out-Null
+        }
+        $cmdLine = "`"$InstalledBinary`" start"
+        Set-ItemProperty -LiteralPath $RunRegPath -Name $TaskName -Value $cmdLine
+        Write-Host "Registered per-user logon autostart '$TaskName' under $RunRegPath."
+    }
+}
+
+function ConvertTo-OrderedMap {
+    param([Parameter(Mandatory = $true)]$InputObject)
+    $map = [ordered]@{}
+    foreach ($p in $InputObject.PSObject.Properties) {
+        if ($null -ne $p.Value -and $p.Value -is [System.Management.Automation.PSCustomObject]) {
+            $map[$p.Name] = ConvertTo-OrderedMap -InputObject $p.Value
+        } else {
+            $map[$p.Name] = $p.Value
+        }
+    }
+    return $map
 }
 
 # ------------------------------------------------------------------ main
@@ -328,6 +398,11 @@ $configPath = Join-Path -Path $configDir -ChildPath 'config.json'
 
 if ($Uninstall -or $Purge) {
     Remove-WorkerScheduledTask
+    if (Test-Path -LiteralPath $rootDir) {
+        if (Test-IsReparsePoint -LiteralPath $rootDir) {
+            Fail "Refusing to modify or remove reparse point at $rootDir."
+        }
+    }
     if (Test-Path -LiteralPath $binDir) {
         if (Test-IsReparsePoint -LiteralPath $binDir) {
             Fail "Refusing to remove reparse point at $binDir."
@@ -379,22 +454,24 @@ if ($actualHash -ne $expectedHash) {
     Fail "SHA-256 mismatch for $($binaryItem.FullName): expected $expectedHash, got $actualHash. Refusing to install."
 }
 
-$writeConfig = $false
+$existingConfig = Test-Path -LiteralPath $configPath -PathType Leaf
+$updateConfig = $false
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     Assert-SafeUrl -Value $ServerUrl -Label 'ServerUrl'
-    $writeConfig = $true
-} elseif (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    $updateConfig = $true
+} elseif (-not $existingConfig) {
     Fail "-ServerUrl is required on initial installation (no existing $configPath found)."
 }
 
 if (-not [string]::IsNullOrWhiteSpace($TrustRootBaseUrl)) {
     Assert-SafeUrl -Value $TrustRootBaseUrl -Label 'TrustRootBaseUrl'
+    $updateConfig = $true
 }
 
 $resolvedLeanDir = ''
 if (-not [string]::IsNullOrWhiteSpace($LeanDir)) {
-    if ($Toolchain -notmatch '^leanprover/lean4:v[0-9A-Za-z.+-]+$') {
-        Fail "Toolchain '$Toolchain' must match 'leanprover/lean4:vX.Y.Z'."
+    if ($Toolchain -notmatch '^leanprover/lean4:v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-rc[0-9]{1,6})?$') {
+        Fail "Toolchain '$Toolchain' must match 'leanprover/lean4:vX.Y.Z[-rcN]'."
     }
     if (-not (Test-Path -LiteralPath $LeanDir -PathType Container)) {
         Fail "LeanDir does not exist or is not a directory: $LeanDir"
@@ -407,11 +484,13 @@ if (-not [string]::IsNullOrWhiteSpace($LeanDir)) {
     if (-not (Test-Path -LiteralPath $leanExe -PathType Leaf)) {
         Fail "LeanDir does not contain bin\lean.exe: $resolvedLeanDir"
     }
+    $updateConfig = $true
 }
 
 $trustRootObj = $null
 if (-not [string]::IsNullOrWhiteSpace($TrustRootFile)) {
     $trustRootObj = Read-TrustRootObject -Path $TrustRootFile
+    $updateConfig = $true
 }
 
 Check-WindowsSandboxPrerequisites
@@ -434,20 +513,20 @@ try {
         Fail "Staged binary SHA-256 verification failed after copy; installation aborted."
     }
 
-    $selfCheckOutput = & $stagedBinary self-check 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Fail "pmev-worker.exe self-check failed (exit $LASTEXITCODE): $selfCheckOutput"
+    $selfCheckRes = Invoke-Native -FilePath $stagedBinary -ArgumentList @('self-check')
+    if ($selfCheckRes.ExitCode -ne 0) {
+        Fail "pmev-worker.exe self-check failed (exit $($selfCheckRes.ExitCode)): $($selfCheckRes.Output)"
     }
-    $selfCheckLine = ($selfCheckOutput | Out-String).Trim()
+    $selfCheckLine = $selfCheckRes.Output
     if ($selfCheckLine -notmatch '^pmev-worker [0-9A-Za-z.+-]+ self-check ok$') {
         Fail "Unexpected self-check output: $selfCheckLine"
     }
 
     Move-Item -LiteralPath $stagedBinary -Destination $installedBinary -Force
     $grantArg = "*$($userSid):F"
-    $aclOut = & icacls.exe $installedBinary /inheritance:r /grant:r $grantArg 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Fail "Failed to lock down ACLs on ${installedBinary}: $aclOut"
+    $aclRes = Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($installedBinary, '/inheritance:r', '/grant:r', $grantArg)
+    if ($aclRes.ExitCode -ne 0) {
+        Fail "Failed to lock down ACLs on ${installedBinary}: $($aclRes.Output)"
     }
     Write-Host "Installed $selfCheckLine -> $installedBinary"
 } finally {
@@ -456,27 +535,54 @@ try {
     }
 }
 
-if ($writeConfig) {
-    $toolchainsMap = [ordered]@{}
-    if (-not [string]::IsNullOrWhiteSpace($resolvedLeanDir)) {
-        $toolchainsMap[$Toolchain] = $resolvedLeanDir
-    }
-    $configObj = [ordered]@{
-        server_url = $ServerUrl
-        toolchains = $toolchainsMap
-        slots      = 1
-        yield      = [ordered]@{
-            when_active         = $true
-            idle_secs           = 120
-            min_battery_percent = 40
-            pause_on_battery    = $true
+if ($updateConfig) {
+    if ($existingConfig) {
+        if (Test-IsReparsePoint -LiteralPath $configPath) {
+            Fail "Refusing to follow symlink for existing config: $configPath"
         }
-    }
-    if ($null -ne $trustRootObj) {
-        $configObj['pack_trust_root'] = $trustRootObj
-    }
-    if (-not [string]::IsNullOrWhiteSpace($TrustRootBaseUrl)) {
-        $configObj['trust_root_base_url'] = $TrustRootBaseUrl
+        $existingRaw = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
+        $existingParsed = $existingRaw | ConvertFrom-Json
+        if ($null -eq $existingParsed) {
+            Fail "Existing config at $configPath contains invalid JSON."
+        }
+        $configObj = ConvertTo-OrderedMap -InputObject $existingParsed
+        if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
+            $configObj['server_url'] = $ServerUrl
+        }
+        if (-not [string]::IsNullOrWhiteSpace($resolvedLeanDir)) {
+            if (-not $configObj.Contains('toolchains') -or $null -eq $configObj['toolchains']) {
+                $configObj['toolchains'] = [ordered]@{}
+            }
+            $configObj['toolchains'][$Toolchain] = $resolvedLeanDir
+        }
+        if ($null -ne $trustRootObj) {
+            $configObj['pack_trust_root'] = $trustRootObj
+        }
+        if (-not [string]::IsNullOrWhiteSpace($TrustRootBaseUrl)) {
+            $configObj['trust_root_base_url'] = $TrustRootBaseUrl
+        }
+    } else {
+        $toolchainsMap = [ordered]@{}
+        if (-not [string]::IsNullOrWhiteSpace($resolvedLeanDir)) {
+            $toolchainsMap[$Toolchain] = $resolvedLeanDir
+        }
+        $configObj = [ordered]@{
+            server_url = $ServerUrl
+            toolchains = $toolchainsMap
+            slots      = 1
+            yield      = [ordered]@{
+                when_active         = $true
+                idle_secs           = 120
+                min_battery_percent = 40
+                pause_on_battery    = $true
+            }
+        }
+        if ($null -ne $trustRootObj) {
+            $configObj['pack_trust_root'] = $trustRootObj
+        }
+        if (-not [string]::IsNullOrWhiteSpace($TrustRootBaseUrl)) {
+            $configObj['trust_root_base_url'] = $TrustRootBaseUrl
+        }
     }
     $json = $configObj | ConvertTo-Json -Depth 10
     Write-Utf8NoBomAtomic -Path $configPath -Content ($json + "`n") -UserSid $userSid

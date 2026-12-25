@@ -269,6 +269,7 @@ pub trait JobEngine: Sync {
         &self,
         _min_version: u64,
         _announced_base_url: Option<&str>,
+        _cancel: &Arc<AtomicBool>,
     ) -> Result<u64, String> {
         Err("no pack_trust_root configured".to_owned())
     }
@@ -552,7 +553,27 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
         // 在拉取与验签期间先停领新单，防止并发槽位使用旧信任根抢先领单。
         let was_outdated = self.trust_root_outdated.swap(true, Ordering::SeqCst);
-        match self.engine.sync_trust_root(min_ver, announced_base_url) {
+        let cancel = Arc::new(AtomicBool::new(self.stopping()));
+        let finished = AtomicBool::new(false);
+        let outcome = thread::scope(|scope| {
+            let cancel_watch = Arc::clone(&cancel);
+            let done_flag = &finished;
+            scope.spawn(move || {
+                while !done_flag.load(Ordering::Acquire) {
+                    if self.stopping() {
+                        cancel_watch.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    thread::sleep(TICK);
+                }
+            });
+            let result = self
+                .engine
+                .sync_trust_root(min_ver, announced_base_url, &cancel);
+            finished.store(true, Ordering::Release);
+            result
+        });
+        match outcome {
             Ok(version) if version >= min_ver => {
                 self.trust_root_outdated.store(false, Ordering::SeqCst);
                 log!("rotated trust root to v{version} (center requires >= v{min_ver})");

@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -235,7 +236,11 @@ pub struct LeanEngine {
     store: LocalStore,
     jobs_root: PathBuf,
     fetcher: HttpFetcher,
+    /// Persisted ledger locked only by rotation updates.
     trust: Option<Mutex<TrustRootLedger>>,
+    /// Fast in-memory TrustStore snapshot read by `fetch()` and heartbeats without ever
+    /// blocking on rotation network I/O.
+    trust_snapshot: Option<Mutex<TrustStore>>,
     trust_root_base_url: Option<String>,
     threads: u16,
     home: Option<PathBuf>,
@@ -271,12 +276,17 @@ impl LeanEngine {
         if removed > 0 {
             log!("removed {removed} leftover job directories");
         }
+        let trust_snapshot = config
+            .trust
+            .as_ref()
+            .map(|ledger| Mutex::new(ledger.store().clone()));
         Ok(Self {
             toolchains: config.toolchains,
             store: config.store,
             jobs_root: config.jobs_root,
             fetcher: config.fetcher,
             trust: config.trust.map(Mutex::new),
+            trust_snapshot,
             trust_root_base_url: config.trust_root_base_url,
             threads: config.threads,
             home: config.home,
@@ -379,12 +389,11 @@ impl LeanEngine {
             return Ok(Vec::new());
         }
         let trust = self
-            .trust
+            .trust_snapshot
             .as_ref()
             .ok_or(FetchFailure::NoTrustRoot)?
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .store()
             .clone();
         let fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
         let store = &self.store;
@@ -771,10 +780,11 @@ impl JobEngine for LeanEngine {
     }
 
     fn trust_root_version(&self) -> Option<u64> {
-        self.trust.as_ref().map(|ledger| {
-            ledger
+        self.trust_snapshot.as_ref().map(|snapshot| {
+            snapshot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .root()
                 .version()
         })
     }
@@ -783,13 +793,15 @@ impl JobEngine for LeanEngine {
         &self,
         min_version: u64,
         announced_base_url: Option<&str>,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<u64, String> {
         let Some(ledger) = &self.trust else {
             return Err("no pack_trust_root configured".to_owned());
         };
-        let mut guard = ledger.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.version() >= min_version {
-            return Ok(guard.version());
+        if let Some(current) = self.trust_root_version() {
+            if current >= min_version {
+                return Ok(current);
+            }
         }
         let mut candidates: Vec<&str> = Vec::with_capacity(2);
         if let Some(configured) = self.trust_root_base_url.as_deref() {
@@ -803,12 +815,22 @@ impl JobEngine for LeanEngine {
         if candidates.is_empty() {
             return Err("no trust_root_base_url configured or announced".to_owned());
         }
+        let fetcher = self.fetcher.with_cancel(Arc::clone(cancel));
+        let mut guard = ledger.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.version() >= min_version {
+            return Ok(guard.version());
+        }
         let mut last_error: Option<String> = None;
         for base_url in candidates {
-            match self
-                .fetcher
-                .rotate_ledger(base_url, min_version, &mut guard)
-            {
+            let before = guard.version();
+            let result = fetcher.rotate_ledger(base_url, min_version, &mut guard);
+            if guard.version() > before {
+                if let Some(snapshot) = &self.trust_snapshot {
+                    *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
+                        guard.store().clone();
+                }
+            }
+            match result {
                 Ok(version) if version >= min_version => return Ok(version),
                 Ok(version) => {
                     last_error = Some(format!(

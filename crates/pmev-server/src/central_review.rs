@@ -309,12 +309,17 @@ impl CentralReview {
                     continue;
                 }
                 let member_id = self.resolve_member(&mut member_cache, &item)?;
-                eligible
+                let queue = eligible
                     .entry(id.clone())
                     .or_default()
                     .entry(member_id)
-                    .or_default()
-                    .push_back(item);
+                    .or_default();
+                // Bound per-member memory in a single pass while keeping headroom for items
+                // skipped inside `begin` (e.g. DAG modules, corrupt payloads, stale leases).
+                let member_cap = kernels.threads.saturating_mul(16).max(32);
+                if queue.len() < member_cap {
+                    queue.push_back(item);
+                }
             }
         }
         for (env_id, mut by_member) in eligible {

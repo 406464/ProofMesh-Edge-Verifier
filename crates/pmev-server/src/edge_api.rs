@@ -46,7 +46,7 @@ use hyper::body::Body as _;
 use limits::{client_address, source_key, RateLimiter};
 use pmev_arbiter::guard_v2::{guard, GuardInput};
 use pmev_arbiter::receipt_signer::SignerError;
-use pmev_cas::packfile::TrustStore;
+use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
     ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
@@ -554,6 +554,7 @@ pub struct EdgeService {
 pub enum EdgeSetupError {
     Io(std::io::Error),
     Signer(SignerError),
+    TrustRoot(TrustRootLedgerError),
     HostClient,
 }
 
@@ -562,6 +563,7 @@ impl std::fmt::Display for EdgeSetupError {
         match self {
             Self::Io(error) => write!(f, "state directory: {error}"),
             Self::Signer(error) => write!(f, "receipt keys: {error}"),
+            Self::TrustRoot(error) => write!(f, "pack trust root ledger: {error}"),
             Self::HostClient => f.write_str("cannot set up the Host client"),
         }
     }
@@ -636,15 +638,21 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         metrics.clone(),
         judge.clone(),
     ));
-    let packs = config.pack_trust.clone().map(|trust| {
-        Arc::new(PackIndex::with_rotation(
-            trust,
-            HttpFetcher::new(FetchConfig::default()),
-            Some(state_dir.join("trust-roots")),
-            config.trust_root_base_url.clone(),
-            Some(metrics.clone()),
-        ))
-    });
+    let packs = config
+        .pack_trust
+        .clone()
+        .map(|trust| {
+            PackIndex::with_rotation(
+                trust,
+                HttpFetcher::new(FetchConfig::default()),
+                Some(state_dir.join("trust-roots")),
+                config.trust_root_base_url.clone(),
+                Some(metrics.clone()),
+            )
+            .map(Arc::new)
+            .map_err(EdgeSetupError::TrustRoot)
+        })
+        .transpose()?;
     let environments = config.environments.clone();
     // Only files of a pack with a checked manifest can be asked about.
     let references = packs

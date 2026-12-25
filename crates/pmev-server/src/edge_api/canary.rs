@@ -20,7 +20,7 @@ use pmev_store::{
     JobSchedule, NewCanary, NewJob, QuarantineOrder, ReportedCanary, Store, StoreError,
     StoredCanary, WorkerRecord, WorkerTrust,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
@@ -213,14 +213,17 @@ struct Lane {
     drafts: bool,
 }
 
+struct CheckerEntry {
+    slot: CheckerSlot,
+    fingerprint: String,
+}
+
 pub struct CanaryDesk {
     store: Store,
     lanes: Vec<Lane>,
-    /// By environment. Each checker has its own mutex so attaching or forging for one
-    /// environment never blocks another environment or the dispatch path.
-    checkers: Mutex<BTreeMap<String, CheckerSlot>>,
-    /// Fingerprints of environments with an attached checker.
-    fingerprints: Mutex<HashMap<String, String>>,
+    /// By environment: checker slot and cached fingerprint kept under one lock so
+    /// concurrent `attach` and `restock_all` cannot overwrite a newer fingerprint with an older one.
+    entries: Mutex<BTreeMap<String, CheckerEntry>>,
     metrics: Arc<Metrics>,
     stock_poke: Arc<Notify>,
     judge_poke: Arc<Notify>,
@@ -238,11 +241,16 @@ impl CanaryDesk {
         metrics: Arc<Metrics>,
         judge_poke: Arc<Notify>,
     ) -> Self {
-        let mut slots = BTreeMap::new();
-        let mut fingerprints = HashMap::new();
+        let mut entries = BTreeMap::new();
         for (environment, checker) in checkers {
-            fingerprints.insert(environment.clone(), checker.environment_fingerprint());
-            slots.insert(environment, Arc::new(Mutex::new(checker)));
+            let fingerprint = checker.environment_fingerprint();
+            entries.insert(
+                environment,
+                CheckerEntry {
+                    slot: Arc::new(Mutex::new(checker)),
+                    fingerprint,
+                },
+            );
         }
         let lanes: Vec<Lane> = lanes
             .iter()
@@ -255,7 +263,7 @@ impl CanaryDesk {
             .collect();
         for lane in &lanes {
             // The engine only knows how to alter L1 submissions.
-            let checked = lane.drafts && fingerprints.contains_key(&lane.environment);
+            let checked = lane.drafts && entries.contains_key(&lane.environment);
             if !checked {
                 tracing::warn!(lane = %lane.id, "no canaries: a trusted checker is not attached");
             }
@@ -264,8 +272,7 @@ impl CanaryDesk {
         Self {
             store,
             lanes,
-            checkers: Mutex::new(slots),
-            fingerprints: Mutex::new(fingerprints),
+            entries: Mutex::new(entries),
             metrics,
             stock_poke: Arc::new(Notify::new()),
             judge_poke,
@@ -276,17 +283,24 @@ impl CanaryDesk {
     /// Updates lane metrics and immediately wakes the stock and judging tasks.
     pub fn attach(&self, environment_id: &str, checker: Box<dyn TrustedChecker + Send>) {
         let fingerprint = checker.environment_fingerprint();
-        lock(&self.checkers).insert(environment_id.to_owned(), Arc::new(Mutex::new(checker)));
-        lock(&self.fingerprints).insert(environment_id.to_owned(), fingerprint);
-        for lane in &self.lanes {
-            if lane.drafts && lane.environment == environment_id {
-                self.metrics.canary_lane(
-                    &lane.id,
-                    CanaryLane {
-                        checked: true,
-                        ready: 0,
-                    },
-                );
+        let entry = CheckerEntry {
+            slot: Arc::new(Mutex::new(checker)),
+            fingerprint,
+        };
+        let replaced = lock(&self.entries)
+            .insert(environment_id.to_owned(), entry)
+            .is_some();
+        if !replaced {
+            for lane in &self.lanes {
+                if lane.drafts && lane.environment == environment_id {
+                    self.metrics.canary_lane(
+                        &lane.id,
+                        CanaryLane {
+                            checked: true,
+                            ready: 0,
+                        },
+                    );
+                }
             }
         }
         tracing::info!(environment = environment_id, "canary checker attached");
@@ -295,7 +309,9 @@ impl CanaryDesk {
     }
 
     fn fingerprint(&self, environment: &str) -> Option<String> {
-        lock(&self.fingerprints).get(environment).cloned()
+        lock(&self.entries)
+            .get(environment)
+            .map(|entry| entry.fingerprint.clone())
     }
 
     /// Decide whether the job about to be handed out is replaced by a canary, and name
@@ -439,16 +455,24 @@ impl CanaryDesk {
     // ------------------------------------------------------------------ stock
 
     fn restock_all(&self) {
-        let entries: Vec<(String, CheckerSlot)> = lock(&self.checkers)
+        let snapshot: Vec<(String, CheckerSlot)> = lock(&self.entries)
             .iter()
-            .map(|(environment, slot)| (environment.clone(), slot.clone()))
+            .map(|(environment, entry)| (environment.clone(), entry.slot.clone()))
             .collect();
-        for (environment, slot) in &entries {
+        for (environment, slot) in &snapshot {
             let fingerprint = lock(slot).environment_fingerprint();
-            lock(&self.fingerprints).insert(environment.clone(), fingerprint);
+            let mut entries = lock(&self.entries);
+            if let Some(current) = entries.get_mut(environment) {
+                if Arc::ptr_eq(&current.slot, slot) {
+                    current.fingerprint = fingerprint;
+                }
+            }
         }
         for lane in self.lanes.iter().filter(|lane| lane.drafts) {
-            let Some(slot) = lock(&self.checkers).get(&lane.environment).cloned() else {
+            let Some(slot) = lock(&self.entries)
+                .get(&lane.environment)
+                .map(|entry| entry.slot.clone())
+            else {
                 continue;
             };
             let mut checker = lock(&slot);

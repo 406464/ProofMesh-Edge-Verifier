@@ -685,6 +685,16 @@ pub fn build_central_environment(
             lean_abs.display()
         ));
     }
+    let lean_bin = lean_abs
+        .join("bin")
+        .join(format!("lean{}", std::env::consts::EXE_SUFFIX));
+    if !lean_bin.is_file() {
+        return Err(format!(
+            "--lean `{}` is missing `{}`",
+            lean_abs.display(),
+            lean_bin.display()
+        ));
+    }
     let mut native = BTreeMap::new();
     walk(&lean_abs, "", 0, &mut |relative, path| {
         if is_native(relative) {
@@ -701,9 +711,22 @@ pub fn build_central_environment(
     }
 
     let exporter_doc = describe_program("exporter", exporter)?;
+    if let Some(exporter_dir) = exporter_doc.program.parent() {
+        let neighbours = fs::read_dir(exporter_dir)
+            .map_err(|e| format!("--exporter directory `{}`: {e}", exporter_dir.display()))?
+            .count();
+        if neighbours != 1 {
+            return Err(format!(
+                "--exporter `{}` must be alone in its directory `{}` (found {neighbours} entries)",
+                exporter_doc.program.display(),
+                exporter_dir.display()
+            ));
+        }
+    }
     let sieve_doc = describe_program("sieve", sieve)?;
     let replay_doc = describe_program("replay", replay)?;
 
+    let expected_lean_lib = lean_abs.join("lib").join("lean");
     let mut seen_packs = BTreeSet::new();
     let mut expected_toolchain: Option<String> = None;
     let mut library_docs = Vec::with_capacity(libraries.len());
@@ -748,6 +771,12 @@ pub fn build_central_environment(
             dir: dir_abs,
             manifests,
         });
+    }
+    if !library_docs.iter().any(|lib| lib.dir == expected_lean_lib) {
+        return Err(format!(
+            "--library must include the toolchain library directory `{}`",
+            expected_lean_lib.display()
+        ));
     }
 
     Ok(CentralEnvironmentDoc {
@@ -1148,10 +1177,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let lean = tmp.path().join("lean");
         write_file(&lean.join("bin/lean"), b"lean");
-        let ok_bin = tmp.path().join("ok-bin");
+        let exporter = tmp.path().join("exporter/kproof-export");
+        write_file(&exporter, b"exp");
+        let ok_bin = tmp.path().join("bins/ok-bin");
         write_file(&ok_bin, b"bin");
         let missing = tmp.path().join("does-not-exist");
-        let lib = tmp.path().join("lib");
+        let lib = lean.join("lib/lean");
         fs::create_dir_all(&lib).unwrap();
         let tsv = fake_packs(&tmp.path().join("packs"), &[("p0", 100, b"ltoc")]);
 
@@ -1159,7 +1190,7 @@ mod tests {
         let err = build_central_environment(
             "env1",
             &lean,
-            &ok_bin,
+            &exporter,
             &ok_bin,
             &missing,
             &[(lib.clone(), tsv.clone())],
@@ -1172,14 +1203,44 @@ mod tests {
         let err = build_central_environment(
             "env1",
             &lean,
+            &exporter,
             &ok_bin,
             &ok_bin,
-            &ok_bin,
-            &[(lib, tsv)],
+            &[(lib.clone(), tsv.clone())],
             &["../Evil".into()],
         )
         .unwrap_err();
         assert!(err.contains("preload"), "{err}");
+
+        // Exporter not alone in its directory.
+        write_file(&tmp.path().join("exporter/neighbor.dll"), b"bad");
+        let err = build_central_environment(
+            "env1",
+            &lean,
+            &exporter,
+            &ok_bin,
+            &ok_bin,
+            &[(lib, tsv.clone())],
+            &["Init".into()],
+        )
+        .unwrap_err();
+        assert!(err.contains("must be alone"), "{err}");
+        fs::remove_file(tmp.path().join("exporter/neighbor.dll")).unwrap();
+
+        // Missing toolchain `lib/lean` among `--library` entries.
+        let other_lib = tmp.path().join("other-lib");
+        fs::create_dir_all(&other_lib).unwrap();
+        let err = build_central_environment(
+            "env1",
+            &lean,
+            &exporter,
+            &ok_bin,
+            &ok_bin,
+            &[(other_lib, tsv)],
+            &["Init".into()],
+        )
+        .unwrap_err();
+        assert!(err.contains("toolchain library directory"), "{err}");
     }
 
     #[cfg(unix)]
@@ -1304,7 +1365,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let lean = tmp.path().join("lean");
         write_file(&lean.join("bin/lean"), b"lean");
-        let bin = tmp.path().join("bin");
+        let exporter = tmp.path().join("exporter/kproof-export");
+        write_file(&exporter, b"exp");
+        let bin = tmp.path().join("bins/bin");
         write_file(&bin, b"bin");
         let lib = lean.join("lib/lean");
         fs::create_dir_all(&lib).unwrap();
@@ -1316,7 +1379,7 @@ mod tests {
             "existing-env": {
                 "lean": resolved(&lean).unwrap(),
                 "native": { "bin/lean": sha(b"lean") },
-                "exporter": { "program": resolved(&bin).unwrap(), "sha256": sha(b"bin") },
+                "exporter": { "program": resolved(&exporter).unwrap(), "sha256": sha(b"exp") },
                 "library": [{ "dir": resolved(&lib).unwrap(), "manifests": [] }],
                 "sieve": { "program": resolved(&bin).unwrap(), "sha256": sha(b"bin") },
                 "replay": { "program": resolved(&bin).unwrap(), "sha256": sha(b"bin") },
@@ -1333,7 +1396,7 @@ mod tests {
             "--lean".into(),
             lean.to_str().unwrap().into(),
             "--exporter".into(),
-            bin.to_str().unwrap().into(),
+            exporter.to_str().unwrap().into(),
             "--sieve".into(),
             bin.to_str().unwrap().into(),
             "--replay".into(),

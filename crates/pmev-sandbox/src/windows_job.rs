@@ -100,7 +100,7 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
-use crate::limits::{ExecSpec, HostMemory, Limits, MemoryBudget, Watchdog};
+use crate::limits::{process_memory_budget, ExecSpec, HostMemory, Limits, Watchdog};
 use crate::outcome::{Captured, ExecReport, KillReason, SandboxError, Termination};
 
 #[link(name = "ntdll")]
@@ -142,7 +142,6 @@ const DEFAULT_CPU_PERCENT: u32 = 50;
 #[derive(Debug)]
 pub struct Sandbox {
     processors: ProcessorSet,
-    budget: MemoryBudget,
 }
 
 impl Sandbox {
@@ -168,10 +167,7 @@ impl Sandbox {
             .ok_or_else(|| {
                 SandboxError::unsupported("cpu_affinity", "no usable processor found")
             })?;
-        Ok(Self {
-            processors,
-            budget: MemoryBudget::default(),
-        })
+        Ok(Self { processors })
     }
 
     /// Runs one command and waits for its whole process tree to end.
@@ -200,9 +196,8 @@ impl Sandbox {
         require_empty_dir(&scratch)?;
         let mut command_line = command_line(&spec.program, &spec.args)?;
         let environment = environment_block(&spec.env)?;
-        let memory_lease = self
-            .budget
-            .try_reserve(host_memory()?, limits.memory_bytes)?;
+        let memory_lease =
+            process_memory_budget().try_reserve(host_memory()?, limits.memory_bytes)?;
         let memory = memory_lease.bytes();
 
         let container = Container::new(&spec.read_only)?;

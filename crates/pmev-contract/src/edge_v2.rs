@@ -563,6 +563,10 @@ pub fn trust_root_rotation_url(base_url: &str, version: u64) -> String {
     format!("{}/v{version}.pmroot", base_url.trim_end_matches('/'))
 }
 
+fn is_valid_trust_root_base_url(value: &str) -> bool {
+    is_valid_artifact_url(value) && !value.contains(['?', '#'])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Carries no reputation: a change would reveal afterwards which job was a canary.
@@ -607,7 +611,7 @@ edge_message!(HeartbeatResponse, 1024 * 1024, |m| {
     check(
         m.trust_root_base_url
             .as_deref()
-            .is_none_or(is_valid_artifact_url),
+            .is_none_or(is_valid_trust_root_base_url),
         "invalid trust_root_base_url",
     )?;
     check(

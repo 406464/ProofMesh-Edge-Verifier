@@ -1400,16 +1400,18 @@ impl Store {
         Ok(payload)
     }
 
-    /// What the host may know about a job. Canaries and jobs of other lanes are
-    /// absent. Reads only.
+    /// What the host may know about a job. Canaries, internal DAG module jobs, and
+    /// jobs of other lanes are absent. Reads only.
     pub fn job_status(&self, lane_id: &str, request_id: &str) -> Result<Option<JobStatus>> {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT request_envelope, state, authoritative_attempts, outcome, failure_class,
                         detail, winner_worker_id, signed_payload, signed_mac, signed_kid
-                 FROM jobs WHERE lane_id = ?1 AND request_id = ?2 AND canary_kind IS NULL",
+                 FROM jobs
+                 WHERE lane_id = ?1 AND request_id = ?2
+                   AND canary_kind IS NULL AND capability <> ?3",
             )?;
-            let mut rows = stmt.query([lane_id, request_id])?;
+            let mut rows = stmt.query([lane_id, request_id, DAG_MODULE_CAPABILITY])?;
             let Some(r) = rows.next()? else {
                 return Ok(None);
             };
@@ -1616,9 +1618,10 @@ impl Store {
             let mut queued = conn.prepare_cached(
                 "SELECT capability, COUNT(*) FROM jobs
                  WHERE state = 'queued' AND canary_kind IS NULL
+                   AND capability <> ?2
                    AND lane_id = ?1 GROUP BY capability",
             )?;
-            let mut rows = queued.query([lane_id])?;
+            let mut rows = queued.query([lane_id, DAG_MODULE_CAPABILITY])?;
             while let Some(r) = rows.next()? {
                 stats.counts(&r.get::<_, String>(0)?).queued += uint(r.get(1)?);
             }
@@ -1626,10 +1629,11 @@ impl Store {
                 "SELECT j.capability, l.worker_id, l.lease_state = 'submitted' OR l.expires_at_ms > ?2,
                         COUNT(*)
                  FROM job_leases l JOIN jobs j USING (job_id)
-                 WHERE l.released_at_ms IS NULL AND j.canary_kind IS NULL AND j.lane_id = ?1
+                 WHERE l.released_at_ms IS NULL AND j.canary_kind IS NULL
+                   AND j.capability <> ?3 AND j.lane_id = ?1
                  GROUP BY 1, 2, 3",
             )?;
-            let mut rows = leased.query(params![lane_id, now])?;
+            let mut rows = leased.query(params![lane_id, now, DAG_MODULE_CAPABILITY])?;
             while let Some(r) = rows.next()? {
                 let count = uint(r.get(3)?);
                 let counts = stats.counts(&r.get::<_, String>(0)?);

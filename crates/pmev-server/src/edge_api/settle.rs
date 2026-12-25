@@ -298,11 +298,19 @@ mod tests {
         reported(&store, "leaf", failed);
         let settler = Settler::new(store.clone(), dir.path(), &lanes(dir.path())).unwrap();
         assert_eq!(settler.pass(), Ok(1));
-        let signed = |id: &str| {
-            let status = store.job_status("L1", id).unwrap().unwrap();
-            status.view.signed.is_some()
-        };
-        assert!(!signed("module") && signed("leaf"));
+        // Internal DAG module jobs are hidden from `/v1/status` (D30) and never signed.
+        assert!(store.job_status("L1", "module").unwrap().is_none());
+        assert_ne!(
+            store.job("L1", "module").unwrap().unwrap().state,
+            InternalJobState::Completed
+        );
+        assert!(store
+            .job_status("L1", "leaf")
+            .unwrap()
+            .unwrap()
+            .view
+            .signed
+            .is_some());
     }
 
     #[test]

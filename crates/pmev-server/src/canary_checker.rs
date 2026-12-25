@@ -108,7 +108,7 @@ impl TrustedChecker for CenterCanaryChecker {
     }
 
     fn check(&mut self, task: &EdgeTask) -> CheckVerdict {
-        if self.stop.load(Ordering::Relaxed) {
+        if self.stop.load(Ordering::Relaxed) || !task.required_modules.is_empty() {
             return CheckVerdict::Inconclusive;
         }
         let payload = LeanPayload {
@@ -121,13 +121,10 @@ impl TrustedChecker for CenterCanaryChecker {
             allow_sorry: task.allow_sorry,
             submitter_member_id: None,
         };
-        let guarded = match guard(&GuardInput::from_payload(&payload)) {
-            Ok(guarded) => guarded,
-            Err(err) => {
-                return CheckVerdict::Rejected {
-                    errors: vec![err.detail],
-                };
-            }
+        // A mutation that trips the text guard is not a valid canary (LaneCanaries::insert
+        // would drop it); mark inconclusive so `forge()` keeps trying other variants.
+        let Ok(guarded) = guard(&GuardInput::from_payload(&payload)) else {
+            return CheckVerdict::Inconclusive;
         };
         let scratch = match tempfile::Builder::new()
             .prefix(WORK_PREFIX)
@@ -172,35 +169,104 @@ impl TrustedChecker for CenterCanaryChecker {
                 return CheckVerdict::Inconclusive;
             }
         };
-        classify_report(&report)
+        classify_report(&report, task.allow_sorry)
     }
+}
+
+const SELFCHECK_PREFIX: &str = "ProofMeshSelfcheckLean:";
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct DiagnosticPos {
+    line: u32,
+    column: u32,
 }
 
 #[derive(Deserialize)]
 struct LeanDiagnostic {
     severity: String,
     data: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    pos: Option<DiagnosticPos>,
+    #[serde(rename = "endPos", default)]
+    end_pos: Option<DiagnosticPos>,
 }
 
-fn parse_error_diagnostics(stdout: &[u8]) -> Vec<String> {
+impl LeanDiagnostic {
+    fn is_error(&self) -> bool {
+        self.severity == "error"
+    }
+
+    fn is_import_failure(&self) -> bool {
+        if !self.is_error() {
+            return false;
+        }
+        let at_header =
+            self.pos == Some(DiagnosticPos { line: 1, column: 0 }) && self.end_pos.is_none();
+        let lower = self.data.to_ascii_lowercase();
+        at_header
+            || lower.contains("unknown module prefix ")
+            || lower.contains("object file ")
+            || lower.contains("failed to open")
+            || lower.contains("failed to read")
+            || lower.starts_with("import ")
+    }
+
+    fn is_resource_or_internal(&self) -> bool {
+        let lower = self.data.to_ascii_lowercase();
+        [
+            "excessive memory consumption detected",
+            "(deterministic) timeout",
+            "maximum number of heartbeats",
+            "maximum recursion depth",
+            "lean::memory_exception",
+            "std::bad_alloc",
+            "stack overflow",
+            "system error",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    fn uses_sorry(&self) -> bool {
+        self.kind == "hasSorry"
+            || self.data.contains("declaration uses 'sorry'")
+            || self.data.contains("declaration uses `sorry`")
+    }
+}
+
+fn parse_diagnostics(stdout: &[u8]) -> Vec<LeanDiagnostic> {
     String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<LeanDiagnostic>(line).ok())
-        .filter(|msg| msg.severity == "error")
-        .map(|msg| msg.data.trim().to_owned())
-        .filter(|text| !text.is_empty())
         .collect()
+}
+
+fn has_selfcheck_marker(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    let Some(last) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    if last.starts_with(SELFCHECK_PREFIX) {
+        return true;
+    }
+    serde_json::from_str::<LeanDiagnostic>(last)
+        .ok()
+        .is_some_and(|msg| msg.data.starts_with(SELFCHECK_PREFIX))
 }
 
 fn aborted_for_memory(stderr: &str) -> bool {
     stderr.lines().any(|line| {
         line.contains("uncaught exception of type lean::memory_exception")
+            || line.contains("instance of 'lean::memory_exception'")
             || line.contains("uncaught exception of type std::bad_alloc")
             || line.contains("instance of 'std::bad_alloc'")
+            || line.contains("excessive memory consumption detected")
     })
 }
 
-fn classify_report(report: &ExecReport) -> CheckVerdict {
+fn classify_report(report: &ExecReport, allow_sorry: bool) -> CheckVerdict {
     if report.stdout.truncated || report.stderr.truncated || report.resource_limited() {
         return CheckVerdict::Inconclusive;
     }
@@ -208,23 +274,41 @@ fn classify_report(report: &ExecReport) -> CheckVerdict {
     if aborted_for_memory(&stderr) {
         return CheckVerdict::Inconclusive;
     }
+    let diagnostics = parse_diagnostics(&report.stdout.bytes);
+    if diagnostics
+        .iter()
+        .any(|msg| msg.is_import_failure() || msg.is_resource_or_internal())
+    {
+        return CheckVerdict::Inconclusive;
+    }
     match report.termination {
         Termination::Exited(0) => {
-            if parse_error_diagnostics(&report.stdout.bytes).is_empty() {
+            let has_error = diagnostics.iter().any(LeanDiagnostic::is_error);
+            let bad_sorry = !allow_sorry && diagnostics.iter().any(LeanDiagnostic::uses_sorry);
+            if !has_error && !bad_sorry && has_selfcheck_marker(&report.stdout.bytes) {
                 CheckVerdict::Accepted
             } else {
                 CheckVerdict::Inconclusive
             }
         }
-        Termination::Exited(_) => {
-            let errors = parse_error_diagnostics(&report.stdout.bytes);
+        // Only a clean Lean elaboration failure (`Exited(1)`) proves a deterministic rejection;
+        // crashes or other exit codes (e.g. Windows NTSTATUS codes) must remain inconclusive.
+        Termination::Exited(1) => {
+            let errors: Vec<String> = diagnostics
+                .into_iter()
+                .filter(LeanDiagnostic::is_error)
+                .map(|msg| msg.data.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .collect();
             if errors.is_empty() {
                 CheckVerdict::Inconclusive
             } else {
                 CheckVerdict::Rejected { errors }
             }
         }
-        Termination::Killed(_) | Termination::Signaled(_) => CheckVerdict::Inconclusive,
+        Termination::Exited(_) | Termination::Killed(_) | Termination::Signaled(_) => {
+            CheckVerdict::Inconclusive
+        }
     }
 }
 
@@ -484,7 +568,13 @@ mod tests {
                 b"",
             ))
         });
-        runner.push(|_, _| Ok(exec_report(Termination::Exited(0), b"", b"")));
+        runner.push(|_, _| {
+            Ok(exec_report(
+                Termination::Exited(0),
+                b"ProofMeshSelfcheckLean:4.36.0\n",
+                b"",
+            ))
+        });
         runner.push(move |_, _| {
             Ok(exec_report(
                 Termination::Exited(1),
@@ -532,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_rejection_maps_to_rejected_without_running_sandbox() {
+    fn guard_rejection_and_required_modules_map_to_inconclusive_without_running_sandbox() {
         let toy = ToyInstall::new();
         let install = toy.verify_with(b"init-v1");
         let runner = FakeRunner::default();
@@ -546,13 +636,11 @@ mod tests {
         .unwrap();
 
         let bad = task("theorem Demo.ok : 1 + 1 = 2 := by sorry\n", &[GOOD_SIG]);
-        match checker.check(&bad) {
-            CheckVerdict::Rejected { errors } => {
-                assert!(!errors.is_empty());
-                assert!(errors[0].contains("sorry"), "{errors:?}");
-            }
-            other => panic!("expected guard rejection, got {other:?}"),
-        }
+        assert_eq!(checker.check(&bad), CheckVerdict::Inconclusive);
+
+        let mut with_req = task(GOOD_SOURCE, &[GOOD_SIG]);
+        with_req.required_modules.insert("Conjectures.A".into());
+        assert_eq!(checker.check(&with_req), CheckVerdict::Inconclusive);
         assert_eq!(runner.calls(), 0);
     }
 
@@ -624,6 +712,34 @@ mod tests {
                 scratch_exhausted: true,
                 ..exec_report(Termination::Exited(1), error_json, b"")
             }),
+            // Non-1 exit code (e.g. crash / Windows NTSTATUS)
+            Ok(exec_report(Termination::Exited(2), error_json, b"")),
+            // libstdc++ lean::memory_exception on stderr
+            Ok(exec_report(
+                Termination::Exited(1),
+                error_json,
+                b"terminate called after throwing an instance of 'lean::memory_exception'",
+            )),
+            // Import / header environment error at (line 1, col 0)
+            Ok(exec_report(
+                Termination::Exited(1),
+                b"{\"severity\":\"error\",\"data\":\"unknown module prefix 'Mathlib'\",\"pos\":{\"line\":1,\"column\":0},\"endPos\":null}\n",
+                b"",
+            )),
+            // Resource exhaustion reported as JSON error diagnostic
+            Ok(exec_report(
+                Termination::Exited(1),
+                b"{\"severity\":\"error\",\"data\":\"excessive memory consumption detected at 'whnf'\",\"pos\":{\"line\":2,\"column\":2}}\n",
+                b"",
+            )),
+            // Exit 0 without ProofMeshSelfcheckLean marker
+            Ok(exec_report(Termination::Exited(0), b"", b"")),
+            // Exit 0 with sorry warning on a non-draft task
+            Ok(exec_report(
+                Termination::Exited(0),
+                b"{\"severity\":\"warning\",\"kind\":\"hasSorry\",\"data\":\"declaration uses 'sorry'\"}\nProofMeshSelfcheckLean:4.36.0\n",
+                b"",
+            )),
         ];
         let count = cases.len();
         for case in cases {

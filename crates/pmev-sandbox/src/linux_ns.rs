@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use libc::{c_char, c_int, c_long, c_ulong, c_void};
 
-use crate::limits::{ExecSpec, Limits, MemoryBudget, Watchdog, MIN_MEMORY_BYTES};
+use crate::limits::{process_memory_budget, ExecSpec, Limits, Watchdog, MIN_MEMORY_BYTES};
 use crate::linux_cgroup::{host_memory, CgroupRoot, JobCgroup};
 use crate::outcome::{Captured, ExecReport, KillReason, SandboxError, Termination};
 
@@ -45,7 +45,6 @@ const DEVICES: [&str; 5] = [
 #[derive(Debug)]
 pub struct Sandbox {
     cgroups: CgroupRoot,
-    budget: MemoryBudget,
 }
 
 impl Sandbox {
@@ -62,7 +61,6 @@ impl Sandbox {
         landlock::abi()?;
         let this = Self {
             cgroups: CgroupRoot::from_current()?,
-            budget: MemoryBudget::default(),
         };
         this.probe()?;
         Ok(this)
@@ -120,9 +118,8 @@ impl Sandbox {
         // Reserve cumulatively before creating the job cgroup so concurrent callers
         // respect both 60%-available and 50%-total ceilings (O3). Declared before `job`
         // so the job cgroup is torn down before the budget lease is returned.
-        let memory_lease = self
-            .budget
-            .try_reserve(host_memory()?, limits.memory_bytes)?;
+        let memory_lease =
+            process_memory_budget().try_reserve(host_memory()?, limits.memory_bytes)?;
         let memory_bytes = memory_lease.bytes();
         require_empty_directory(&spec.scratch)?;
         let layout = Layout::new(spec)?;
