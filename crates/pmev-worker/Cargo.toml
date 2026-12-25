@@ -10,3 +10,28 @@ publish.workspace = true
 pmev-contract.workspace = true
 pmev-cas.workspace = true
 pmev-sandbox.workspace = true
+base64 = "0.23"
+blake3 = "1.8"
+ctrlc = { version = "3.5", features = ["termination"] }
+ed25519-dalek = "3"
+fs4 = "1.1"
+hex = "0.4"
+httpdate = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+thiserror = "2"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+url = "2.5"
+zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[dev-dependencies]
+getrandom = "0.4"
+# 测试要自己打包并签名。
+pmev-cas = { workspace = true, features = ["publisher"] }
+tempfile = "3"

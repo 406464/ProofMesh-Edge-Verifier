@@ -1,0 +1,757 @@
+//! 用假沙箱检查引擎的编排与归类；末尾的真机测试需要 Lean 工具链。
+
+use super::*;
+use crate::loop_runner::tests::{drive, job, quick, wait_until, Center, FakeHost, TOOLCHAIN};
+use ed25519_dalek::SigningKey;
+use pmev_cas::packfile::{build_pack, sign_manifest, FileInput, ModuleInput, ModuleLayout, PackSpec};
+use pmev_cas::r2_fetcher::FetchConfig;
+use pmev_sandbox::limits::GIB;
+use pmev_sandbox::outcome::{Captured, KillReason};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicBool;
+use std::thread;
+
+// ---------------------------------------------------------------- 替身
+
+type Respond = dyn Fn(&ExecSpec, &Limits) -> ExecReport + Send + Sync;
+
+struct FakeSandbox {
+    respond: Box<Respond>,
+    runs: Arc<Mutex<Vec<ExecSpec>>>,
+}
+
+impl SandboxRunner for FakeSandbox {
+    fn run(
+        &self,
+        spec: &ExecSpec,
+        limits: &Limits,
+        _: &AtomicBool,
+    ) -> Result<ExecReport, SandboxError> {
+        assert_eq!(fs::read_dir(&spec.scratch).unwrap().count(), 0);
+        self.runs.lock().unwrap().push(spec.clone());
+        Ok((self.respond)(spec, limits))
+    }
+}
+
+fn report(termination: Termination, stdout: &str) -> ExecReport {
+    ExecReport {
+        termination,
+        stdout: Captured {
+            bytes: stdout.into(),
+            truncated: false,
+        },
+        stderr: Captured::default(),
+        outputs: Vec::new(),
+        wall_time: Duration::from_secs(1),
+        memory_limit_bytes: GIB,
+        peak_memory_bytes: 100 * MIB,
+        process_limit_hits: 0,
+        scratch_exhausted: false,
+    }
+}
+
+fn message(severity: &str, data: &str) -> String {
+    serde_json::json!({
+        "severity": severity, "data": data, "kind": "[anonymous]",
+        "pos": {"line": 1, "column": 0}, "endPos": {"line": 1, "column": 1},
+    })
+    .to_string()
+}
+
+fn version_line() -> String {
+    message("information", "ProofMeshSelfcheckLean:4.36.0\n")
+}
+
+fn proved() -> ExecReport {
+    let axioms = message("information", "'t' depends on axioms: [propext]");
+    report(Termination::Exited(0), &format!("{axioms}\n{}", version_line()))
+}
+
+struct Bench {
+    dir: tempfile::TempDir,
+    runs: Arc<Mutex<Vec<ExecSpec>>>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("toolchain/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join(if cfg!(windows) { "lean.exe" } else { "lean" }), "").unwrap();
+        Self {
+            dir,
+            runs: Arc::default(),
+        }
+    }
+
+    fn jobs(&self) -> PathBuf {
+        self.dir.path().join("jobs")
+    }
+
+    fn runs(&self) -> Vec<ExecSpec> {
+        self.runs.lock().unwrap().clone()
+    }
+
+    fn engine(
+        &self,
+        respond: impl Fn(&ExecSpec, &Limits) -> ExecReport + Send + Sync + 'static,
+        exporter: Option<Box<dyn KproofExporter>>,
+        trust: Option<TrustStore>,
+    ) -> LeanEngine {
+        let toolchain =
+            Toolchain::locate(TOOLCHAIN, &self.dir.path().join("toolchain")).unwrap();
+        let sandbox = FakeSandbox {
+            respond: Box::new(respond),
+            runs: Arc::clone(&self.runs),
+        };
+        let config = EngineConfig {
+            toolchains: BTreeMap::from([(TOOLCHAIN.to_owned(), toolchain)]),
+            store: LocalStore::open(self.dir.path().join("cas"), GIB).unwrap(),
+            jobs_root: self.jobs(),
+            fetcher: local_fetcher(),
+            trust,
+            threads: 2,
+            home: None,
+        };
+        LeanEngine::new(config, Box::new(sandbox), exporter).unwrap()
+    }
+}
+
+fn local_fetcher() -> HttpFetcher {
+    HttpFetcher::new(FetchConfig {
+        allow_loopback_http: true,
+        ..FetchConfig::default()
+    })
+}
+
+fn control() -> JobControl {
+    JobControl::new(Instant::now() + Duration::from_secs(600))
+}
+
+fn pack_source(source: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(zstd::bulk::compress(source, 3).unwrap())
+}
+
+fn draft(source: &str) -> ClaimAssignment {
+    let mut job = job(1);
+    job.target_payload.assembled_lean_source_zst_b64 = pack_source(source.as_bytes());
+    job
+}
+
+fn formal(source: &str) -> ClaimAssignment {
+    let mut job = draft(source);
+    job.execution_spec.capability = "lean4:l1".into();
+    job.execution_spec.delivery_mode = DeliveryMode::KproofUploadUnder16Mb;
+    job.target_payload.target_constants = vec!["t".into()];
+    job
+}
+
+fn run(engine: &LeanEngine, job: &ClaimAssignment) -> EdgeResult {
+    let control = control();
+    let prepared = engine.prepare(job, &control).unwrap();
+    engine.execute(prepared, job, &control).result
+}
+
+#[track_caller]
+fn fault(result: &EdgeResult) -> (FailureClass, String) {
+    match result {
+        EdgeResult::InfraFault(fault) => {
+            (fault.failure_class, fault.detail.clone().unwrap_or_default())
+        }
+        other => panic!("expected a fault, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------- 草稿
+
+#[test]
+fn a_draft_is_compiled_from_stdin_with_a_minimal_environment() {
+    std::env::set_var("PMEV_ENGINE_TEST_SECRET", "pmt_do_not_leak");
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |_, limits| {
+            assert_eq!(limits.memory_bytes, GIB);
+            assert_eq!(limits.max_file_bytes, 16 * MIB);
+            assert!(limits.wall_time <= Duration::from_secs(60));
+            report(Termination::Exited(0), &version_line())
+        },
+        None,
+        None,
+    );
+    let result = run(&engine, &draft("theorem t : True := trivial"));
+    assert!(matches!(result, EdgeResult::DraftPassed(_)), "{result:?}");
+    let runs = bench.runs();
+    let [spec] = &runs[..] else { panic!("{} runs", runs.len()) };
+    assert_eq!(spec.stdin, b"theorem t : True := trivial");
+    let args: Vec<_> = spec.args.iter().map(|arg| arg.to_str().unwrap()).collect();
+    assert!(args.starts_with(&["-M", "1024", "-j", "2", "-DmaxHeartbeats=200000"]));
+    assert_eq!(args.last(), Some(&"--stdin"));
+    assert_eq!(spec.read_only.len(), 2);
+    let shown = format!("{:?}", spec.env);
+    assert!(spec.env.contains_key(std::ffi::OsStr::new("LEAN_PATH")));
+    assert!(!shown.contains("SECRET") && !shown.contains("pmt_"), "{shown}");
+    // 工作区随任务一起消失。
+    assert_eq!(fs::read_dir(bench.jobs()).unwrap().count(), 0);
+}
+
+#[test]
+fn bad_assignments_are_declined_before_anything_runs() {
+    let bench = Bench::new();
+    let engine = bench.engine(|_, _| unreachable!(), None, None);
+    let good = || draft("#eval 1");
+    let refuse = |job: &ClaimAssignment| engine.prepare(job, &control()).err().unwrap();
+    let mut other = good();
+    other.execution_spec.toolchain = "leanprover/lean4:v4.35.0".into();
+    assert_eq!(refuse(&other), DeclineReason::UnsupportedEnvironment);
+    let mut quorum = formal("");
+    quorum.execution_spec.delivery_mode = DeliveryMode::QuorumReceipt;
+    assert_eq!(refuse(&quorum), DeclineReason::UnsupportedEnvironment);
+    // 不是 base64、不是 zstd、不是 UTF-8，以及解压后超限的小文件。
+    let bomb = pack_source(&vec![b' '; MAX_EDGE_SOURCE_BYTES + 1]);
+    assert!(bomb.len() < 10_000);
+    for source in ["***".to_owned(), "AAAA".into(), pack_source(&[0xff]), bomb] {
+        let mut job = good();
+        job.target_payload.assembled_lean_source_zst_b64 = source;
+        assert_eq!(refuse(&job), DeclineReason::UnsupportedEnvironment);
+    }
+    assert_eq!(fs::read_dir(bench.jobs()).unwrap().count(), 0);
+}
+
+#[test]
+fn sandbox_limits_are_reported_by_cause() {
+    for (reason, class) in [
+        (KillReason::WallTimeout, FailureClass::Timeout),
+        (KillReason::FileSizeLimit, FailureClass::ResourceLimit),
+    ] {
+        let bench = Bench::new();
+        let engine =
+            bench.engine(move |_, _| report(Termination::Killed(reason), ""), None, None);
+        assert_eq!(fault(&run(&engine, &draft(""))).0, class);
+    }
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |_, _| report(Termination::Killed(KillReason::MemoryLimit), ""),
+        None,
+        None,
+    );
+    let result = run(&engine, &draft(""));
+    assert!(matches!(result, EdgeResult::OomExceededTier(_)), "{result:?}");
+}
+
+#[test]
+fn leftovers_of_a_crash_are_removed_at_startup() {
+    let bench = Bench::new();
+    let stale = bench.jobs().join("pmev-job-lease-1");
+    fs::create_dir_all(stale.join("scratch")).unwrap();
+    fs::write(stale.join("scratch/junk"), "x").unwrap();
+    let foreign = bench.jobs().join("notes");
+    fs::create_dir(&foreign).unwrap();
+    let _engine = bench.engine(|_, _| unreachable!(), None, None);
+    assert!(!stale.exists());
+    assert!(foreign.exists());
+}
+
+// ---------------------------------------------------------------- 源码依赖
+
+/// 头部合法、内容随 `seed` 变化的假 olean。
+fn olean(seed: u8) -> Vec<u8> {
+    let mut data = vec![seed; 200];
+    data[..5].copy_from_slice(b"olean");
+    let base = pmev_cas::packfile::BASE_WINDOW.start + u64::from(seed) * (1 << 24);
+    data[80..88].copy_from_slice(&base.to_le_bytes());
+    data
+}
+
+/// 编译依赖时写出 `olean(1)`，编译目标时要求库里已有它。
+fn compile_dependency(spec: &ExecSpec, _: &Limits) -> ExecReport {
+    if spec.args.iter().any(|arg| arg == "-o") {
+        let output = spec.scratch.join("module.olean");
+        fs::write(&output, olean(1)).unwrap();
+        let mut done = report(Termination::Exited(0), "");
+        done.outputs = vec![output];
+        return done;
+    }
+    let lib = PathBuf::from(&spec.env[std::ffi::OsStr::new("LEAN_PATH")]);
+    assert_eq!(fs::read(lib.join("Dep/A.olean")).unwrap(), olean(1));
+    report(Termination::Exited(0), &version_line())
+}
+
+fn with_source_dependency(expected: Hash) -> ClaimAssignment {
+    let mut job = draft("import Dep.A");
+    job.dependency_plan.compile_from_source_modules = vec![SourceModule {
+        module: "Dep.A".into(),
+        source_zst_b64: pack_source(b"def a := 1"),
+        expected_public_olean_blake3: expected.to_hex().to_string(),
+    }];
+    job
+}
+
+#[test]
+fn source_dependencies_are_built_once_and_then_reused() {
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, None);
+    let job = with_source_dependency(blake3::hash(&olean(1)));
+    for _ in 0..2 {
+        let result = run(&engine, &job);
+        assert!(matches!(result, EdgeResult::DraftPassed(_)), "{result:?}");
+    }
+    // 依赖一次，目标两次。
+    assert_eq!(bench.runs().len(), 3);
+}
+
+#[test]
+fn a_dependency_that_differs_from_the_plan_is_never_used() {
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, None);
+    let result = run(&engine, &with_source_dependency(blake3::hash(&olean(2))));
+    let (class, detail) = fault(&result);
+    assert_eq!(class, FailureClass::Environment);
+    assert!(detail.contains("differs"), "{detail}");
+    assert_eq!(bench.runs().len(), 1);
+    // 编译失败同样不算提交者的错。
+    let bench = Bench::new();
+    let broken = |_: &ExecSpec, _: &Limits| {
+        report(Termination::Exited(1), &message("error", "unknown identifier"))
+    };
+    let engine = bench.engine(broken, None, None);
+    let result = run(&engine, &with_source_dependency(blake3::hash(&olean(1))));
+    assert_eq!(fault(&result).0, FailureClass::Environment);
+}
+
+// ---------------------------------------------------------------- 依赖包
+
+/// 按路径提供静态内容，支持 `Range`。
+fn serve_files(files: BTreeMap<&'static str, Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let files = Arc::new(files);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let files = Arc::clone(&files);
+            thread::spawn(move || serve_one(stream.unwrap(), &files));
+        }
+    });
+    base
+}
+
+fn serve_one(mut stream: TcpStream, files: &BTreeMap<&'static str, Vec<u8>>) {
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    let Some(Ok(first)) = lines.next() else { return };
+    let mut range = None;
+    for line in lines.map_while(Result::ok).take_while(|line| !line.is_empty()) {
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+            let (from, to) = value.split_once('-').unwrap();
+            range = Some((from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap()));
+        }
+    }
+    let path = first.split(' ').nth(1).unwrap_or_default();
+    let (head, body) = match (files.get(path), range) {
+        (None, _) => ("404 Not Found\r\n".to_owned(), &[][..]),
+        (Some(body), None) => ("200 OK\r\n".to_owned(), &body[..]),
+        (Some(body), Some((from, to))) => (
+            format!("206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\n", body.len()),
+            &body[from..=to],
+        ),
+    };
+    let head = format!("HTTP/1.1 {head}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(&[head.as_bytes(), body].concat());
+}
+
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+/// 只信任 `signing_key(1)`。
+fn test_trust() -> TrustStore {
+    let key = |seed| hex::encode(signing_key(seed).verifying_key().to_bytes());
+    trust_store(&PackTrustRoot {
+        version: 1,
+        base_keys: vec![key(1)],
+        base_threshold: 1,
+        extension_keys: vec![key(3)],
+        extension_threshold: 1,
+        reserved_namespaces: Vec::new(),
+    })
+    .unwrap()
+}
+
+struct TestPack {
+    reference: PackRef,
+    lcas: Vec<u8>,
+    manifest: Vec<u8>,
+    outboard: Vec<u8>,
+}
+
+fn make_pack(modules: &[(&str, &[u8])], signer: u8) -> TestPack {
+    let inputs: Vec<ModuleInput<'_>> = modules
+        .iter()
+        .map(|(name, data)| ModuleInput {
+            name,
+            layout: ModuleLayout::Plain,
+            files: vec![FileInput {
+                kind: FileKind::Olean,
+                data,
+            }],
+        })
+        .collect();
+    let spec = PackSpec {
+        pack_id: "pack-1",
+        toolchain: TOOLCHAIN,
+        epoch: 1,
+        zstd_level: 3,
+    };
+    let built = build_pack(&spec, &inputs, None).unwrap();
+    let manifest = sign_manifest(&built.manifest, &[signing_key(signer)]).unwrap();
+    TestPack {
+        reference: PackRef {
+            pack_id: "pack-1".into(),
+            bao_root: built.outboard.root().to_hex().to_string(),
+            size: built.lcas.len() as u64,
+            r2_url: String::new(),
+            manifest_url: String::new(),
+            manifest_size: manifest.len() as u32,
+            outboard_url: String::new(),
+            dictionary_url: None,
+            p2p_peers: Vec::new(),
+        },
+        outboard: built.outboard.encode(),
+        lcas: built.lcas,
+        manifest,
+    }
+}
+
+fn publish(pack: TestPack) -> PackRef {
+    let base = serve_files(BTreeMap::from([
+        ("/pack", pack.lcas),
+        ("/manifest", pack.manifest),
+        ("/outboard", pack.outboard),
+    ]));
+    PackRef {
+        r2_url: format!("{base}/pack"),
+        manifest_url: format!("{base}/manifest"),
+        outboard_url: format!("{base}/outboard"),
+        ..pack.reference
+    }
+}
+
+fn importing(module: &str, pack: &PackRef) -> ClaimAssignment {
+    let mut job = draft(&format!("import {module}"));
+    job.dependency_plan.precompiled_modules = vec![PrecompiledModule {
+        module: module.into(),
+        pack: pack.clone(),
+    }];
+    job
+}
+
+#[test]
+fn verified_packs_reach_the_library_directory() {
+    let (a, b) = (olean(1), olean(2));
+    let pack = publish(make_pack(&[("Dep.A", &a), ("Dep.B", &b)], 1));
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(test_trust()));
+    let single = importing("Dep.A", &pack);
+    let mut whole = draft("import Dep.A");
+    whole.dependency_plan.base_packs = vec![pack];
+    for (job, files) in [(single, 1), (whole, 2)] {
+        let prepared = engine.prepare(&job, &control()).unwrap();
+        assert_eq!(prepared.files.len(), files);
+        let result = engine.execute(prepared, &job, &control()).result;
+        assert!(matches!(result, EdgeResult::DraftPassed(_)), "{result:?}");
+    }
+}
+
+#[test]
+fn missing_or_altered_packs_are_environment_problems_not_verdicts() {
+    let data = olean(1);
+    let modules: [(&str, &[u8]); 1] = [("Dep.A", &data)];
+    let mut altered = make_pack(&modules, 1);
+    altered.lcas[60] ^= 1;
+    // 哈希树只在包超过一个 16 KiB 块组时才有内容。
+    let mut large = vec![0; 40_000];
+    blake3::Hasher::new().finalize_xof().fill(&mut large);
+    large[..88].copy_from_slice(&data[..88]);
+    let mut truncated = make_pack(&[("Dep.A", &large)], 1);
+    assert!(truncated.outboard.len() > 64);
+    truncated.outboard.truncate(64);
+    let forged = make_pack(&modules, 2);
+    let mut missing = publish(make_pack(&modules, 1));
+    missing.r2_url.push_str("-gone");
+    let good = publish(make_pack(&modules, 1));
+    let mut absent = importing("Dep.A", &good);
+    absent.dependency_plan.precompiled_modules[0].module = "Dep.Z".into();
+    let jobs = [
+        importing("Dep.A", &publish(altered)),
+        importing("Dep.A", &publish(truncated)),
+        importing("Dep.A", &publish(forged)),
+        importing("Dep.A", &missing),
+        absent,
+    ];
+    for (case, job) in jobs.iter().enumerate() {
+        let bench = Bench::new();
+        let engine = bench.engine(|_, _| unreachable!(), None, Some(test_trust()));
+        let refused = engine.prepare(job, &control()).err();
+        assert_eq!(refused, Some(DeclineReason::DependencyUnavailable), "case {case}");
+        assert_eq!(fs::read_dir(bench.jobs()).unwrap().count(), 0);
+    }
+    // 没有信任根就不能判断真伪，因此不接这类任务。
+    let bench = Bench::new();
+    let engine = bench.engine(|_, _| unreachable!(), None, None);
+    let refused = engine.prepare(&importing("Dep.A", &good), &control()).err();
+    assert_eq!(refused, Some(DeclineReason::UnsupportedEnvironment));
+}
+
+// ---------------------------------------------------------------- 正式档
+
+type Export = dyn Fn(&ExportRequest<'_>) -> ExportOutcome + Send + Sync;
+
+struct FakeExporter(Box<Export>);
+
+impl KproofExporter for FakeExporter {
+    fn export(
+        &self,
+        request: &ExportRequest<'_>,
+        _: &dyn SandboxRunner,
+        _: &JobControl,
+    ) -> Result<ExportOutcome, SandboxError> {
+        assert!(request.lean_args.iter().any(|arg| arg == "--json"));
+        assert_eq!(request.source, b"theorem t");
+        Ok((self.0)(request))
+    }
+}
+
+fn export_with(
+    export: impl Fn(&ExportRequest<'_>) -> ExportOutcome + Send + Sync + 'static,
+) -> Submission {
+    let bench = Bench::new();
+    let exporter = Box::new(FakeExporter(Box::new(export)));
+    let engine = bench.engine(|_, _| unreachable!(), Some(exporter), None);
+    let job = formal("theorem t");
+    let prepared = engine.prepare(&job, &control()).unwrap();
+    engine.execute(prepared, &job, &control())
+}
+
+fn writes(certificate: &'static [u8], grow_to: Option<u64>) -> Submission {
+    export_with(move |request| {
+        let path = request.workspace.scratch_dir().join("out.kproof");
+        fs::write(&path, certificate).unwrap();
+        if let Some(len) = grow_to {
+            fs::File::options().write(true).open(&path).unwrap().set_len(len).unwrap();
+        }
+        ExportOutcome {
+            compile: proved(),
+            certificate: Some(Certificate::Written(path)),
+        }
+    })
+}
+
+#[test]
+fn formal_work_needs_an_exporter() {
+    let bench = Bench::new();
+    let engine = bench.engine(|_, _| unreachable!(), None, None);
+    assert_eq!(engine.capabilities(), [DRAFT_CAPABILITY.to_owned()].into());
+    // 即使中心误派也只报环境故障，绝不报通过。
+    let (class, detail) = fault(&run(&engine, &formal("theorem t")));
+    assert_eq!(class, FailureClass::Environment);
+    assert!(detail.contains("cannot export"), "{detail}");
+    drop(engine);
+    let exporter = FakeExporter(Box::new(|_| unreachable!()));
+    let engine = bench.engine(|_, _| unreachable!(), Some(Box::new(exporter)), None);
+    assert_eq!(engine.capabilities().len(), 3);
+}
+
+#[test]
+fn certificates_are_uploaded_with_their_digest() {
+    let submission = writes(b"KPRF\x01 body body body body body body body body body", None);
+    let EdgeResult::KproofUploaded(report) = &submission.result else {
+        panic!("{:?}", submission.result);
+    };
+    let (name, body) = &submission.attachments[0];
+    assert_eq!(*name, PART_KPROOF);
+    assert_eq!(report.encoded_size_bytes, body.len() as u64);
+    assert_eq!(report.encoding, BlobEncoding::Zstd);
+    let raw = zstd::bulk::decompress(body, 1024).unwrap();
+    assert_eq!(raw.len() as u64, report.kproof_size_bytes);
+    assert_eq!(report.kproof_sha256, hex::encode(Sha256::digest(&raw)));
+}
+
+#[test]
+fn export_problems_never_count_as_wrong_proofs() {
+    for (submission, expected) in [
+        (writes(b"something else", None), "something else"),
+        (writes(b"KPRF\x01", Some(MAX_DIRECT_KPROOF_BYTES + 1)), "cannot verify it locally"),
+        (
+            export_with(|_| ExportOutcome {
+                compile: proved(),
+                certificate: Some(Certificate::Failed(report(Termination::Exited(3), ""))),
+            }),
+            "certificate export failed",
+        ),
+        (
+            export_with(|_| ExportOutcome {
+                compile: proved(),
+                certificate: None,
+            }),
+            "no certificate",
+        ),
+    ] {
+        let (class, detail) = fault(&submission.result);
+        assert_eq!(class, FailureClass::Environment);
+        assert!(detail.contains(expected), "{detail}");
+        assert!(submission.attachments.is_empty());
+    }
+}
+
+#[test]
+fn a_certificate_cannot_hide_a_failed_compile() {
+    let submission = export_with(|request| {
+        let path = request.workspace.scratch_dir().join("out.kproof");
+        fs::write(&path, b"KPRF\x01").unwrap();
+        ExportOutcome {
+            compile: report(Termination::Exited(1), &message("error", "type mismatch")),
+            certificate: Some(Certificate::Written(path)),
+        }
+    });
+    assert!(submission.attachments.is_empty());
+    let text = format!("{:?}", submission.result);
+    assert!(text.contains("type mismatch") && !text.contains("InfraFault"), "{text}");
+}
+
+// ---------------------------------------------------------------- 真机
+
+const VERSION_CHECK: &str = "#eval IO.println (\"ProofMeshSelfcheckLean:\" ++ Lean.versionString)";
+
+/// 在工具链之外直接编译一次，得到期望的 olean。
+fn reference_olean(toolchain: &Toolchain, dir: &Path, module: &str, source: &str) -> Vec<u8> {
+    let relative = format!("{}.lean", module.replace('.', "/"));
+    let path = dir.join(&relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, source).unwrap();
+    let output = dir.join("reference.olean");
+    let status = std::process::Command::new(&toolchain.lean)
+        .current_dir(dir)
+        .arg("-R")
+        .arg(dir)
+        .arg("-o")
+        .arg(&output)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::read(output).unwrap()
+}
+
+/// 真实沙箱、真实 Lean、假中心。会给工具链目录加一条沙箱读权限（仅 Windows），
+/// 所以请指向专用的副本。
+#[test]
+#[ignore = "set PMEV_TEST_LEAN to a private copy of Lean 4.36.0"]
+fn real_lean_jobs_run_through_the_whole_worker() {
+    let root = PathBuf::from(std::env::var_os("PMEV_TEST_LEAN").expect("PMEV_TEST_LEAN"));
+    let toolchain = Toolchain::locate(TOOLCHAIN, &root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let base = simplified(fs::canonicalize(dir.path()).unwrap());
+    let store = LocalStore::open(base.join("cas"), GIB).unwrap();
+    crate::host::allow_cas(&base.join("cas")).unwrap();
+    crate::host::allow_toolchain(&toolchain.root).unwrap();
+    let sandbox = crate::host::Sandbox::new().unwrap();
+    toolchain.probe(&sandbox, &base.join("probe")).unwrap();
+
+    let sources = base.join("reference");
+    let lib_a = "def Dep.a : Nat := 41\n";
+    let lib_b = "theorem Dep.b : 1 + 1 = 2 := rfl\n";
+    let olean_a = reference_olean(&toolchain, &sources, "Dep.A", lib_a);
+    let olean_b = reference_olean(&toolchain, &sources, "Ext.B", lib_b);
+    let pack = publish(make_pack(&[("Ext.B", &olean_b)], 1));
+
+    let config = EngineConfig {
+        toolchains: BTreeMap::from([(TOOLCHAIN.to_owned(), toolchain)]),
+        store,
+        jobs_root: base.join("jobs"),
+        fetcher: local_fetcher(),
+        trust: Some(test_trust()),
+        threads: 2,
+        home: None,
+    };
+    let engine = LeanEngine::new(config, Box::new(sandbox), None).unwrap();
+
+    let checked = |body: &str| format!("{body}\n#print axioms t\n{VERSION_CHECK}\n");
+    let mut with_dependencies = draft(&checked(
+        "import Dep.A\nimport Ext.B\ntheorem t : Dep.a + 1 = 42 ∧ 1 + 1 = 2 := ⟨rfl, Dep.b⟩",
+    ));
+    with_dependencies.dependency_plan.precompiled_modules = vec![PrecompiledModule {
+        module: "Ext.B".into(),
+        pack,
+    }];
+    with_dependencies.dependency_plan.compile_from_source_modules = vec![SourceModule {
+        module: "Dep.A".into(),
+        source_zst_b64: pack_source(lib_a.as_bytes()),
+        expected_public_olean_blake3: blake3::hash(&olean_a).to_hex().to_string(),
+    }];
+    let endless = "partial def spin (n : Nat) : IO Unit := spin (n + 1)\n#eval spin 0";
+    let mut timeout = draft(endless);
+    timeout.execution_spec.timeout_secs = 5;
+    let mut greedy = draft(
+        "partial def grow (a : Array Nat) : IO Unit := grow (a ++ a)\n#eval grow #[1, 2, 3]",
+    );
+    greedy.execution_spec.memory_cap_mb = 1024;
+
+    let cases: Vec<(&str, ClaimAssignment)> = vec![
+        ("passed", draft(&checked("theorem t : 2 + 2 = 4 := rfl"))),
+        ("passed", with_dependencies),
+        ("rejected", draft(&checked("theorem t : 2 + 2 = 5 := rfl"))),
+        ("rejected", draft(&checked("theorem t : 2 + 2 = 5 := sorry"))),
+        ("rejected", draft(&checked("axiom cheat : False\ntheorem t : 1 = 2 := cheat.elim"))),
+        ("environment", draft(&checked("import Not.There\ntheorem t : True := trivial"))),
+        // 提前以 0 退出不能骗到通过。
+        ("environment", draft("#eval (IO.Process.exit 0 : IO Unit)")),
+        ("timeout", timeout),
+        ("oom", greedy),
+    ];
+    let mut names = Vec::new();
+    let center = Center::new();
+    for (number, (name, mut job)) in cases.into_iter().enumerate() {
+        job.lease.lease_id = format!("lease-{:016x}", number + 1);
+        job.target_payload.target_constants = vec!["t".into()];
+        names.push(name);
+        center.with(|inner| inner.jobs.push_back(job));
+    }
+    let patience = Duration::from_secs(300);
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        wait_until("every verdict", patience, || {
+            center.with(|inner| inner.submissions.len() + inner.declines.len() == names.len())
+        });
+        // 最后取消一个正在运行的任务，沙箱应当很快停下。
+        let mut job = draft(endless);
+        job.lease.lease_id = "lease-00000000000000ff".into();
+        center.with(|inner| inner.jobs.push_back(job));
+        wait_until("start", patience, || center.with(|inner| inner.starts.len() == names.len() + 1));
+        thread::sleep(Duration::from_secs(2));
+        let cancelled = Instant::now();
+        center.with(|inner| inner.cancel = true);
+        wait_until("cleanup", patience, || {
+            fs::read_dir(base.join("jobs")).unwrap().count() == 0
+        });
+        assert!(cancelled.elapsed() < Duration::from_secs(10));
+    });
+    center.with(|inner| {
+        assert!(inner.declines.is_empty());
+        let seen: Vec<&str> = inner
+            .submissions
+            .iter()
+            .map(|(_, meta)| {
+                println!("{} ms: {:?}", meta.elapsed_ms, meta.result);
+                match &meta.result {
+                    EdgeResult::DraftPassed(_) => "passed",
+                    EdgeResult::OomExceededTier(_) => "oom",
+                    EdgeResult::InfraFault(fault) => match fault.failure_class {
+                        FailureClass::Timeout => "timeout",
+                        FailureClass::ResourceLimit => "resource_limit",
+                        _ => "environment",
+                    },
+                    _ => "rejected",
+                }
+            })
+            .collect();
+        assert_eq!(seen, names);
+    });
+}

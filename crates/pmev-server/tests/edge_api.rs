@@ -1,0 +1,1326 @@
+//! The edge listener over real HTTP, against a stand-in for the Host.
+
+mod common;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use common::{config, mac_is_valid, payload_for, read_all, vars, RECEIPT};
+use pmev_arbiter::receipt_signer::ReceiptSigner;
+use pmev_contract::edge_v2::*;
+use pmev_contract::kproof_meta::KPROOF_MAGIC;
+use pmev_contract::pm_v1::{
+    FailureClass, InternalJobState, JobState, LeanPayload, Outcome, Receipt, DRAFT_CAPABILITY,
+};
+use pmev_contract::tier::MemoryTier;
+use pmev_scheduler::stealth_canary::{CheckVerdict, EdgeTask, TrustedChecker};
+use pmev_server::app::lane_signer;
+use pmev_server::edge_api::{
+    self, EdgeConfig, EdgeEnvironment, EdgeHooks, EdgeSetup, FinalReview, UploadTimeouts, Vault,
+};
+use pmev_server::http_util::serve;
+use pmev_server::metrics::Metrics;
+use pmev_server::now_ms;
+use pmev_store::{
+    JobSchedule, LeaseState, NewJob, Store, StoreError, StoreOptions, Verdict, WorkerReport,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
+
+const ENVIRONMENT: &str = "env-v1";
+const GOOD: &str = "theorem Demo.ok : True := trivial\n";
+const BOUNDARY: &str = "edge-test-boundary";
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// ---------------------------------------------------------------- the Host
+
+#[derive(Default)]
+struct Members {
+    /// Token to member and role.
+    known: Mutex<HashMap<String, (String, String)>>,
+    calls: AtomicUsize,
+    down: Mutex<bool>,
+}
+
+async fn health(
+    State(members): State<Arc<Members>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    members.calls.fetch_add(1, Ordering::SeqCst);
+    if *members.down.lock().unwrap() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let token = headers["authorization"].to_str().unwrap();
+    let token = token.strip_prefix("Bearer ").unwrap();
+    match members.known.lock().unwrap().get(token) {
+        Some((member, role)) => Ok(Json(json!({
+            "ok": true, "member_id": member, "role": role,
+        }))),
+        None => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+// ----------------------------------------------------------------- the rig
+
+struct Rig {
+    dir: Arc<TempDir>,
+    store: Store,
+    metrics: Arc<Metrics>,
+    vault: Vault,
+    wake: Arc<Notify>,
+    members: Arc<Members>,
+    address: SocketAddr,
+    http: reqwest::Client,
+    stop: watch::Sender<bool>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(EdgeHooks::default(), |_| {}).await
+}
+
+async fn rig_with(hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig {
+    rig_in(Arc::new(TempDir::new().unwrap()), hooks, change).await
+}
+
+/// On a state directory that may have been used before.
+async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig {
+    let members = Arc::new(Members::default());
+    let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_origin = format!("http://{}", host.local_addr().unwrap());
+    let app = Router::new()
+        .route("/api/health", get(health))
+        .with_state(members.clone());
+    tokio::spawn(async move { axum::serve(host, app).await.unwrap() });
+
+    let pack = PackRef {
+        pack_id: "mathlib-base".into(),
+        bao_root: "ab".repeat(32),
+        size: 1 << 20,
+        r2_url: "https://packs.example.org/base.pack".into(),
+        manifest_url: "https://packs.example.org/base.json".into(),
+        manifest_size: 4096,
+        outboard_url: "https://packs.example.org/base.obao".into(),
+        dictionary_url: None,
+        p2p_peers: vec![],
+    };
+    let environment = EdgeEnvironment {
+        toolchain: "leanprover/lean4:v4.36.0".into(),
+        base_packs: vec![pack],
+    };
+    let mut edge = EdgeConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        environments: BTreeMap::from([(ENVIRONMENT.to_owned(), environment)]),
+        trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+        auth_ttl: Duration::from_secs(60),
+        source_per_minute: 100_000,
+        worker_per_minute: 100_000,
+        max_connections: 64,
+        upload_timeouts: UploadTimeouts {
+            idle: Duration::from_secs(2),
+            total: Duration::from_secs(20),
+        },
+        pack_trust: None,
+    };
+    change(&mut edge);
+    let lanes = config(&vars(dir.path())).lanes;
+    // The tasks of an earlier rig may take a moment to let go of the store.
+    let end = Instant::now() + Duration::from_secs(10);
+    let store = loop {
+        match Store::open(&dir.path().join("store"), StoreOptions::default()) {
+            Err(StoreError::AlreadyOpen) if Instant::now() < end => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            opened => break opened.unwrap(),
+        }
+    };
+    let wake = Arc::new(Notify::new());
+    let (stop, shutdown) = watch::channel(false);
+    let limits = edge.connection_limits();
+    let metrics = Arc::new(Metrics::default());
+    let service = edge_api::build(EdgeSetup {
+        config: edge,
+        state_dir: dir.path(),
+        lanes: &lanes,
+        host_origin: &host_origin,
+        store: store.clone(),
+        metrics: metrics.clone(),
+        wake: wake.clone(),
+        hooks,
+        shutdown: shutdown.clone(),
+    })
+    .unwrap();
+    for task in service.tasks {
+        tokio::spawn(task);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, service.router, limits, shutdown));
+    Rig {
+        dir,
+        store,
+        metrics,
+        vault: service.vault,
+        wake,
+        members,
+        address,
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        stop,
+    }
+}
+
+fn lean_payload(id: &str, capability: &str, source: &str) -> LeanPayload {
+    serde_json::from_value(payload_for(id, capability, ENVIRONMENT, source)).unwrap()
+}
+
+impl Rig {
+    fn enqueue(&self, id: &str) {
+        self.enqueue_as(lean_payload(id, "lean4:l1", GOOD), JobSchedule::default());
+    }
+
+    fn enqueue_as(&self, payload: LeanPayload, schedule: JobSchedule) {
+        let job = NewJob {
+            lane_id: "L1".into(),
+            payload,
+            request_envelope: None,
+            schedule,
+        };
+        self.store.enqueue(job, now_ms()).unwrap();
+        self.wake.notify_waiters();
+    }
+
+    fn state(&self, id: &str) -> InternalJobState {
+        self.store.job("L1", id).unwrap().unwrap().state
+    }
+
+    async fn until(&self, id: &str, state: InternalJobState) {
+        self.eventually(&format!("{id} in {state:?}"), |rig| rig.state(id) == state)
+            .await;
+    }
+
+    /// A member with its own token and network, not yet known to the listener.
+    fn stranger(&self, number: u8, role: &str) -> Node<'_> {
+        let token = format!("pmt_secret{number:02}x7Qw9");
+        let member = format!("member-{number}");
+        let entry = (member, role.to_owned());
+        self.members
+            .known
+            .lock()
+            .unwrap()
+            .insert(token.clone(), entry);
+        Node {
+            rig: self,
+            worker_id: edge_worker_id(&token),
+            address: format!("20.{number}.0.1"),
+            token,
+        }
+    }
+
+    async fn node(&self, number: u8) -> Node<'_> {
+        let node = self.stranger(number, "trusted_verifier");
+        assert_eq!(node.heartbeat(true).await.0, 200);
+        node
+    }
+
+    /// The job behind a handle, and whether it is a canary.
+    fn behind(&self, lease: &LeaseRef) -> (String, bool) {
+        let found = self.store.find_lease(&lease.lease_id).unwrap().unwrap();
+        (found.lease.request_id, found.canary)
+    }
+
+    async fn eventually(&self, what: &str, condition: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !condition(self) {
+            assert!(Instant::now() < end, "never happened: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn rendered(&self) -> String {
+        let mut out = String::new();
+        self.metrics.render(&mut out);
+        out
+    }
+
+    fn staged(&self) -> usize {
+        let dir: PathBuf = self.dir.path().join("edge").join("incoming");
+        std::fs::read_dir(dir).unwrap().count()
+    }
+}
+
+// ----------------------------------------------------------------- a node
+
+struct Node<'a> {
+    rig: &'a Rig,
+    token: String,
+    worker_id: String,
+    address: String,
+}
+
+type Answer = (u16, Vec<u8>);
+
+fn code(answer: &Answer) -> (u16, String) {
+    let body: Value = serde_json::from_slice(&answer.1).unwrap_or_default();
+    let error = body["error"].as_str().unwrap_or_default();
+    (answer.0, error.to_owned())
+}
+
+fn refused(answer: &Answer, status: u16, error: &str) {
+    assert_eq!(code(answer), (status, error.to_owned()));
+}
+
+impl Node<'_> {
+    async fn send(&self, path: &str, content_type: &str, body: Vec<u8>) -> Answer {
+        let response = self
+            .rig
+            .http
+            .post(format!("http://{}{path}", self.rig.address))
+            .bearer_auth(&self.token)
+            .header("x-forwarded-for", &self.address)
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.bytes().await.unwrap().to_vec())
+    }
+
+    async fn json<T: EdgeMessage>(&self, path: &str, message: &T) -> Answer {
+        self.send(path, "application/json", message.encode().unwrap())
+            .await
+    }
+
+    async fn heartbeat(&self, profile: bool) -> Answer {
+        self.json(PATH_HEARTBEAT, &heartbeat(&self.worker_id, profile))
+            .await
+    }
+
+    async fn claim_for(&self, wait_secs: u8, capability: &str) -> Answer {
+        let request = claim_request(&self.worker_id, wait_secs, capability);
+        self.json(PATH_CLAIM, &request).await
+    }
+
+    async fn claim(&self) -> ClaimAssignment {
+        let answer = self.claim_for(10, "lean4:l1").await;
+        assert_eq!(answer.0, 200, "{:?}", code(&answer));
+        ClaimAssignment::decode(&answer.1).unwrap()
+    }
+
+    async fn start(&self, lease: &LeaseRef) -> Answer {
+        let request = StartRequest {
+            protocol_version: EDGE_PROTOCOL_VERSION,
+            worker_id: self.worker_id.clone(),
+            lease: lease.clone(),
+        };
+        self.json(PATH_START, &request).await
+    }
+
+    async fn begin(&self) -> LeaseRef {
+        let lease = lease_of(&self.claim().await);
+        assert_eq!(self.start(&lease).await.0, 200);
+        lease
+    }
+
+    async fn renew(&self, lease: &LeaseRef) -> Answer {
+        self.json(PATH_RENEW, &renew_request(&self.worker_id, lease))
+            .await
+    }
+
+    async fn decline(&self, lease: &LeaseRef) -> Answer {
+        self.json(PATH_DECLINE, &decline_request(&self.worker_id, lease))
+            .await
+    }
+
+    async fn submit(
+        &self,
+        lease: &LeaseRef,
+        result: EdgeResult,
+        files: &[(&str, &[u8])],
+    ) -> Answer {
+        let body = form(&submission(&self.worker_id, lease, result), files);
+        self.send(PATH_SUBMIT_RESULT, &form_type(), body).await
+    }
+}
+
+fn lease_of(assignment: &ClaimAssignment) -> LeaseRef {
+    LeaseRef {
+        lease_id: assignment.lease.lease_id.clone(),
+        request_id: assignment.lease.request_id.clone(),
+        epoch: assignment.lease.epoch,
+        attempt: assignment.lease.attempt,
+    }
+}
+
+fn heartbeat(worker_id: &str, profile: bool) -> HeartbeatRequest {
+    HeartbeatRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: worker_id.into(),
+        free_ram_mb: 12_000,
+        sandbox_slots_free: 1,
+        p2p: P2pStatus {
+            iroh_node_id: None,
+            nat_type: NatType::Cone,
+            uplink_kbps: 20_000,
+            upload_limit_kbps: 4_000,
+        },
+        cache: CacheReport::default(),
+        profile: profile.then(|| NodeProfile {
+            display_name: None,
+            client_version: "0.1.0".into(),
+            memory_tier: MemoryTier::T1_16G,
+            total_ram_mb: 16_384,
+            sandbox_cap_ram_mb: 8_192,
+            zram_cap_mb: 0,
+            cpu_logical_cores: 2,
+            isp_region_tag: "test".into(),
+        }),
+        custody_response: None,
+    }
+}
+
+fn claim_request(worker_id: &str, wait_secs: u8, capability: &str) -> ClaimRequest {
+    ClaimRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: worker_id.into(),
+        wait_secs,
+        memory_tier: MemoryTier::T1_16G,
+        free_ram_mb: 12_000,
+        capabilities: [capability.to_owned()].into(),
+    }
+}
+
+fn renew_request(worker_id: &str, lease: &LeaseRef) -> RenewRequest {
+    RenewRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: worker_id.into(),
+        lease: lease.clone(),
+        phase: ExecutionPhase::FetchingDeps,
+        rss_mb: 100,
+        zram_used_mb: 0,
+        psi_some_avg10: 0.0,
+    }
+}
+
+fn decline_request(worker_id: &str, lease: &LeaseRef) -> DeclineRequest {
+    DeclineRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: worker_id.into(),
+        lease: lease.clone(),
+        reason: DeclineReason::ShuttingDown,
+    }
+}
+
+fn submission(worker_id: &str, lease: &LeaseRef, result: EdgeResult) -> SubmitResultRequest {
+    SubmitResultRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: worker_id.into(),
+        lease: lease.clone(),
+        elapsed_ms: 1234,
+        result,
+    }
+}
+
+fn form_type() -> String {
+    format!("multipart/form-data; boundary={BOUNDARY}")
+}
+
+fn form(request: &SubmitResultRequest, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let meta = request.encode().unwrap();
+    let mut out = Vec::new();
+    for (name, bytes) in std::iter::once((PART_META, &meta[..])).chain(files.iter().copied()) {
+        out.extend_from_slice(
+            format!("--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n")
+                .as_bytes(),
+        );
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    out
+}
+
+fn failed(text: &str) -> EdgeResult {
+    EdgeResult::Failed(FailedReport {
+        diagnostics: text.into(),
+    })
+}
+
+/// A well-formed header and filler. The listener does not check proofs.
+fn kproof(size: usize) -> Vec<u8> {
+    let mut bytes = KPROOF_MAGIC.to_vec();
+    bytes.extend_from_slice(&[1, 1, 1]);
+    bytes.resize(size, 7);
+    bytes
+}
+
+fn uploaded(plain: &[u8], sent: &[u8], encoding: BlobEncoding) -> EdgeResult {
+    EdgeResult::KproofUploaded(KproofReport {
+        kproof_sha256: sha(plain),
+        kproof_size_bytes: plain.len() as u64,
+        encoding,
+        encoded_size_bytes: sent.len() as u64,
+    })
+}
+
+// ------------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn a_reported_pass_waits_for_the_central_review() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let assignment = node.claim().await;
+    let spec = &assignment.execution_spec;
+    assert_eq!(spec.environment_id, ENVIRONMENT);
+    assert_eq!(spec.toolchain, "leanprover/lean4:v4.36.0");
+    assert_eq!(spec.delivery_mode, DeliveryMode::KproofUploadUnder16Mb);
+    assert!(!spec.allow_sorry);
+    // Never more than the node offered, half of its memory or 60 % of what is free.
+    assert!(spec.memory_cap_mb <= 7_200, "{}", spec.memory_cap_mb);
+    assert_eq!(
+        assignment.dependency_plan.base_packs[0].pack_id,
+        "mathlib-base"
+    );
+    assert!(assignment
+        .target_payload
+        .frozen_type_check_snippet
+        .is_some());
+
+    let lease = lease_of(&assignment);
+    assert_eq!(node.renew(&lease).await.0, 200);
+    assert_eq!(node.start(&lease).await.0, 200);
+    let plain = kproof(300_000);
+    let packed = zstd::bulk::compress(&plain, 3).unwrap();
+    let result = uploaded(&plain, &packed, BlobEncoding::Zstd);
+    let files = [(PART_KPROOF, &packed[..])];
+    let first = node.submit(&lease, result.clone(), &files).await;
+    assert_eq!(first.0, 200, "{:?}", code(&first));
+    let answer = SubmitResultResponse::decode(&first.1).unwrap();
+    assert_eq!(answer.disposition, SubmitDisposition::VerifyingCentral);
+    assert_eq!(rig.state("r1"), InternalJobState::VerifyingCentral);
+
+    // The certificate is stored unpacked, under the hash the job refers to.
+    let mut kept = Vec::new();
+    std::io::Read::read_to_end(&mut rig.vault.read(&sha(&plain)).unwrap(), &mut kept).unwrap();
+    assert!(kept == plain);
+    assert_eq!(rig.staged(), 0);
+
+    // The answer was lost: the same content gets the same bytes, other content nothing.
+    assert_eq!(node.submit(&lease, result, &files).await, first);
+    refused(
+        &node.submit(&lease, failed("changed my mind"), &[]).await,
+        409,
+        "stale_lease",
+    );
+
+    // Nobody reviews, so nothing ever says passed.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let view = rig.store.job_status("L1", "r1").unwrap().unwrap().view;
+    assert_ne!(view.state, JobState::Completed);
+    assert!(view.signed.is_none());
+}
+
+#[tokio::test]
+async fn a_failure_counts_after_a_second_member_confirms_it() {
+    let rig = rig().await;
+    let (one, two) = (rig.node(1).await, rig.node(2).await);
+    rig.enqueue("r1");
+    let lease = one.begin().await;
+    let first = one
+        .submit(&lease, failed("error: type mismatch"), &[])
+        .await;
+    assert_eq!(first.0, 200);
+    let disposition = SubmitResultResponse::decode(&first.1).unwrap().disposition;
+    assert_eq!(disposition, SubmitDisposition::Accepted);
+    let view = rig.store.job_status("L1", "r1").unwrap().unwrap().view;
+    assert!(view.signed.is_none());
+    // The same member cannot confirm itself.
+    assert_eq!(one.claim_for(1, "lean4:l1").await.0, 204);
+
+    let lease = two.begin().await;
+    let second = two
+        .submit(&lease, failed("error: type mismatch"), &[])
+        .await;
+    assert_eq!(second.0, 200, "{:?}", code(&second));
+    rig.until("r1", InternalJobState::Completed).await;
+    let view = rig.store.job_status("L1", "r1").unwrap().unwrap().view;
+    let signed = serde_json::to_value(view.signed.unwrap()).unwrap();
+    assert!(mac_is_valid(RECEIPT, &signed));
+    let receipt: Value = serde_json::from_str(signed["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["outcome"], "failed");
+    assert_eq!(receipt["trusted"], true);
+    assert_eq!(receipt["failure_class"], "proof_rejected");
+    assert_eq!(receipt["attempt"], json!(view.attempts));
+    // A late repetition still gets its answer.
+    assert_eq!(
+        two.submit(&lease, failed("error: type mismatch"), &[])
+            .await,
+        second
+    );
+}
+
+#[tokio::test]
+async fn identity_is_checked_before_the_body_is_read() {
+    let rig = rig().await;
+    let head = |auth: &str| {
+        format!(
+            "POST {PATH_SUBMIT_RESULT} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{auth}content-type: {}\r\ncontent-length: 1000000\r\n\r\n",
+            form_type()
+        )
+    };
+    // The announced body never comes. Waiting for it would exceed the limit below.
+    for auth in [
+        "",
+        "authorization: Bearer pmt_unknown\r\n",
+        "authorization: Bearer something-else\r\n",
+    ] {
+        let mut stream = TcpStream::connect(rig.address).await.unwrap();
+        stream.write_all(head(auth).as_bytes()).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), read_all(&mut stream))
+            .await
+            .expect("the server waits for the body");
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        assert!(answer.contains(r#"{"error":"unauthorized"}"#), "{answer}");
+    }
+    // Members without a verifier role are refused like unknown ones.
+    let member = rig.stranger(1, "member");
+    refused(&member.heartbeat(true).await, 401, "unauthorized");
+    // An unreachable Host is no reason to call a token wrong.
+    *rig.members.down.lock().unwrap() = true;
+    let node = rig.stranger(2, "trusted_verifier");
+    refused(&node.heartbeat(true).await, 503, "server_busy");
+}
+
+#[tokio::test]
+async fn a_forged_worker_id_is_refused_everywhere() {
+    let rig = rig().await;
+    let (owner, forger) = (rig.node(1).await, rig.node(2).await);
+    rig.enqueue("r1");
+    let lease = owner.begin().await;
+    let victim = &owner.worker_id;
+    let start = StartRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: victim.clone(),
+        lease: lease.clone(),
+    };
+    let body = form(&submission(victim, &lease, failed("forged")), &[]);
+    for answer in [
+        forger.json(PATH_HEARTBEAT, &heartbeat(victim, true)).await,
+        forger
+            .json(PATH_CLAIM, &claim_request(victim, 1, "lean4:l1"))
+            .await,
+        forger.json(PATH_START, &start).await,
+        forger
+            .json(PATH_RENEW, &renew_request(victim, &lease))
+            .await,
+        forger
+            .json(PATH_DECLINE, &decline_request(victim, &lease))
+            .await,
+        forger.send(PATH_SUBMIT_RESULT, &form_type(), body).await,
+    ] {
+        refused(&answer, 401, "unauthorized");
+    }
+    // The owner is not affected.
+    assert_eq!(owner.renew(&lease).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_lease_works_only_for_its_holder_and_only_while_it_lives() {
+    let rig = rig().await;
+    let (owner, other) = (rig.node(1).await, rig.node(2).await);
+    rig.enqueue("r1");
+    let lease = lease_of(&owner.claim().await);
+    let plain = kproof(100);
+    let files = [(PART_KPROOF, &plain[..])];
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    for answer in [
+        other.start(&lease).await,
+        other.renew(&lease).await,
+        other.decline(&lease).await,
+        other.submit(&lease, pass.clone(), &files).await,
+    ] {
+        refused(&answer, 409, "stale_lease");
+    }
+    // A certificate of a refused submission is not kept.
+    assert!(rig.vault.read(&sha(&plain)).is_err());
+    assert_eq!(rig.staged(), 0);
+
+    for wrong in [
+        LeaseRef {
+            epoch: lease.epoch + 1,
+            ..lease.clone()
+        },
+        LeaseRef {
+            attempt: lease.attempt + 1,
+            ..lease.clone()
+        },
+        LeaseRef {
+            request_id: format!("job-{}", "0".repeat(48)),
+            ..lease.clone()
+        },
+        LeaseRef {
+            lease_id: "lease-00000000deadbeef".into(),
+            ..lease.clone()
+        },
+    ] {
+        refused(&owner.start(&wrong).await, 409, "stale_lease");
+        refused(
+            &owner.submit(&wrong, pass.clone(), &files).await,
+            409,
+            "stale_lease",
+        );
+    }
+    refused(
+        &owner.submit(&lease, failed("too early"), &[]).await,
+        409,
+        "not_started",
+    );
+    assert_eq!(owner.start(&lease).await.0, 200);
+    refused(&owner.decline(&lease).await, 409, "already_started");
+
+    // Time is up.
+    rig.store.reap_expired(now_ms() + 3_600_000, 10).unwrap();
+    refused(&owner.renew(&lease).await, 409, "stale_lease");
+    refused(
+        &owner.submit(&lease, pass, &files).await,
+        409,
+        "stale_lease",
+    );
+    assert_eq!(rig.staged(), 0);
+}
+
+#[tokio::test]
+async fn a_role_lost_at_the_host_takes_effect_at_once() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let lease = lease_of(&node.claim().await);
+    rig.members.known.lock().unwrap().clear();
+    // The cached identity would still be valid for a minute.
+    refused(&node.start(&lease).await, 401, "unauthorized");
+    refused(
+        &node.submit(&lease, failed("x"), &[]).await,
+        401,
+        "unauthorized",
+    );
+    let calls = rig.members.calls.load(Ordering::SeqCst);
+    let other = rig.node(2).await;
+    for _ in 0..5 {
+        assert_eq!(other.heartbeat(false).await.0, 200);
+    }
+    assert_eq!(rig.members.calls.load(Ordering::SeqCst), calls + 1);
+}
+
+#[tokio::test]
+async fn drafts_are_all_an_untrusted_member_gets() {
+    let rig = rig().await;
+    let node = rig.stranger(1, "draft_verifier");
+    assert_eq!(node.heartbeat(true).await.0, 200);
+    rig.enqueue("formal");
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    let draft = lean_payload("draft", DRAFT_CAPABILITY, GOOD);
+    rig.enqueue_as(draft, JobSchedule::default());
+    let answer = node.claim_for(5, DRAFT_CAPABILITY).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    let assignment = ClaimAssignment::decode(&answer.1).unwrap();
+    assert_eq!(
+        assignment.execution_spec.delivery_mode,
+        DeliveryMode::DraftDiagnostics
+    );
+    let lease = lease_of(&assignment);
+    assert_eq!(node.start(&lease).await.0, 200);
+    // A draft has no certificate.
+    let plain = kproof(100);
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    let wrong = node.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+    refused(&wrong, 400, "invalid_request");
+    let pass = EdgeResult::DraftPassed(DraftPassedReport { diagnostics: None });
+    let answer = node.submit(&lease, pass, &[]).await;
+    let disposition = SubmitResultResponse::decode(&answer.1).unwrap().disposition;
+    assert_eq!(disposition, SubmitDisposition::Accepted);
+    let view = rig.store.job_status("L1", "draft").unwrap().unwrap().view;
+    assert_eq!(view.state, JobState::Completed);
+    assert!(view.signed.is_none() && view.draft_result.is_some());
+}
+
+#[tokio::test]
+async fn bad_uploads_leave_nothing_behind_and_can_be_repeated() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let lease = node.begin().await;
+    let plain = kproof(1000);
+    let report = |f: &dyn Fn(&mut KproofReport)| {
+        let mut report = KproofReport {
+            kproof_sha256: sha(&plain),
+            kproof_size_bytes: 1000,
+            encoding: BlobEncoding::Identity,
+            encoded_size_bytes: 1000,
+        };
+        f(&mut report);
+        EdgeResult::KproofUploaded(report)
+    };
+    let good = report(&|_| {});
+    let wrong_hash = report(&|r| r.kproof_sha256 = sha(b"other"));
+    let mut longer = plain.clone();
+    longer.push(0);
+    let invalid = (400, "invalid_request".to_owned());
+    let submit = |result: &EdgeResult, bytes: &[u8]| {
+        let (node, lease, result, bytes) = (&node, &lease, result.clone(), bytes.to_vec());
+        async move { code(&node.submit(lease, result, &[(PART_KPROOF, &bytes)]).await) }
+    };
+    assert_eq!(submit(&wrong_hash, &plain).await, invalid);
+    assert_eq!(submit(&good, &plain[..999]).await, invalid);
+    assert_eq!(submit(&good, &longer).await, invalid);
+    assert_eq!(code(&node.submit(&lease, good.clone(), &[]).await), invalid);
+    // 64 MiB of zeros in a few KiB, announced as a small file.
+    let bomb = zstd::bulk::compress(&vec![0; 64 << 20], 3).unwrap();
+    assert!(bomb.len() < 16 * 1024);
+    let bomb_report = report(&|r| {
+        r.encoding = BlobEncoding::Zstd;
+        r.encoded_size_bytes = bomb.len() as u64;
+    });
+    assert_eq!(submit(&bomb_report, &bomb).await, invalid);
+    // Not a certificate at all, though it is what was announced.
+    let text = vec![b'x'; 1000];
+    let text_report = report(&|r| r.kproof_sha256 = sha(&text));
+    assert_eq!(submit(&text_report, &text).await, invalid);
+    // More than any form may have. The server may close before all of it is sent.
+    let huge = vec![0; 20 << 20];
+    let response = rig
+        .http
+        .post(format!("http://{}{PATH_SUBMIT_RESULT}", rig.address))
+        .bearer_auth(&node.token)
+        .header("content-type", form_type())
+        .body(form(
+            &submission(&node.worker_id, &lease, good.clone()),
+            &[(PART_KPROOF, &huge)],
+        ))
+        .send()
+        .await;
+    if let Ok(response) = response {
+        assert_eq!(response.status(), 413);
+    }
+    let oversized = vec![b' '; HeartbeatRequest::MAX_BYTES + 1];
+    let answer = node
+        .send(PATH_HEARTBEAT, "application/json", oversized)
+        .await;
+    refused(&answer, 413, "payload_too_large");
+    assert_eq!(rig.staged(), 0);
+    assert_eq!(rig.state("r1"), InternalJobState::Leased);
+    // None of this used up the lease.
+    assert_eq!(submit(&good, &plain).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_broken_connection_leaves_no_file_and_no_result() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue("r1");
+    let lease = node.begin().await;
+    let plain = kproof(4 << 20);
+    let result = uploaded(&plain, &plain, BlobEncoding::Identity);
+    let body = form(
+        &submission(&node.worker_id, &lease, result.clone()),
+        &[(PART_KPROOF, &plain)],
+    );
+    let head = format!(
+        "POST {PATH_SUBMIT_RESULT} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
+        node.token,
+        form_type(),
+        body.len()
+    );
+    let mut stream = TcpStream::connect(rig.address).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body[..body.len() / 2]).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while rig.staged() == 0 {
+        assert!(Instant::now() < end, "the upload never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(stream);
+    while rig.staged() != 0 {
+        assert!(Instant::now() < end, "a partial file remains");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.state("r1"), InternalJobState::Leased);
+    let answer = node.submit(&lease, result, &[(PART_KPROOF, &plain)]).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+}
+
+#[tokio::test]
+async fn a_long_poll_wakes_up_for_a_new_job() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let begun = Instant::now();
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    assert!(begun.elapsed() >= Duration::from_millis(900));
+    let (assignment, ()) = tokio::join!(node.claim(), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rig.enqueue("r1");
+    });
+    assert_eq!(rig.behind(&lease_of(&assignment)).0, "r1");
+}
+
+#[tokio::test]
+async fn a_vanished_poll_does_not_hold_a_job() {
+    let rig = rig().await;
+    let (gone, node) = (rig.node(1).await, rig.node(2).await);
+    let poll = gone.claim_for(20, "lean4:l1");
+    assert!(tokio::time::timeout(Duration::from_millis(300), poll)
+        .await
+        .is_err());
+    let begun = Instant::now();
+    rig.enqueue("r1");
+    let assignment = node.claim().await;
+    assert_eq!(rig.behind(&lease_of(&assignment)).0, "r1");
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    // Coming and going costs no attempt.
+    assert_eq!(assignment.lease.attempt, 1);
+}
+
+#[tokio::test]
+async fn jobs_that_cannot_be_handed_out_reach_an_end() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let mut modules = lean_payload("modules", "lean4:l1", GOOD);
+    modules.required_modules = ["Project.Base".to_owned()].into();
+    modules.allowed_imports = Some(["Project.Base".to_owned()].into());
+    rig.enqueue_as(modules, JobSchedule::default());
+    let forbidden = "axiom cheat : False\ntheorem Demo.ok : True := trivial\n";
+    rig.enqueue_as(
+        lean_payload("axiom", "lean4:l1", forbidden),
+        JobSchedule::default(),
+    );
+    assert_eq!(node.claim_for(2, "lean4:l1").await.0, 204);
+    rig.until("axiom", InternalJobState::Completed).await;
+    let view = rig.store.job_status("L1", "axiom").unwrap().unwrap().view;
+    let receipt: Value = serde_json::from_str(&view.signed.unwrap().payload).unwrap();
+    assert_eq!(receipt["outcome"], "failed");
+    let end = Instant::now() + Duration::from_secs(10);
+    let receipt = loop {
+        let view = rig.store.job_status("L1", "modules").unwrap().unwrap().view;
+        if let Some(signed) = view.signed {
+            break serde_json::from_str::<Value>(&signed.payload).unwrap();
+        }
+        assert!(Instant::now() < end, "the job has no end: {view:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(receipt["outcome"], "infra_fault");
+    assert_eq!(receipt["failure_class"], "environment");
+    assert_eq!(receipt["detail"], "dependency_unavailable");
+}
+
+// ---------------------------------------------------------------- canaries
+
+const PROVEN: &str = "theorem Demo.ok (p q : Prop) (h : p ∧ q) : p := h.1\n";
+
+/// Stands in for the central kernel. It accepts the original proof and nothing else.
+struct Kernel;
+
+impl TrustedChecker for Kernel {
+    fn environment_fingerprint(&self) -> String {
+        "snapshot-1".into()
+    }
+
+    fn check(&mut self, task: &EdgeTask) -> CheckVerdict {
+        if task.source == PROVEN {
+            return CheckVerdict::Accepted;
+        }
+        CheckVerdict::Rejected {
+            errors: vec!["type mismatch".into()],
+        }
+    }
+}
+
+/// A job with identifiers of the kind the Host makes.
+fn real_job(number: u8) -> LeanPayload {
+    let tail = format!("{number:02x}").repeat(15) + "af";
+    let mut payload = lean_payload(&format!("pmjob-{tail}"), "lean4:l1", PROVEN);
+    payload.request.delivery_id = format!("vj_{tail}");
+    payload.request.work_id = format!("work-{number}");
+    payload.signatures = vec!["theorem Demo.ok (p q : Prop) (h : p ∧ q) : p".into()];
+    payload
+}
+
+fn signer(dir: &TempDir) -> ReceiptSigner {
+    lane_signer(dir.path(), &config(&vars(dir.path())).lanes[0]).unwrap()
+}
+
+/// A state directory in which the center has accepted one proof.
+fn with_a_passed_job() -> Arc<TempDir> {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+    common::register(&store, "seed");
+    let job = NewJob {
+        lane_id: "L1".into(),
+        payload: real_job(0xee),
+        request_envelope: None,
+        schedule: JobSchedule::default(),
+    };
+    store.enqueue(job, now_ms()).unwrap();
+    let claimed = common::run_job(&store, "L1", "lean4:l1", "seed");
+    let report = WorkerReport::KproofUploaded {
+        sha256: sha(b"proof"),
+        size_bytes: 5,
+    };
+    common::submit(&store, &claimed, report);
+    let lease = &claimed.lease;
+    let receipt = Receipt::from_request_and_lease(
+        &claimed.job.request,
+        &lease.execution_lease(),
+        Outcome::Passed,
+        None,
+        true,
+        None,
+    );
+    let verdict = Verdict::Signed(signer(&dir).sign(&receipt).unwrap());
+    store
+        .complete(&lease.lease_ref(), &lease.worker_id, verdict, now_ms())
+        .unwrap();
+    Arc::new(dir)
+}
+
+/// With one canary in stock.
+async fn canary_rig() -> Rig {
+    let mut hooks = EdgeHooks::default();
+    hooks.checkers.insert(ENVIRONMENT.into(), Box::new(Kernel));
+    let rig = rig_in(with_a_passed_job(), hooks, |_| {}).await;
+    let ready = "pmev_canaries_ready{lane=\"L1\"} 1\n";
+    rig.eventually("a canary in stock", |rig| rig.rendered().contains(ready))
+        .await;
+    rig
+}
+
+/// The answer without what names the job or the time, the format of which is checked.
+/// The rest has to be equal for a canary and a real job.
+fn shape(answer: &Answer) -> (u16, Value) {
+    let mut body: Value = serde_json::from_slice(&answer.1).unwrap_or_default();
+    if body.get("lease").is_some() {
+        let id = body["lease"]["request_id"].as_str().unwrap();
+        assert!(is_valid_job_handle(id), "{id}");
+        let packed = &body["target_payload"]["assembled_lean_source_zst_b64"];
+        let packed = STANDARD.decode(packed.as_str().unwrap()).unwrap();
+        let source = zstd::bulk::decompress(&packed, 1 << 20).unwrap();
+        assert_eq!(source.len(), PROVEN.len());
+        for name in ["lease_id", "request_id", "epoch", "expires_at_ms"] {
+            assert!(body["lease"][name].is_string() || body["lease"][name].is_u64());
+            body["lease"][name] = json!(0);
+        }
+        body["target_payload"]["assembled_lean_source_zst_b64"] = json!(0);
+    }
+    if body.get("expires_at_ms").is_some() {
+        body["expires_at_ms"] = json!(0);
+    }
+    (answer.0, body)
+}
+
+#[tokio::test]
+async fn a_canary_looks_like_any_other_job() {
+    let rig = canary_rig().await;
+    let node = rig.node(1).await;
+    // A job that comes while nothing is queued would be suspicious.
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    rig.enqueue_as(real_job(1), JobSchedule::default());
+    let mut journeys = Vec::new();
+    for canary in [true, false] {
+        let claimed = node.claim_for(10, "lean4:l1").await;
+        let lease = lease_of(&ClaimAssignment::decode(&claimed.1).unwrap());
+        let (id, is_canary) = rig.behind(&lease);
+        assert_eq!(is_canary, canary);
+        // Nothing the Host could be asked about.
+        let text = String::from_utf8(claimed.1.clone()).unwrap();
+        let request = rig.store.job("L1", &id).unwrap().unwrap().request;
+        for secret in [
+            &id,
+            &request.delivery_id,
+            &request.work_id,
+            &request.project_id,
+        ] {
+            assert!(!text.contains(secret.as_str()), "{secret}");
+        }
+        assert!(!text.contains("canary"));
+        let bad = uploaded(b"KPRF", b"KPRF", BlobEncoding::Identity);
+        let answers = [
+            claimed,
+            node.renew(&lease).await,
+            node.start(&lease).await,
+            node.start(&lease).await,
+            node.decline(&lease).await,
+            node.submit(&lease, bad, &[(PART_KPROOF, b"XXXX")]).await,
+            node.submit(&lease, failed("error: no"), &[]).await,
+            node.submit(&lease, failed("error: no"), &[]).await,
+            node.submit(&lease, failed("other"), &[]).await,
+            node.renew(&lease).await,
+            node.heartbeat(true).await,
+        ];
+        assert_eq!(answers[6].0, 200, "{:?}", code(&answers[6]));
+        journeys.push(answers.iter().map(shape).collect::<Vec<_>>());
+        rig.eventually("a verdict", |rig| rig.metrics.canaries_caught.get() == 1)
+            .await;
+    }
+    assert_eq!(journeys[0], journeys[1]);
+    let worker = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert_eq!((worker.canary_passed, worker.canary_failed), (1, 0));
+}
+
+#[tokio::test]
+async fn a_false_pass_quarantines_and_takes_the_work_back() {
+    let rig = canary_rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue_as(real_job(1), JobSchedule::default());
+    let canary = node.begin().await;
+    let (canary_id, is_canary) = rig.behind(&canary);
+    assert!(is_canary);
+    // The canary runs already, so the same node gets real work beside it.
+    let real = node.begin().await;
+    let (real_id, is_canary) = rig.behind(&real);
+    assert!(!is_canary);
+
+    let plain = kproof(100);
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    let answer = node
+        .submit(&canary, pass.clone(), &[(PART_KPROOF, &plain)])
+        .await;
+    // The same as for a real job.
+    let answer = SubmitResultResponse::decode(&answer.1).unwrap();
+    assert_eq!(answer.disposition, SubmitDisposition::VerifyingCentral);
+    rig.eventually("a quarantine", |rig| {
+        rig.metrics.canaries_false_pass.get() == 1
+    })
+    .await;
+    let worker = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert_eq!(worker.trust_state, TrustState::Quarantined);
+
+    // Its running work is void and goes to someone else.
+    assert_eq!(rig.state(&real_id), InternalJobState::Queued);
+    let late = node.submit(&real, pass, &[(PART_KPROOF, &plain)]).await;
+    refused(&late, 409, "stale_lease");
+    refused(
+        &node.claim_for(1, "lean4:l1").await,
+        403,
+        "worker_quarantined",
+    );
+    assert!(
+        HeartbeatResponse::decode(&node.heartbeat(false).await.1)
+            .unwrap()
+            .drain
+    );
+    let other = rig.node(2).await;
+    assert_eq!(rig.behind(&other.begin().await).0, real_id);
+
+    // The Host is told through the outbox. The canary never gets a receipt.
+    let reports = rig.store.due_quarantine_reports(now_ms(), 10).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].member_id, "member-1");
+    assert_eq!(reports[0].reason, "CANARY_FALSE_PASS");
+    assert_eq!(
+        reports[0].sample_request_id.as_deref(),
+        Some(&canary_id[..])
+    );
+    let view = rig.store.job_status("L1", &canary_id).unwrap();
+    assert!(view.is_none_or(|status| status.view.signed.is_none()));
+}
+
+#[tokio::test]
+async fn declining_does_not_get_rid_of_a_canary() {
+    let rig = canary_rig().await;
+    let node = rig.node(1).await;
+    rig.enqueue_as(real_job(1), JobSchedule::default());
+    let first = lease_of(&node.claim().await);
+    let (canary, is_canary) = rig.behind(&first);
+    assert!(is_canary);
+    assert_eq!(node.decline(&first).await.0, 204);
+    // Like a real job, it does not come back at once.
+    let next = lease_of(&node.claim().await);
+    assert!(!rig.behind(&next).1);
+    let worker = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert!(worker.canary_due);
+    let waiting = rig
+        .store
+        .outstanding_canary(&node.worker_id, "L1", "lean4:l1", ENVIRONMENT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.request_id, canary);
+}
+
+#[tokio::test]
+async fn without_a_checker_there_are_no_canaries_and_the_metrics_say_so() {
+    let rig = rig_in(with_a_passed_job(), EdgeHooks::default(), |_| {}).await;
+    let node = rig.node(1).await;
+    rig.enqueue_as(real_job(1), JobSchedule::default());
+    assert!(!rig.behind(&node.begin().await).1);
+    let text = rig.rendered();
+    assert!(
+        text.contains("pmev_canary_checker_attached{lane=\"L1\"} 0\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pmev_canaries_ready{lane=\"L1\"} 0\n"),
+        "{text}"
+    );
+    let stock = rig
+        .store
+        .ready_canaries("L1", "lean4:l1", ENVIRONMENT, 10)
+        .unwrap();
+    assert!(stock.is_empty());
+}
+
+#[tokio::test]
+async fn a_running_job_survives_a_restart_of_the_listener() {
+    let old = rig().await;
+    let node = old.node(1).await;
+    old.enqueue("r1");
+    let lease = node.begin().await;
+    let dir = old.dir.clone();
+    drop(old);
+    let new = rig_in(dir, EdgeHooks::default(), |_| {}).await;
+    let node = new.node(1).await;
+    assert_eq!(node.renew(&lease).await.0, 200);
+    assert_eq!(node.submit(&lease, failed("error: no"), &[]).await.0, 200);
+}
+
+#[tokio::test]
+async fn floods_are_slowed_down_per_node_and_per_source() {
+    let rig = rig_with(EdgeHooks::default(), |c| c.worker_per_minute = 6).await;
+    let (one, two) = (rig.stranger(1, "verifier"), rig.stranger(2, "verifier"));
+    for _ in 0..3 {
+        assert_eq!(one.heartbeat(true).await.0, 200);
+    }
+    let response = rig
+        .http
+        .post(format!("http://{}{PATH_HEARTBEAT}", rig.address))
+        .bearer_auth(&one.token)
+        .body(heartbeat(&one.worker_id, false).encode().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let wait: u64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=11).contains(&wait), "{wait}");
+    assert_eq!(two.heartbeat(true).await.0, 200);
+
+    // Guessing tokens is limited before the Host is asked.
+    let rig = rig_with(EdgeHooks::default(), |c| c.source_per_minute = 12).await;
+    let mut guess = rig.stranger(1, "verifier");
+    rig.members.known.lock().unwrap().clear();
+    for n in 0..10 {
+        guess.token = format!("pmt_guess{n}");
+        let expected = if n < 3 { 401 } else { 503 };
+        assert_eq!(guess.heartbeat(false).await.0, expected);
+    }
+    assert_eq!(rig.members.calls.load(Ordering::SeqCst), 3);
+}
+
+struct Bell(AtomicUsize);
+
+impl FinalReview for Bell {
+    fn notify(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn faults_and_memory_limits_go_back_to_the_queue() {
+    let bell = Arc::new(Bell(AtomicUsize::new(0)));
+    let hooks = EdgeHooks {
+        review: Some(bell.clone()),
+        ..EdgeHooks::default()
+    };
+    let rig = rig_with(hooks, |_| {}).await;
+    let node = rig.node(1).await;
+    let disposition =
+        |answer: &Answer| SubmitResultResponse::decode(&answer.1).unwrap().disposition;
+    rig.enqueue("fault");
+    let lease = node.begin().await;
+    let fault = EdgeResult::InfraFault(InfraFaultReport {
+        failure_class: FailureClass::Environment,
+        detail: Some("disk full".into()),
+    });
+    let answer = node.submit(&lease, fault, &[]).await;
+    assert_eq!(disposition(&answer), SubmitDisposition::Requeued);
+    let history = rig.store.lease_history("L1", "fault").unwrap();
+    assert_eq!(history[0].state, LeaseState::Faulted);
+    assert_eq!(history[0].reported_outcome, Some(Outcome::InfraFault));
+
+    rig.enqueue("memory");
+    let lease = loop {
+        let lease = node.begin().await;
+        if rig.behind(&lease).0 == "memory" {
+            break lease;
+        }
+        // The faulted job came first. Get it out of the way.
+        let plain = kproof(100);
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        let answer = node.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+        assert_eq!(disposition(&answer), SubmitDisposition::VerifyingCentral);
+        assert_eq!(bell.0.load(Ordering::SeqCst), 1);
+    };
+    let oom = EdgeResult::OomExceededTier(OomReport {
+        trigger: OomTrigger::MemoryMax,
+        peak_rss_mb: 7_000,
+        peak_zram_mb: 0,
+        samples: vec![MemorySample {
+            at_ms: 1,
+            rss_mb: 7_000,
+        }],
+    });
+    let answer = node.submit(&lease, oom, &[]).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    assert_eq!(disposition(&answer), SubmitDisposition::Escalated);
+    // The job now needs a larger node.
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+}
+
+#[tokio::test]
+async fn a_node_must_introduce_itself_first() {
+    let rig = rig().await;
+    let node = rig.stranger(1, "trusted_verifier");
+    let answer = HeartbeatResponse::decode(&node.heartbeat(false).await.1).unwrap();
+    assert!(answer.need_profile);
+    refused(&node.claim_for(1, "lean4:l1").await, 503, "server_busy");
+    let answer = HeartbeatResponse::decode(&node.heartbeat(true).await.1).unwrap();
+    assert!(!answer.need_profile);
+    assert_eq!(answer.prewarm_packs.len(), 1);
+    let mut future = serde_json::to_value(heartbeat(&node.worker_id, false)).unwrap();
+    future["protocol_version"] = json!(99);
+    let answer = node
+        .send(
+            PATH_HEARTBEAT,
+            "application/json",
+            future.to_string().into(),
+        )
+        .await;
+    refused(&answer, 426, "unsupported_version");
+    refused(
+        &node.send("/edge/v2/none", "text/plain", vec![]).await,
+        404,
+        "invalid_request",
+    );
+}

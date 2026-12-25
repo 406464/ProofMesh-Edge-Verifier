@@ -10,3 +10,17 @@ publish.workspace = true
 pmev-contract.workspace = true
 pmev-store.workspace = true
 pmev-cas.workspace = true
+serde_json.workspace = true
+hmac = "0.12"
+sha2 = "0.10"
+blake3 = "1.8"
+sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+pmev-cas = { workspace = true, features = ["publisher"] }
+ed25519-dalek = "3"
+tempfile = "3"

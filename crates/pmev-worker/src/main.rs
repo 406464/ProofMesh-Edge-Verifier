@@ -1,3 +1,544 @@
+//! 社区节点的单二进制客户端。
 #![forbid(unsafe_code)]
 
-fn main() {}
+mod client;
+mod config;
+mod host;
+mod lean_engine;
+mod loop_runner;
+mod self_updater;
+mod verdict;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pmev_cas::local_store::{LocalStore, StoreError};
+use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
+use pmev_contract::edge_v2::NodeProfile;
+use pmev_contract::tier::MemoryTier;
+use pmev_sandbox::limits::{GIB, MIB};
+
+use client::EdgeClient;
+use config::{Config, Dirs, Token, TOKEN_ENV};
+use host::{Sandbox, SandboxRunner, SystemHost};
+use lean_engine::{EngineConfig, LeanEngine, Toolchain};
+use loop_runner::{Runner, Settings};
+use self_updater::{ActivityGate, Check, Startup, UpdateError, Updater, UpdaterConfig};
+
+const USAGE: &str = "\
+用法：pmev-worker <命令> [--config 文件]
+
+  enroll        从标准输入读取访问令牌并保存为仅本人可读的文件
+  start         连接中心并执行任务
+  status        显示最近一次心跳时的状态
+  benchmark     在沙箱里试运行每个工具链，报告耗时与峰值内存
+  cache-clean   清空本地依赖缓存（需先停止 worker）
+  upgrade       检查并安装已签名的新版本
+  self-check    打印版本，供升级器核对
+
+令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。";
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+type Outcome = Result<(), String>;
+
+fn main() -> ExitCode {
+    match dispatch(std::env::args().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("pmev-worker: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(args: Vec<String>) -> Outcome {
+    let (command, config) = parse_args(args)?;
+    // 升级器靠它核对候选程序，因此不读配置、不碰磁盘。
+    if command == "self-check" {
+        println!("{}", self_updater::self_check_line(&version()));
+        return Ok(());
+    }
+    if command == "help" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let dirs = Dirs::from_env(|name| std::env::var_os(name).map(PathBuf::from))
+        .ok_or("cannot determine the home directory")?;
+    let config_path = config.unwrap_or_else(|| dirs.config.join("config.json"));
+    let load = || Config::load(&config_path).map_err(|error| error.to_string());
+    match command.as_str() {
+        "enroll" => enroll(&dirs),
+        "status" => status(&dirs),
+        "start" => start(&dirs, &load()?),
+        "benchmark" => benchmark(&dirs, &load()?),
+        "cache-clean" => cache_clean(&dirs, &load()?),
+        "upgrade" => upgrade(&dirs, &load()?),
+        _ => Err(format!("unknown command\n\n{USAGE}")),
+    }
+}
+
+/// 报错不回显参数：有人可能误把令牌写在命令行上。
+fn parse_args(args: Vec<String>) -> Result<(String, Option<PathBuf>), String> {
+    let mut args = args.into_iter();
+    let command = match args.next().as_deref() {
+        None | Some("help" | "--help" | "-h") => return Ok(("help".into(), None)),
+        Some(command) => command.to_owned(),
+    };
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => Ok((command, None)),
+        (Some("--config"), Some(path), None) => Ok((command, Some(path.into()))),
+        _ => Err(format!("unexpected arguments\n\n{USAGE}")),
+    }
+}
+
+fn version() -> semver::Version {
+    let mut version = semver::Version::new(0, 0, 0);
+    if let Ok(parsed) = semver::Version::parse(env!("CARGO_PKG_VERSION")) {
+        version = parsed;
+    }
+    version
+}
+
+fn token_file(dirs: &Dirs) -> PathBuf {
+    dirs.config.join("token")
+}
+
+fn enroll(dirs: &Dirs) -> Outcome {
+    eprintln!("请粘贴访问令牌，然后结束输入：");
+    let mut raw = String::new();
+    std::io::stdin()
+        .take(4096)
+        .read_to_string(&mut raw)
+        .map_err(|_| "cannot read the token from standard input")?;
+    let token = Token::parse(&raw).map_err(|error| error.to_string())?;
+    let file = token_file(dirs);
+    token.save(&file).map_err(|error| error.to_string())?;
+    println!(
+        "已保存到 {}，节点编号 {}",
+        file.display(),
+        pmev_contract::edge_v2::edge_worker_id(token.expose())
+    );
+    Ok(())
+}
+
+fn status(dirs: &Dirs) -> Outcome {
+    let file = dirs.state.join("status.json");
+    let text = std::fs::read_to_string(&file)
+        .map_err(|_| "no status recorded; the worker has not been online yet")?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "the status file is damaged")?;
+    let age = value["updated_at_ms"]
+        .as_u64()
+        .map(|at| client::system_now_ms().saturating_sub(at) / 1000);
+    println!("{value:#}");
+    match age {
+        Some(age) if age <= 60 => println!("{age} 秒前在线"),
+        Some(age) => println!("最近一次心跳在 {age} 秒前，worker 可能没有运行"),
+        None => {}
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- start
+
+fn start(dirs: &Dirs, config: &Config) -> Outcome {
+    // 令牌读走后就从环境里去掉，升级自检等子进程不会继承。此时还没有其他线程。
+    let from_env = std::env::var(TOKEN_ENV).ok();
+    std::env::remove_var(TOKEN_ENV);
+    config::create_private_dir(&dirs.state).map_err(|error| format!("state directory: {error}"))?;
+
+    // 要在程序可能被替换之前取得自己的路径。
+    let updater = config.update_feed_url.as_ref().and_then(|feed| {
+        make_updater(feed, dirs)
+            .map_err(|error| log!("self-update is disabled: {error}"))
+            .ok()
+    });
+    let mut probation = false;
+    if let Some(updater) = &updater {
+        match updater.on_startup() {
+            Ok(Startup::RolledBack { failed, restored }) => {
+                log!("version {failed} did not work; restored {restored}, restarting");
+                return Ok(());
+            }
+            Ok(Startup::Probation { version, starts }) => {
+                probation = true;
+                log!("trying new version {version} (start {starts})");
+            }
+            Ok(Startup::Normal) => {}
+            Err(error) => log!("cannot read the update state: {error}"),
+        }
+    }
+
+    let token = Token::load(from_env, &token_file(dirs)).map_err(|error| error.to_string())?;
+    let client = Arc::new(EdgeClient::new(&config.server_url, &token)?);
+    drop(token);
+    install_signal_handler()?;
+    host::lower_priority();
+
+    let store = open_store(dirs, config)?;
+    let (sandbox, toolchains) = ready_toolchains(dirs, config);
+    let engine = LeanEngine::new(
+        EngineConfig {
+            toolchains,
+            store,
+            jobs_root: jobs_root(dirs),
+            fetcher: HttpFetcher::new(FetchConfig::default()),
+            trust: match &config.pack_trust_root {
+                Some(root) => Some(lean_engine::trust_store(root).map_err(|e| e.to_string())?),
+                None => {
+                    log!("no pack_trust_root: jobs that need dependency packs will be declined");
+                    None
+                }
+            },
+            threads: lean_threads(config),
+            home: dirs.config.ancestors().nth(2).map(Path::to_owned),
+        },
+        sandbox,
+        // 导出器接入之前只声明草稿能力。
+        None,
+    )
+    .map_err(|error| format!("job directory: {error}"))?;
+    let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
+    let regressed = idle && probation && could_work_before(&dirs.state.join("status.json"));
+    if let (true, Some(updater)) = (regressed, &updater) {
+        // 旧版能干活而新版不能时，首次心跳会误确认新版，所以在此之前换回去。
+        match updater.rollback() {
+            Ok(_) => {
+                log!("the new version cannot run jobs; restored the old one, restarting");
+                return Ok(());
+            }
+            Err(error) => log!("cannot restore the old version: {error}"),
+        }
+    }
+    if idle {
+        log!("no usable sandbox and toolchain: staying online without claiming work");
+    }
+
+    let probe = SystemHost {
+        policy: config.yield_policy.clone(),
+    };
+    let settings = Settings {
+        slots: config.slots,
+        max_memory_mb: config.max_memory_mb,
+        status_file: Some(dirs.state.join("status.json")),
+        ..Settings::default()
+    };
+    let gate = ActivityGate::new(&dirs.state).map_err(|error| error.to_string())?;
+    let runner = Runner::new(client, &engine, &probe, profile(config)?, settings, &SHUTDOWN)
+        .with_gate(gate)
+        .with_on_online(|| {
+            if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
+                log!("cannot confirm the new version: {error}");
+            }
+        });
+    std::thread::scope(|scope| {
+        let installed = updater.as_ref().map(|updater| {
+            let every = Duration::from_secs(u64::from(config.update_interval_hours) * 3600);
+            let runner = &runner;
+            scope.spawn(move || update_loop(updater, runner, every))
+        });
+        runner.run();
+        // 守卫要持有到进程退出，防止换版后旧进程又领到任务。
+        if let Some(Ok(Some(activated))) = installed.map(|thread| thread.join()) {
+            log!("installed version {}; restarting", activated.version);
+            std::process::exit(0);
+        }
+    });
+    log!("stopped");
+    Ok(())
+}
+
+/// 上一个在线版本是否声明过能力。读不出就当作没有，按正常流程确认新版。
+fn could_work_before(status: &Path) -> bool {
+    std::fs::read(status)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| Some(!value.get("capabilities")?.as_array()?.is_empty()))
+        .unwrap_or(false)
+}
+
+fn install_signal_handler() -> Outcome {
+    ctrlc::set_handler(|| {
+        if SHUTDOWN.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        eprintln!("pmev-worker: stopping; signal again to quit at once");
+    })
+    .map_err(|error| format!("cannot install the signal handler: {error}"))
+}
+
+fn jobs_root(dirs: &Dirs) -> PathBuf {
+    dirs.cache.join("jobs")
+}
+
+/// 上限取配置值与“磁盘剩余空间减去预留”两者中较小的。
+fn open_store(dirs: &Dirs, config: &Config) -> Result<LocalStore, String> {
+    config::create_private_dir(&dirs.cache).map_err(|error| format!("cache directory: {error}"))?;
+    let limit = u64::from(config.cache_max_gb) * GIB;
+    let open = |capacity| {
+        LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
+            StoreError::Locked => "another pmev-worker is using this cache".to_owned(),
+            error => format!("cache: {error}"),
+        })
+    };
+    let store = open(limit)?;
+    let free = fs4::available_space(&dirs.cache).map_err(|error| format!("disk space: {error}"))?;
+    let room = store
+        .usage()
+        .used
+        .saturating_add(free)
+        .saturating_sub(u64::from(config.disk_reserve_gb) * GIB);
+    if room >= limit {
+        return Ok(store);
+    }
+    log!("disk is short: cache limited to {} MiB", room / MIB);
+    drop(store);
+    open(room)
+}
+
+/// 沙箱或工具链不可用时返回空表，节点仍在线但不领单，也不会降级为无沙箱执行。
+fn ready_toolchains(
+    dirs: &Dirs,
+    config: &Config,
+) -> (Box<dyn SandboxRunner>, BTreeMap<String, Toolchain>) {
+    let mut ready = BTreeMap::new();
+    let sandbox: Box<dyn SandboxRunner> = match Sandbox::new() {
+        Ok(sandbox) => Box::new(sandbox),
+        Err(error) => {
+            log!("sandbox unavailable: {error}");
+            return (Box::new(NoSandbox), ready);
+        }
+    };
+    if let Err(error) = host::allow_cas(&dirs.cache.join("cas")) {
+        log!("cannot make the cache readable for the sandbox: {error}");
+        return (sandbox, ready);
+    }
+    let scratch = dirs.cache.join("probe");
+    for (name, root) in &config.toolchains {
+        let checked = Toolchain::locate(name, root).and_then(|toolchain| {
+            host::allow_toolchain(&toolchain.root).map_err(|error| error.to_string())?;
+            toolchain.probe(&*sandbox, &scratch)?;
+            Ok(toolchain)
+        });
+        match checked {
+            Ok(toolchain) => {
+                ready.insert(name.clone(), toolchain);
+            }
+            Err(error) => log!("toolchain {name} is unusable: {error}"),
+        }
+    }
+    (sandbox, ready)
+}
+
+struct NoSandbox;
+
+impl SandboxRunner for NoSandbox {
+    fn run(
+        &self,
+        _: &pmev_sandbox::limits::ExecSpec,
+        _: &pmev_sandbox::limits::Limits,
+        _: &AtomicBool,
+    ) -> Result<pmev_sandbox::outcome::ExecReport, pmev_sandbox::outcome::SandboxError> {
+        Err(pmev_sandbox::outcome::SandboxError::unsupported(
+            "sandbox",
+            "not available on this host",
+        ))
+    }
+}
+
+fn logical_cores() -> u16 {
+    std::thread::available_parallelism().map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX))
+}
+
+fn lean_threads(config: &Config) -> u16 {
+    let cores = logical_cores();
+    let share = (cores / 2 / config.slots).max(1);
+    config.lean_threads.unwrap_or(share).min(cores)
+}
+
+fn profile(config: &Config) -> Result<NodeProfile, String> {
+    let memory = host::host_memory().map_err(|error| error.to_string())?;
+    let total = u32::try_from(memory.total_bytes / MIB).unwrap_or(u32::MAX);
+    let memory_tier = MemoryTier::from_total_ram_mb(total)
+        .ok_or("this machine has too little memory to take part")?;
+    let zram = u32::try_from(host::usable_swap() / MIB).unwrap_or(u32::MAX);
+    Ok(NodeProfile {
+        display_name: config.display_name.clone(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        memory_tier,
+        total_ram_mb: total,
+        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(u32::MAX)),
+        zram_cap_mb: zram.min(memory_tier.zram_mb()),
+        cpu_logical_cores: logical_cores(),
+        isp_region_tag: config.isp_region_tag.clone(),
+    })
+}
+
+// ---------------------------------------------------------------- 升级
+
+fn make_updater(feed: &str, dirs: &Dirs) -> Result<Updater, UpdateError> {
+    Updater::with_embedded_root(UpdaterConfig::for_current_exe(
+        feed.to_owned(),
+        dirs.state.clone(),
+    )?)
+}
+
+/// 换版成功时返回守卫并请求退出。
+fn update_loop(
+    updater: &Updater,
+    runner: &Runner<'_, LeanEngine>,
+    every: Duration,
+) -> Option<self_updater::Activated> {
+    let mut wait = Duration::from_secs(60);
+    while sleep_until_shutdown(wait) {
+        wait = every;
+        let artifact = match updater.check() {
+            Ok(Check::Available(release)) => {
+                log!("version {} is available", release.version());
+                updater.download(&release)
+            }
+            Ok(_) => continue,
+            Err(error) => Err(error),
+        };
+        let artifact = match artifact {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                log!("update check failed: {error}");
+                continue;
+            }
+        };
+        // 停止领新任务，等手上的任务跑完再换。
+        runner.pause_claims(true);
+        let result = loop {
+            match updater.activate(&artifact) {
+                Err(UpdateError::Busy) if sleep_until_shutdown(Duration::from_secs(1)) => {}
+                result => break result,
+            }
+        };
+        match result {
+            Ok(activated) => {
+                SHUTDOWN.store(true, Ordering::SeqCst);
+                return Some(activated);
+            }
+            Err(error) => {
+                log!("update failed: {error}");
+                runner.pause_claims(false);
+            }
+        }
+    }
+    None
+}
+
+/// 返回 `false` 表示正在退出。
+fn sleep_until_shutdown(wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
+    false
+}
+
+fn upgrade(dirs: &Dirs, config: &Config) -> Outcome {
+    let feed = config
+        .update_feed_url
+        .as_deref()
+        .ok_or("update_feed_url is not configured")?;
+    let text = |error: UpdateError| error.to_string();
+    let updater = make_updater(feed, dirs).map_err(text)?;
+    match updater.check().map_err(text)? {
+        Check::UpToDate => println!("已是最新版本 {}", version()),
+        Check::PreviouslyFailed(version) => {
+            println!("版本 {version} 曾在本机启动失败，等待下一个版本");
+        }
+        Check::RestartPending => println!("新版本已安装，重启 worker 后生效"),
+        Check::Available(release) => {
+            let size = release.size() / MIB;
+            println!("正在下载 {}（{size} MiB）", release.version());
+            let artifact = updater.download(&release).map_err(text)?;
+            let activated = updater.activate(&artifact).map_err(text)?;
+            println!("已安装 {}，重启 worker 后生效", activated.version);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 其他命令
+
+fn cache_clean(dirs: &Dirs, config: &Config) -> Outcome {
+    let capacity = u64::from(config.cache_max_gb) * GIB;
+    let store = LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
+        StoreError::Locked => "stop the running worker first".to_owned(),
+        error => format!("cache: {error}"),
+    })?;
+    let before = store.usage().used;
+    let after = store.shrink_to(0);
+    println!("已释放 {} MiB", before.saturating_sub(after) / MIB);
+    Ok(())
+}
+
+/// 用固定的小程序测一遍，不联系中心。
+fn benchmark(dirs: &Dirs, config: &Config) -> Outcome {
+    config::create_private_dir(&dirs.cache).map_err(|error| format!("cache directory: {error}"))?;
+    // 占住缓存目录，避免与正在运行的 worker 互相干扰。
+    let _store = open_store(dirs, config)?;
+    let (sandbox, toolchains) = ready_toolchains(dirs, config);
+    if toolchains.is_empty() {
+        return Err("no usable sandbox and toolchain".into());
+    }
+    let names: BTreeSet<&String> = toolchains.keys().collect();
+    for name in names {
+        let report = toolchains[name].benchmark(&*sandbox, &dirs.cache.join("probe"), lean_threads(config))?;
+        println!(
+            "{name}：{:.1} 秒，峰值内存 {} MiB",
+            report.wall_time.as_secs_f64(),
+            report.peak_memory_bytes / MIB
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<(String, Option<PathBuf>), String> {
+        parse_args(list.iter().map(|arg| (*arg).to_owned()).collect())
+    }
+
+    #[test]
+    fn command_line_refuses_tokens_without_echoing_them() {
+        assert_eq!(args(&[]).unwrap().0, "help");
+        assert_eq!(args(&["start"]).unwrap(), ("start".into(), None));
+        assert_eq!(
+            args(&["start", "--config", "x.json"]).unwrap().1,
+            Some("x.json".into())
+        );
+        for bad in [
+            &["enroll", "pmt_secret"][..],
+            &["start", "--token", "pmt_secret"],
+            &["start", "--config"],
+            &["start", "--config", "x", "pmt_secret"],
+        ] {
+            let error = args(bad).unwrap_err();
+            assert!(!error.contains("pmt_secret"), "{error}");
+        }
+        let error = dispatch(vec!["pmt_secret".into()]).unwrap_err();
+        assert!(!error.contains("pmt_secret"), "{error}");
+    }
+
+    #[test]
+    fn self_check_line_names_the_build_version() {
+        let line = self_updater::self_check_line(&version());
+        assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+}

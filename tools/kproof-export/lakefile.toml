@@ -1,0 +1,18 @@
+name = "kproof-export"
+defaultTargets = ["kproof-export", "kproof-replay"]
+testDriver = "forge"
+
+[[lean_lib]]
+name = "KProof"
+
+[[lean_exe]]
+name = "kproof-export"
+root = "Export"
+
+[[lean_exe]]
+name = "kproof-replay"
+root = "Replay"
+
+[[lean_exe]]
+name = "forge"
+root = "Forge"

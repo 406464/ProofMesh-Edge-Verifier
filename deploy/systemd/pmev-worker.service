@@ -1,0 +1,30 @@
+[Unit]
+Description=ProofMesh edge verifier worker
+# 新版本最多试运行 3 次后回滚，这里必须留出足够的重启次数。
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=exec
+ExecStart="%h/.local/share/pmev-worker/bin/pmev-worker" start
+# 自升级和回滚都靠退出后重新拉起来换用磁盘上的程序。
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+
+# 让出桌面：任务子进程继承同样的低优先级。
+Nice=10
+CPUWeight=20
+IOWeight=20
+# 沙箱会按空闲内存算出更低的上限；这里是整个服务的兜底。
+MemoryMax=50%
+# 单个任务被 OOM 终止时，守护进程要活着上报升档。
+OOMPolicy=continue
+# 沙箱在本单元之下为每个任务建立子 cgroup，没有委派就不能执行任务。
+Delegate=yes
+
+[Install]
+WantedBy=default.target

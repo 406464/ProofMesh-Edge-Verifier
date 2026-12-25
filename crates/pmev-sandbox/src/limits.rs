@@ -1,0 +1,393 @@
+//! Platform-neutral resource limits, execution request and watchdog logic.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use crate::outcome::{KillReason, SandboxError};
+
+pub const MIB: u64 = 1 << 20;
+pub const GIB: u64 = 1 << 30;
+
+/// Below this ceiling a run cannot do useful work, so it is refused.
+pub const MIN_MEMORY_BYTES: u64 = 64 * MIB;
+const MAX_ARGS: usize = 1024;
+const MAX_ENV: usize = 128;
+const MAX_READ_ONLY: usize = 256;
+const MAX_OUTPUTS: usize = 64;
+const MAX_STDIN_BYTES: usize = 64 * MIB as usize;
+const MAX_STREAM_BYTES: usize = 64 * MIB as usize;
+
+/// Host memory sampled immediately before a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostMemory {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl HostMemory {
+    /// `min(60% of available, 50% of total)`, rounded down.
+    pub fn sandbox_cap(self) -> u64 {
+        let available = self.available_bytes.min(self.total_bytes);
+        let sixty_percent = available / 5 * 3 + available % 5 * 3 / 5;
+        sixty_percent.min(self.total_bytes / 2)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchdogLimits {
+    pub interval: Duration,
+    /// Growth of private memory between two samples, per second.
+    pub max_growth_bytes_per_sec: u64,
+    /// `None` disables the pressure check explicitly. When set, a platform that
+    /// cannot measure pressure must refuse to run.
+    pub pressure: Option<PressureLimit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PressureLimit {
+    /// Share of time stalled on memory, 0 to 100.
+    pub percent: f64,
+    pub sustained: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limits {
+    /// Requested ceiling. The effective one is never above `HostMemory::sandbox_cap`.
+    pub memory_bytes: u64,
+    /// Upper bound on compressed-RAM swap. Disk swap is never allowed.
+    pub swap_bytes: u64,
+    pub max_processes: u32,
+    pub max_file_bytes: u64,
+    /// Total size of the writable scratch directory.
+    pub scratch_bytes: u64,
+    pub wall_time: Duration,
+    /// Bytes retained for each of stdout and stderr. The rest is drained and dropped.
+    pub max_stream_bytes: usize,
+    pub watchdog: WatchdogLimits,
+}
+
+impl Limits {
+    /// Blueprint defaults for a tier ceiling and a wall clock budget.
+    pub fn new(memory_bytes: u64, wall_time: Duration) -> Self {
+        Self {
+            memory_bytes,
+            swap_bytes: 0,
+            max_processes: 256,
+            max_file_bytes: 2 * GIB,
+            scratch_bytes: 2 * GIB,
+            wall_time,
+            max_stream_bytes: MIB as usize,
+            watchdog: WatchdogLimits {
+                interval: Duration::from_millis(500),
+                max_growth_bytes_per_sec: 2_000_000_000,
+                pressure: Some(PressureLimit {
+                    percent: 20.0,
+                    sustained: Duration::from_secs(60),
+                }),
+            },
+        }
+    }
+
+    /// The memory ceiling to enforce on this host right now.
+    pub fn effective_memory(&self, host: HostMemory) -> Result<u64, SandboxError> {
+        let bytes = self.memory_bytes.min(host.sandbox_cap());
+        if bytes < MIN_MEMORY_BYTES {
+            return Err(SandboxError::InsufficientMemory {
+                allowed_bytes: bytes,
+                required_bytes: MIN_MEMORY_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    pub fn validate(&self) -> Result<(), SandboxError> {
+        let w = &self.watchdog;
+        let ok = self.max_processes > 0
+            && self.max_file_bytes > 0
+            && self.scratch_bytes >= MIB
+            && !self.wall_time.is_zero()
+            && self.max_stream_bytes <= MAX_STREAM_BYTES
+            && w.interval >= Duration::from_millis(10)
+            && w.interval <= Duration::from_secs(5)
+            && w.max_growth_bytes_per_sec > 0
+            && w.pressure
+                .is_none_or(|p| p.percent > 0.0 && p.percent <= 100.0);
+        if ok {
+            Ok(())
+        } else {
+            Err(SandboxError::invalid("resource limits are out of range"))
+        }
+    }
+}
+
+/// One command to run. Paths keep the same absolute location inside the sandbox.
+#[derive(Clone, Debug, Default)]
+pub struct ExecSpec {
+    /// Must lie inside a `read_only` entry.
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// The complete child environment. Nothing is inherited.
+    pub env: BTreeMap<OsString, OsString>,
+    /// Host files and directories the child may read and execute.
+    pub read_only: Vec<PathBuf>,
+    /// Existing empty directory. It is the working directory and the only writable place.
+    pub scratch: PathBuf,
+    /// Files relative to `scratch` that the caller needs afterwards. Only these are kept.
+    pub outputs: Vec<PathBuf>,
+    pub stdin: Vec<u8>,
+}
+
+impl ExecSpec {
+    /// Lexical checks only. Existence and file types are checked by the platform code.
+    pub fn validate(&self) -> Result<(), SandboxError> {
+        if self.args.len() > MAX_ARGS
+            || self.env.len() > MAX_ENV
+            || self.read_only.len() > MAX_READ_ONLY
+            || self.outputs.len() > MAX_OUTPUTS
+            || self.stdin.len() > MAX_STDIN_BYTES
+        {
+            return Err(SandboxError::invalid("execution request is too large"));
+        }
+        for path in self.read_only.iter().chain([&self.program, &self.scratch]) {
+            if !is_plain_absolute(path) {
+                return Err(SandboxError::invalid(
+                    "sandbox paths must be absolute, below the root and free of `..`",
+                ));
+            }
+        }
+        if self
+            .read_only
+            .iter()
+            .any(|p| p.starts_with(&self.scratch) || self.scratch.starts_with(p))
+        {
+            return Err(SandboxError::invalid("scratch overlaps a read-only path"));
+        }
+        if !self.read_only.iter().any(|p| self.program.starts_with(p)) {
+            return Err(SandboxError::invalid(
+                "program is not covered by a read-only path",
+            ));
+        }
+        for (i, output) in self.outputs.iter().enumerate() {
+            let plain = output.components().next().is_some()
+                && output
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)));
+            if !plain || self.outputs[..i].contains(output) {
+                return Err(SandboxError::invalid(
+                    "outputs must be distinct relative paths",
+                ));
+            }
+        }
+        if self
+            .env
+            .keys()
+            .any(|k| k.is_empty() || k.to_string_lossy().contains('='))
+        {
+            return Err(SandboxError::invalid("invalid environment variable name"));
+        }
+        Ok(())
+    }
+}
+
+fn is_plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Turns periodic samples into a kill decision. It holds no clock of its own.
+#[derive(Debug)]
+pub struct Watchdog {
+    limits: WatchdogLimits,
+    last: Option<(Duration, u64)>,
+    pressure_since: Option<Duration>,
+}
+
+impl Watchdog {
+    pub fn new(limits: WatchdogLimits) -> Self {
+        Self {
+            limits,
+            last: None,
+            pressure_since: None,
+        }
+    }
+
+    /// `elapsed` is time since the run started. `private_bytes` excludes file-backed
+    /// pages, so mapping a large library is not mistaken for growth.
+    pub fn observe(
+        &mut self,
+        elapsed: Duration,
+        private_bytes: u64,
+        pressure_percent: Option<f64>,
+    ) -> Option<KillReason> {
+        if let Some((then, before)) = self.last {
+            let nanos = elapsed.saturating_sub(then).as_nanos();
+            // Very short gaps would turn one allocation into an absurd rate.
+            if nanos < self.limits.interval.as_nanos() / 2 {
+                return None;
+            }
+            let grown = u128::from(private_bytes.saturating_sub(before)) * 1_000_000_000;
+            if grown > u128::from(self.limits.max_growth_bytes_per_sec) * nanos {
+                return Some(KillReason::MemoryGrowth);
+            }
+        }
+        self.last = Some((elapsed, private_bytes));
+
+        let limit = self.limits.pressure?;
+        if pressure_percent.is_some_and(|p| p > limit.percent) {
+            let since = *self.pressure_since.get_or_insert(elapsed);
+            (elapsed.saturating_sub(since) >= limit.sustained).then_some(KillReason::MemoryPressure)
+        } else {
+            self.pressure_since = None;
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(total: u64, available: u64) -> HostMemory {
+        HostMemory {
+            total_bytes: total,
+            available_bytes: available,
+        }
+    }
+
+    #[test]
+    fn cap_is_the_smaller_of_both_shares() {
+        assert_eq!(host(16 * GIB, 16 * GIB).sandbox_cap(), 8 * GIB);
+        assert_eq!(host(16 * GIB, 5 * GIB).sandbox_cap(), 3 * GIB);
+        assert_eq!(host(100, 9).sandbox_cap(), 5);
+        assert_eq!(host(0, 0).sandbox_cap(), 0);
+        assert_eq!(host(u64::MAX, u64::MAX).sandbox_cap(), u64::MAX / 2);
+        // A bogus sample must not raise the ceiling.
+        assert_eq!(host(100, u64::MAX).sandbox_cap(), 50);
+    }
+
+    #[test]
+    fn effective_memory_never_exceeds_request_or_host() {
+        let limits = Limits::new(4 * GIB, Duration::from_secs(1));
+        assert_eq!(
+            limits.effective_memory(host(32 * GIB, 30 * GIB)).unwrap(),
+            4 * GIB
+        );
+        assert_eq!(
+            limits.effective_memory(host(6 * GIB, 6 * GIB)).unwrap(),
+            3 * GIB
+        );
+        assert!(matches!(
+            limits.effective_memory(host(16 * GIB, 100 * MIB)),
+            Err(SandboxError::InsufficientMemory { .. })
+        ));
+    }
+
+    #[test]
+    fn limits_reject_degenerate_values() {
+        let good = Limits::new(GIB, Duration::from_secs(1));
+        good.validate().unwrap();
+        let bad: [fn(&mut Limits); 7] = [
+            |l| l.max_processes = 0,
+            |l| l.wall_time = Duration::ZERO,
+            |l| l.scratch_bytes = 0,
+            |l| l.max_file_bytes = 0,
+            |l| l.max_stream_bytes = usize::MAX,
+            |l| l.watchdog.interval = Duration::ZERO,
+            |l| {
+                l.watchdog.pressure = Some(PressureLimit {
+                    percent: f64::NAN,
+                    sustained: Duration::ZERO,
+                })
+            },
+        ];
+        for change in bad {
+            let mut limits = good.clone();
+            change(&mut limits);
+            assert!(limits.validate().is_err(), "{limits:?}");
+        }
+    }
+
+    fn root(tail: &str) -> PathBuf {
+        Path::new(if cfg!(windows) { "C:\\" } else { "/" }).join(tail)
+    }
+
+    fn spec() -> ExecSpec {
+        ExecSpec {
+            program: root("lean/bin/lean"),
+            read_only: vec![root("lean")],
+            scratch: root("job/scratch"),
+            outputs: vec!["out/a.kproof".into()],
+            ..ExecSpec::default()
+        }
+    }
+
+    #[test]
+    fn spec_rejects_escaping_and_overlapping_paths() {
+        spec().validate().unwrap();
+        let bad: [fn(&mut ExecSpec); 12] = [
+            |s| s.program = "lean".into(),
+            |s| s.program = root("other/lean"),
+            |s| s.program = root("lean/../etc/x"),
+            |s| s.read_only.push(root("")),
+            |s| s.read_only.push(root("job")),
+            |s| s.read_only.push(root("job/scratch/in")),
+            |s| s.scratch = root(""),
+            |s| s.outputs = vec!["../x".into()],
+            |s| s.outputs = vec![root("etc/x")],
+            |s| s.outputs = vec!["".into()],
+            |s| s.outputs = vec!["a".into(), "a".into()],
+            |s| {
+                s.env.insert("A=B".into(), "".into());
+            },
+        ];
+        for (i, change) in bad.iter().enumerate() {
+            let mut spec = spec();
+            change(&mut spec);
+            assert!(spec.validate().is_err(), "case {i} was accepted");
+        }
+    }
+
+    fn watchdog() -> Watchdog {
+        Watchdog::new(Limits::new(GIB, Duration::from_secs(1)).watchdog)
+    }
+
+    #[test]
+    fn growth_uses_the_real_interval() {
+        let ms = Duration::from_millis;
+        let mut dog = watchdog();
+        assert_eq!(dog.observe(ms(0), 0, None), None);
+        assert_eq!(dog.observe(ms(500), 1_000_000_000, None), None);
+        assert_eq!(
+            dog.observe(ms(1000), 2_000_000_001, None),
+            Some(KillReason::MemoryGrowth)
+        );
+        // A late sample spreads the same growth over more time.
+        let mut dog = watchdog();
+        dog.observe(ms(0), 0, None);
+        assert_eq!(dog.observe(ms(1000), 1_500_000_000, None), None);
+        // Shrinking and extreme values stay well defined.
+        assert_eq!(dog.observe(ms(1500), 0, None), None);
+        assert_eq!(
+            dog.observe(ms(2000), u64::MAX, None),
+            Some(KillReason::MemoryGrowth)
+        );
+    }
+
+    #[test]
+    fn pressure_must_be_sustained() {
+        let s = Duration::from_secs;
+        let mut dog = watchdog();
+        assert_eq!(dog.observe(s(0), 0, Some(90.0)), None);
+        assert_eq!(dog.observe(s(59), 0, Some(90.0)), None);
+        assert_eq!(dog.observe(s(60), 0, Some(20.0)), None);
+        assert_eq!(dog.observe(s(61), 0, Some(20.1)), None);
+        assert_eq!(dog.observe(s(120), 0, Some(20.1)), None);
+        assert_eq!(
+            dog.observe(s(121), 0, Some(20.1)),
+            Some(KillReason::MemoryPressure)
+        );
+    }
+}

@@ -1,0 +1,48 @@
+# 边缘 Worker 的公网入口。只公开 /edge/v2/* 的固定路由，其余一律 404。
+#
+# 不要为 Host 端口（127.0.0.1:8791 及各附加档）或管理端口建立公网站点：
+# 它们只供同机的 pm-host 和运维使用。Host 与中心不在同一台机器时，走 WireGuard
+# 等内网通道，不要经过这里。
+
+edge.example.org {
+	# 默认不写访问日志。如需开启，务必去掉 Authorization（Caddy 默认已隐藏）和查询串。
+	encode off
+
+	# 直传上限：KProof 16 MiB + 公开 olean 16 MiB + 本地回执 1 MiB + 表单开销。
+	@submit {
+		method POST
+		path /edge/v2/submit-result
+	}
+	handle @submit {
+		request_body {
+			max_size 34MiB
+		}
+		reverse_proxy 127.0.0.1:8792 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	@edge {
+		method POST
+		path /edge/v2/heartbeat /edge/v2/claim /edge/v2/start /edge/v2/renew /edge/v2/decline
+	}
+	handle @edge {
+		request_body {
+			max_size 2MiB
+		}
+		reverse_proxy 127.0.0.1:8792 {
+			transport http {
+				dial_timeout 3s
+				# claim 长轮询最长 25 秒，留出余量。
+				response_header_timeout 40s
+			}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

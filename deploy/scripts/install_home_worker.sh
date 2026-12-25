@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# 家用机安装脚本（Linux 与 WSL2）。只写当前用户的目录，不需要 root，不使用 Docker。
+# 下载内容在 SHA-256 核对通过之前没有执行权限，也不会被运行。
+set -euo pipefail
+umask 077
+
+# 发布流程把版本、地址和哈希填进这里；仓库里的模板留空，此时必须用参数给出哈希。
+RELEASE_VERSION=""
+RELEASE_URL_X86_64=""
+RELEASE_SHA256_X86_64=""
+RELEASE_URL_AARCH64=""
+RELEASE_SHA256_AARCH64=""
+
+readonly MAX_BYTES=$((128 * 1024 * 1024))
+readonly SERVICE="pmev-worker.service"
+staging=""
+
+usage() {
+  cat <<'EOF'
+用法：install_home_worker.sh [选项]
+
+  --url URL          下载地址，只接受 https://
+  --file PATH        安装本地文件，不下载
+  --sha256 HEX       制品的 SHA-256；用 --url 或 --file 时必填
+  --version VERSION  核对程序自报的版本
+  --no-service       不安装 systemd 用户服务
+  --skip-capability-check
+                     缺少沙箱所需的系统能力时仍安装；worker 在补齐之前不会执行任务
+  --uninstall        停止服务并删除程序，保留凭据、状态和缓存
+  --purge            与 --uninstall 同用，连同凭据、状态和缓存一起删除
+  --help             显示本说明
+EOF
+}
+
+die() {
+  printf '错误：%s\n' "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  if [[ -n $staging ]]; then
+    rm -rf -- "$staging"
+  fi
+}
+
+have_user_systemd() {
+  command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+missing() {
+  capabilities_ok=no
+  printf '缺少：%s\n' "$*" >&2
+}
+
+# 沙箱要用到的系统能力。这里只检查并说明原因，不改任何系统设置。
+check_capabilities() {
+  capabilities_ok=yes
+  local release controllers pressure
+  release=$(uname -r)
+  if [[ ! $release =~ ^([0-9]+)\.([0-9]+) ]] ||
+    ((BASH_REMATCH[1] < 5 || (BASH_REMATCH[1] == 5 && BASH_REMATCH[2] < 14))); then
+    missing "Linux 内核 5.14 或更高版本（当前 $release）"
+  fi
+
+  if ! have_user_systemd; then
+    missing "systemd 用户实例，worker 要在 Delegate=yes 的单元里运行（WSL2 在 /etc/wsl.conf 的 [boot] 下设 systemd=true 后重启发行版）"
+  fi
+  if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
+    missing "cgroup v2 统一层级（内核仍在使用 cgroup v1 或混合模式）"
+  else
+    controllers=$(cat "/sys/fs/cgroup/user.slice/user-$EUID.slice/user@$EUID.service/cgroup.controllers" 2>/dev/null || true)
+    if [[ " $controllers " != *" memory "* || " $controllers " != *" pids "* ]]; then
+      missing "委派给当前用户的 memory 和 pids 控制器（现有：${controllers:-无}）"
+    fi
+  fi
+
+  # 内核带 psi=0 启动时文件仍在，但读取会失败。
+  pressure=$(cat /proc/pressure/memory 2>/dev/null || true)
+  if [[ $pressure != some* ]]; then
+    missing "PSI 内存压力统计（内核未编译 CONFIG_PSI，或需要启动参数 psi=1）"
+  fi
+
+  if [[ ! -r /sys/kernel/security/lsm ]]; then
+    echo "提示：读不到 /sys/kernel/security/lsm，无法确认 Landlock 是否启用，由 worker 启动时判断。" >&2
+  elif [[ ,$(</sys/kernel/security/lsm), != *,landlock,* ]]; then
+    missing "Landlock（内核未编译，或启动参数 lsm= 中没有 landlock）"
+  fi
+
+  if ! command -v unshare >/dev/null 2>&1; then
+    echo "提示：没有 unshare（util-linux），无法确认非特权 user namespace，由 worker 启动时判断。" >&2
+  elif ! unshare --user --map-root-user --net --mount --pid --fork true >/dev/null 2>&1; then
+    missing "非特权 user namespace：$(namespace_reason)"
+  fi
+  [[ $capabilities_ok == yes ]]
+}
+
+namespace_reason() {
+  local sysctl=/proc/sys
+  if [[ $(cat $sysctl/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+    echo "被 AppArmor 限制。可由管理员为 $program 添加带 userns 规则的 AppArmor 配置，装好后用 --skip-capability-check 安装"
+  elif [[ $(cat $sysctl/kernel/unprivileged_userns_clone 2>/dev/null) == 0 ]]; then
+    echo "sysctl kernel.unprivileged_userns_clone 为 0"
+  elif [[ $(cat $sysctl/user/max_user_namespaces 2>/dev/null) == 0 ]]; then
+    echo "sysctl user.max_user_namespaces 为 0"
+  else
+    echo "被内核、容器或 LSM 策略拒绝"
+  fi
+}
+
+write_unit() {
+  cat >"$1" <<'UNIT'
+[Unit]
+Description=ProofMesh edge verifier worker
+# 新版本最多试运行 3 次后回滚，这里必须留出足够的重启次数。
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=exec
+ExecStart="%h/.local/share/pmev-worker/bin/pmev-worker" start
+# 自升级和回滚都靠退出后重新拉起来换用磁盘上的程序。
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+
+# 让出桌面：任务子进程继承同样的低优先级。
+Nice=10
+CPUWeight=20
+IOWeight=20
+# 沙箱会按空闲内存算出更低的上限；这里是整个服务的兜底。
+MemoryMax=50%
+# 单个任务被 OOM 终止时，守护进程要活着上报升档。
+OOMPolicy=continue
+# 沙箱在本单元之下为每个任务建立子 cgroup，没有委派就不能执行任务。
+Delegate=yes
+
+[Install]
+WantedBy=default.target
+UNIT
+}
+
+# 与 worker 共用任务锁（flock）：有任务在执行时不换程序，锁在脚本退出时释放。
+lock_idle() {
+  mkdir -p -- "$state_dir"
+  if ! command -v flock >/dev/null 2>&1; then
+    [[ ! -e $program ]] || die "需要 flock（util-linux）才能确认没有任务在执行"
+    return
+  fi
+  exec 9>>"$state_dir/activity.lock"
+  flock --exclusive --nonblock 9 || die "worker 正在执行任务或升级，请稍后再试"
+}
+
+uninstall() {
+  if have_user_systemd; then
+    systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || true
+  fi
+  rm -f -- "$unit_path"
+  if have_user_systemd; then
+    systemctl --user daemon-reload || true
+  fi
+  if [[ -L $link && $(readlink -- "$link") == "$program" ]]; then
+    rm -f -- "$link"
+  fi
+  rm -rf -- "$app_dir"
+  if [[ $1 == yes ]]; then
+    rm -rf -- "$state_dir" "$HOME/.config/pmev-worker" "$HOME/.cache/pmev-worker"
+    echo "已卸载，并删除凭据、状态和缓存。"
+  else
+    echo "已卸载。凭据、状态和缓存仍保留；加 --purge 可一并删除。"
+  fi
+}
+
+main() {
+  local url="" file="" sha256="" version="" service=yes action=install purge=no check=yes
+  while (($#)); do
+    case $1 in
+      --url | --file | --sha256 | --version)
+        (($# >= 2)) || die "$1 缺少参数"
+        case $1 in
+          --url) url=$2 ;;
+          --file) file=$2 ;;
+          --sha256) sha256=$2 ;;
+          --version) version=$2 ;;
+        esac
+        shift
+        ;;
+      --no-service) service=no ;;
+      --skip-capability-check) check=no ;;
+      --uninstall) action=uninstall ;;
+      --purge) purge=yes ;;
+      --help)
+        usage
+        return
+        ;;
+      *) die "未知选项：$1（--help 查看用法）" ;;
+    esac
+    shift
+  done
+
+  [[ $(uname -s) == Linux ]] || die "只支持 Linux 与 WSL2"
+  ((EUID != 0)) || die "请用普通用户运行，不要使用 root 或 sudo"
+  [[ ${HOME:-} == /?* && -d $HOME ]] || die "HOME 未设置或不是目录"
+  app_dir=$HOME/.local/share/pmev-worker
+  program=$app_dir/bin/pmev-worker
+  state_dir=$HOME/.local/state/pmev-worker
+  link=$HOME/.local/bin/pmev-worker
+  unit_path=$HOME/.config/systemd/user/$SERVICE
+
+  if [[ $action == uninstall ]]; then
+    uninstall "$purge"
+    return
+  fi
+  [[ $purge == no ]] || die "--purge 只能与 --uninstall 同用"
+  [[ -z $url || -z $file ]] || die "--url 与 --file 只能选一个"
+
+  if [[ -z $url && -z $file ]]; then
+    [[ -z $sha256 && -z $version ]] || die "--sha256 和 --version 要与 --url 或 --file 同用"
+    version=$RELEASE_VERSION
+    case $(uname -m) in
+      x86_64) url=$RELEASE_URL_X86_64 sha256=$RELEASE_SHA256_X86_64 ;;
+      aarch64) url=$RELEASE_URL_AARCH64 sha256=$RELEASE_SHA256_AARCH64 ;;
+      *) die "没有适用于 $(uname -m) 的发布包" ;;
+    esac
+    [[ -n $url ]] || die "此脚本没有写入发布信息，请用 --url 或 --file 加 --sha256 指定制品"
+  fi
+  sha256=${sha256,,}
+  [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "需要 64 位十六进制的 --sha256"
+
+  if ! check_capabilities; then
+    [[ $check == no ]] || die "系统能力不足，未安装。补齐后重试，或加 --skip-capability-check 先装上程序"
+    echo "已跳过能力检查；补齐之前 worker 不会执行任务。" >&2
+  fi
+
+  mkdir -p -- "$app_dir/bin"
+  staging=$(mktemp -d -- "$app_dir/.staging.XXXXXXXX")
+  trap cleanup EXIT
+  local candidate=$staging/pmev-worker
+  if [[ -n $file ]]; then
+    [[ -f $file ]] || die "找不到文件：$file"
+    cp -- "$file" "$candidate"
+  else
+    [[ $url == https://* ]] || die "下载地址必须是 https://"
+    command -v curl >/dev/null 2>&1 || die "需要 curl"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error \
+      --location --max-redirs 5 --connect-timeout 15 --max-time 1800 \
+      --max-filesize "$MAX_BYTES" --output "$candidate" -- "$url" || die "下载失败"
+  fi
+  chmod 600 -- "$candidate"
+  (($(stat -c %s -- "$candidate") <= MAX_BYTES)) || die "制品超过大小上限"
+  printf '%s  %s\n' "$sha256" "$candidate" | sha256sum --check --status || die "SHA-256 不匹配，已丢弃"
+
+  chmod 755 -- "$candidate"
+  local report
+  report=$(timeout 30 "$candidate" self-check </dev/null) || die "程序自检失败，未安装"
+  [[ $report =~ ^pmev-worker\ ([0-9A-Za-z.+-]+)\ self-check\ ok$ ]] || die "程序自检输出异常，未安装"
+  [[ -z $version || ${BASH_REMATCH[1]} == "$version" ]] || die "程序版本是 ${BASH_REMATCH[1]}，预期 $version"
+  version=${BASH_REMATCH[1]}
+
+  lock_idle
+  sync -- "$candidate"
+  mv -fT -- "$candidate" "$program"
+  # 先放开任务锁，重启后的 worker 才能领取任务。
+  exec 9>&-
+  mkdir -p -- "${link%/*}"
+  if [[ -L $link || ! -e $link ]]; then
+    ln -sfn -- "$program" "$link"
+  else
+    echo "提示：$link 已存在且不是链接，未改动。"
+  fi
+  echo "已安装 pmev-worker $version：$program"
+
+  if [[ $service == no ]]; then
+    echo "未安装服务。登记后手动运行：systemd-run --user --scope -p Delegate=yes $program start"
+  elif have_user_systemd; then
+    mkdir -p -- "${unit_path%/*}"
+    write_unit "$unit_path"
+    systemctl --user daemon-reload
+    systemctl --user enable "$SERVICE"
+    # 只重启已在运行的服务；首次安装要先登记。
+    systemctl --user try-restart "$SERVICE"
+    echo "登记：$program enroll"
+    echo "启动：systemctl --user start $SERVICE"
+    echo "若要在未登录时也运行：loginctl enable-linger"
+  else
+    echo "没有可用的 systemd 用户实例，未安装服务。启用后重新运行本脚本。"
+  fi
+}
+
+main "$@"

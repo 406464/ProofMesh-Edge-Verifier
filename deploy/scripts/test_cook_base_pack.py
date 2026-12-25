@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+r"""End-to-end tests of cook_base_pack.py against the official Lean toolchain.
+
+  PMEV_LEAN_HOME=<lean 4.36.0 root> PMEV_RELOCATE=<pmev-relocate> PMEV_PACK=<pmev-pack> \
+    python test_cook_base_pack.py
+
+pmev-pack needs `--features publisher`. The pack test is skipped without it.
+"""
+
+import os
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from cook_base_pack import CookError, cook, pack
+
+LEAN_HOME = os.environ.get("PMEV_LEAN_HOME")
+RELOCATE = os.environ.get("PMEV_RELOCATE")
+PACK = os.environ.get("PMEV_PACK")
+EXE = ".exe" if os.name == "nt" else ""
+
+MODULE = """module
+public theorem A.comm (a b : Nat) : a + b = b + a := by omega
+public def A.big : Nat := 123456789012345678901234567890
+"""
+LEGACY = "theorem L.comm (a b : Nat) : a + b = b + a := by omega\n"
+USER = """import A
+import L
+example : A.big = 123456789012345678901234567890 := rfl
+theorem U.t (a b : Nat) : a + b = b + a := (A.comm a b).trans (L.comm b a |>.symm ▸ rfl)
+#print axioms U.t
+#print A.comm
+"""
+# Adds "1 = 2" with the proof True.intro, bypassing the kernel.
+FORGE = """module
+public import Lean
+public meta section
+open Lean Elab Command
+elab "forge" : command => liftCoreM do
+  let ty := mkApp3 (mkConst ``Eq [Level.one]) (mkConst ``Nat) (mkRawNatLit 1) (mkRawNatLit 2)
+  withOptions (debug.skipKernelTC.set · true) do
+    addDecl (.thmDecl { name := `B.forged, levelParams := [], type := ty, value := mkConst ``True.intro })
+end
+"""
+FORGED = """module
+public import Lean
+meta import F
+public section
+forge
+end
+"""
+
+
+@unittest.skipUnless(LEAN_HOME and RELOCATE, "set PMEV_LEAN_HOME and PMEV_RELOCATE")
+class CookTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        self.lib = self.dir / "lib"
+        self.lib.mkdir()
+
+    def tool(self, name: str, *args: str, path: Path) -> subprocess.CompletedProcess:
+        bin = Path(LEAN_HOME) / "bin"
+        # leanchecker looks up lean on PATH.
+        env = os.environ | {"LEAN_PATH": str(path), "PATH": f"{bin}{os.pathsep}{os.environ['PATH']}"}
+        command = [str(bin / (name + EXE)), *args]
+        return subprocess.run(command, cwd=self.dir, env=env, capture_output=True, text=True, encoding="utf-8")
+
+    def compile(self, name: str, text: str) -> None:
+        source = self.dir / f"{name}.lean"
+        source.write_text(text, encoding="utf-8", newline="\n")
+        run = self.tool("lean", "-o", str(self.lib / f"{name}.olean"), str(source), path=self.lib)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def cook(self, out: str, **options) -> Path:
+        cook([self.lib], self.dir / out, Path(RELOCATE), **options)
+        return self.dir / out
+
+    def use(self, path: Path) -> str:
+        (self.dir / "U.lean").write_text(USER, encoding="utf-8", newline="\n")
+        run = self.tool("lean", "U.lean", path=path)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout
+
+    def test_official_lean_loads_cooked_modules(self):
+        self.compile("A", MODULE)
+        self.compile("L", LEGACY)
+        out = self.cook("one")
+        cooked = out / "lib/lean"
+        self.assertEqual(self.use(cooked), self.use(self.lib))
+        for module in ("A", "L"):
+            run = self.tool("leanchecker", module, path=cooked)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        for olean in cooked.rglob("*.olean*"):
+            (base,) = struct.unpack("<Q", olean.read_bytes()[80:88])
+            self.assertTrue(0x10_0000_0000 <= base < 0x70_0000_0000, hex(base))
+            self.assertNotEqual(olean.read_bytes(), (self.lib / olean.name).read_bytes())
+
+        # Same input, same bytes.
+        again = self.cook("two")
+        self.assertEqual((out / "manifest.json").read_bytes(), (again / "manifest.json").read_bytes())
+        # A new module leaves existing files untouched.
+        self.compile("Big", MODULE.replace("A.", "Big.") + "public def Big.s := " + repr("x" * 200_000).replace("'", '"'))
+        grown = self.cook("three", previous=out)
+        for name in ("A.olean", "A.olean.private", "A.ir", "L.olean"):
+            self.assertEqual((grown / "lib/lean" / name).read_bytes(), (cooked / name).read_bytes(), name)
+
+    @unittest.skipUnless(PACK, "set PMEV_PACK")
+    def test_signed_packs_unpack_to_loadable_modules(self):
+        self.compile("L", LEGACY)
+        self.compile("Z", MODULE.replace("A.", "Z."))
+        # A sorts before its import Z, so only import order puts Z first.
+        self.compile("A", MODULE.replace("module\n", "module\npublic import Z\n"))
+        cooked = self.cook("one")
+        seeds, public = [], []
+        for index in range(3):  # test keys, never used elsewhere
+            seeds.append(self.dir / f"key{index}")
+            seeds[-1].write_text(f"{index + 1:02x}" * 32 + "\n")
+            run = subprocess.run([PACK, "public", str(seeds[-1])], capture_output=True, text=True, check=True)
+            public.append(run.stdout.strip())
+
+        packs = pack(cooked, Path(PACK), seeds[:2], epoch=7, level=3, raw_limit=1)
+        rows = [line.split("\t") for line in (packs / "packs.tsv").read_text().splitlines()]
+        self.assertEqual([row[0] for row in rows], ["base-e7-0000", "base-e7-0001", "base-e7-0002"])
+        tables = [(packs / f"{row[0]}.ltoc").read_bytes() for row in rows]
+        order = [next(m for m in b"ALZ" if bytes((1, 0, m)) in table) for table in tables]
+        self.assertEqual(bytes(order), b"ZAL")
+
+        def unpack(out: str, threshold: int, keys: list[str]) -> subprocess.CompletedProcess:
+            command = [PACK, "unpack", str(packs), str(self.dir / out), str(threshold), *keys]
+            return subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+
+        run = unpack("good", 2, public)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        files = lambda root: {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        self.assertEqual(files(self.dir / "good"), files(cooked / "lib/lean"))
+        self.assertEqual(self.use(self.dir / "good"), self.use(self.lib))
+        run = self.tool("leanchecker", "A", "L", "Z", path=self.dir / "good")
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+        # Two signatures do not reach a threshold of three, and a foreign key counts for nothing.
+        for out, threshold, keys in (("few", 3, public), ("foreign", 1, public[2:])):
+            run = unpack(out, threshold, keys)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("valid trusted signatures", run.stderr)
+        for suffix in (".lcas", ".obao", ".ltoc"):
+            target = packs / f"{rows[1][0]}{suffix}"
+            good = target.read_bytes()
+            at = len(good) // 2
+            target.write_bytes(good[:at] + bytes((good[at] ^ 1,)) + good[at + 1:])
+            self.assertNotEqual(unpack(f"bad{suffix}", 2, public).returncode, 0, suffix)
+            self.assertFalse((self.dir / f"bad{suffix}" / "A.olean").exists(), suffix)
+            target.write_bytes(good)
+
+    def test_stripped_module_hides_a_forged_proof(self):
+        """Why sidecars are mandatory: records the behaviour of the official tools."""
+        self.compile("F", FORGE)
+        self.compile("B", FORGED)
+        full = self.tool("leanchecker", "B", path=self.lib)
+        self.assertNotEqual(full.returncode, 0)
+        self.assertIn("declaration type mismatch, 'B.forged'", full.stderr)
+
+        sidecars = [self.lib / "B.olean.server", self.lib / "B.olean.private"]
+        for sidecar in sidecars:
+            sidecar.unlink()
+        stripped = self.tool("leanchecker", "B", path=self.lib)
+        self.assertEqual(stripped.returncode, 0, "leanchecker now notices missing parts; update the docs")
+        (self.dir / "V.lean").write_text("import B\n", encoding="utf-8")
+        imported = self.tool("lean", "V.lean", path=self.lib)
+        self.assertNotEqual(imported.returncode, 0)
+        self.assertIn("B.olean.", imported.stdout + imported.stderr)
+        # Our own guard.
+        with self.assertRaisesRegex(CookError, "a module needs .olean, .olean.server and .olean.private"):
+            self.cook("bad")
+        self.assertFalse((self.dir / "bad").exists() or (self.dir / "bad.partial").exists())
+
+    def test_rejects_corrupt_and_inconsistent_trees(self):
+        self.compile("L", LEGACY)
+        good = (self.lib / "L.olean").read_bytes()
+        broken = bytearray(good)
+        broken[88:96] = struct.pack("<Q", 0x10)  # root pointer outside the file
+        (self.lib / "L.olean").write_bytes(broken)
+        with self.assertRaisesRegex(CookError, "invalid pointer"):
+            self.cook("bad")
+        broken = bytearray(good)
+        broken[40] ^= 1
+        (self.lib / "L.olean").write_bytes(good)
+        (self.lib / "M.olean").write_bytes(broken)
+        with self.assertRaisesRegex(CookError, "mixed toolchains"):
+            self.cook("bad")
+        (self.lib / "M.olean").unlink()
+        (self.lib / "M.olean.private").write_bytes(good)
+        with self.assertRaisesRegex(CookError, "without .olean"):
+            self.cook("bad")
+
+
+if __name__ == "__main__":
+    unittest.main()

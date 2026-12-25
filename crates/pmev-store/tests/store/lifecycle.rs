@@ -1,0 +1,592 @@
+use crate::common::*;
+use pmev_contract::{
+    pm_v1::{EnqueueStatus, FailureClass, InternalJobState, JobState, LeanPayload, Outcome},
+    tier::MemoryTier,
+};
+use pmev_store::*;
+
+type Change = fn(&mut LeanPayload);
+
+#[test]
+fn enqueue_replays_equal_payloads_and_rejects_any_difference() {
+    let f = Fixture::new();
+    let first = f.store.enqueue(job("r", FORMAL), T0).unwrap();
+    assert_eq!(first.status, EnqueueStatus::Enqueued);
+    let again = f.store.enqueue(job("r", FORMAL), T0 + 9).unwrap();
+    assert_eq!(again.status, EnqueueStatus::Replayed);
+    assert_eq!(again.enqueue_seq, first.enqueue_seq);
+
+    let changes: [Change; 6] = [
+        |p| p.request.work_version = 2,
+        |p| p.request.delivery_id = "other".into(),
+        |p| p.signatures.push("theorem u : True".into()),
+        |p| p.allowed_imports = None,
+        |p| p.target_module = Some("M".into()),
+        |p| p.submitter_member_id = None,
+    ];
+    for change in changes {
+        let mut other = job("r", FORMAL);
+        change(&mut other.payload);
+        assert_eq!(f.store.enqueue(other, T0), Err(StoreError::RequestConflict));
+    }
+    assert_eq!(
+        f.store.load_payload(LANE, "r").unwrap(),
+        payload("r", FORMAL)
+    );
+}
+
+#[test]
+fn lanes_are_independent_queues() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let mut other = job("r", FORMAL);
+    other.lane_id = "l2".into();
+    other.payload.request.work_version = 7;
+    assert_eq!(
+        f.store.enqueue(other, T0).unwrap().status,
+        EnqueueStatus::Enqueued
+    );
+
+    let version = |lane| {
+        f.store
+            .job_status(lane, "r")
+            .unwrap()
+            .unwrap()
+            .view
+            .request
+            .work_version
+    };
+    assert_eq!((version(LANE), version("l2")), (1, 7));
+    assert_eq!(f.store.job_status("l3", "r").unwrap(), None);
+    assert_eq!(f.store.load_payload("l3", "r"), Err(StoreError::UnknownJob));
+    assert_eq!(f.claim("a", T0).request_id, "r");
+    assert_eq!(f.try_claim("b", T0), None, "the job of the other lane");
+    assert_eq!(f.store.lane_stats("l2", T0).unwrap().formal.queued, 1);
+}
+
+#[test]
+fn request_envelope_is_returned_byte_for_byte() {
+    let f = Fixture::new();
+    let mut new = job("r", FORMAL);
+    let text = serde_json::to_string_pretty(&new.payload.request).unwrap();
+    new.request_envelope = Some(text.clone());
+    f.store.enqueue(new, T0).unwrap();
+    let f = f.reopen();
+    assert_eq!(
+        f.store
+            .job_status(LANE, "r")
+            .unwrap()
+            .unwrap()
+            .request_envelope,
+        text
+    );
+
+    let mut wrong = job("s", FORMAL);
+    wrong.request_envelope = Some(text);
+    assert!(matches!(
+        f.store.enqueue(wrong, T0),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(f.store.job_status(LANE, "s").unwrap(), None);
+}
+
+#[test]
+fn a_verified_proof_completes_once_and_never_changes() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let lease = f.run("a", T0);
+    assert_eq!(
+        f.submit(&lease, kproof(), T0),
+        Ok(SubmitOutcome::VerifyingCentral)
+    );
+    let view = f.store.job_status(LANE, "r").unwrap().unwrap().view;
+    assert_eq!((view.state, view.attempts), (JobState::Leased, 1));
+
+    let signed = receipt(&f.store, &lease, Outcome::Passed, None);
+    let complete = |f: &Fixture, signed| {
+        f.store
+            .complete(&lease.lease_ref(), "a", Verdict::Signed(signed), T0 + 1)
+    };
+    assert_eq!(
+        complete(&f, signed.clone()),
+        Ok(CompletionStatus::Completed)
+    );
+    let done = f.store.job_status(LANE, "r").unwrap().unwrap();
+    done.view.validate().unwrap();
+    assert_eq!(done.view.signed.as_ref(), Some(&signed));
+
+    let f = f.reopen();
+    assert_eq!(complete(&f, signed), Ok(CompletionStatus::Replayed));
+    let other = receipt(
+        &f.store,
+        &lease,
+        Outcome::Failed,
+        Some(FailureClass::ProofRejected),
+    );
+    assert_eq!(complete(&f, other), Err(StoreError::AlreadySettled));
+    // Neither time nor direct SQL changes it.
+    f.store.reap_expired(T0 + 10 * TTL, 100).unwrap();
+    f.store.reap_expired(0, 100).unwrap();
+    let err = f
+        .sql()
+        .execute("UPDATE jobs SET outcome = 'failed'", [])
+        .unwrap_err();
+    assert!(err.to_string().contains("immutable"), "{err}");
+    assert_eq!(f.store.job_status(LANE, "r").unwrap().unwrap(), done);
+    f.store.integrity_check().unwrap();
+}
+
+#[test]
+fn fault_on_the_last_attempt_completes_with_a_signed_receipt() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    for (n, worker) in ["a", "b"].into_iter().enumerate() {
+        let lease = f.run(worker, T0);
+        let remaining_attempts = 2 - n as u32;
+        assert_eq!(
+            f.submit(&lease, fault(), T0),
+            Ok(SubmitOutcome::Requeued { remaining_attempts })
+        );
+    }
+    let lease = f.run("c", T0);
+    assert_eq!(lease.attempt, 3);
+    let class = FailureClass::Environment;
+    assert_eq!(
+        f.submit(&lease, fault(), T0),
+        Ok(SubmitOutcome::NeedsReceipt {
+            outcome: Outcome::InfraFault,
+            failure_class: class
+        })
+    );
+    // The evidence does not support a pass.
+    assert!(matches!(
+        f.settle(&lease, Outcome::Passed, None, T0),
+        Err(StoreError::VerdictNotPermitted(_))
+    ));
+    f.settle(&lease, Outcome::InfraFault, Some(class), T0)
+        .unwrap();
+    let view = f.store.job_status(LANE, "r").unwrap().unwrap().view;
+    view.validate().unwrap();
+    assert_eq!((view.state, view.attempts), (JobState::Completed, 3));
+}
+
+#[test]
+fn expiry_of_the_last_attempt_exhausts_the_job() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let mut now = T0;
+    for (n, worker) in ["a", "b", "c"].into_iter().enumerate() {
+        f.run(worker, now);
+        now += TTL;
+        let summary = f.store.reap_expired(now, 100).unwrap();
+        let key = vec![(LANE.to_owned(), "r".to_owned())];
+        if n < 2 {
+            assert_eq!((summary.requeued, summary.exhausted), (key, vec![]));
+        } else {
+            assert_eq!((summary.requeued, summary.exhausted), (vec![], key));
+        }
+    }
+    let view = f.store.job_status(LANE, "r").unwrap().unwrap().view;
+    view.validate().unwrap();
+    assert_eq!((view.state, view.attempts), (JobState::Exhausted, 3));
+    assert_eq!(view.signed, None);
+}
+
+#[test]
+fn leases_that_never_started_cost_nothing() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let mut now = T0;
+    for _ in 0..5 {
+        let lease = f.claim("a", now);
+        assert_eq!(lease.attempt, 1);
+        f.store
+            .decline(&lease.lease_ref(), "a", Some(10), now)
+            .unwrap();
+        f.store
+            .decline(&lease.lease_ref(), "a", Some(10), now)
+            .unwrap();
+        assert_eq!(f.try_claim("a", now + 9), None, "backing off");
+        now += 10;
+    }
+    for _ in 0..5 {
+        f.claim("b", now);
+        now += TTL;
+        assert_eq!(f.store.reap_expired(now, 10).unwrap().requeued.len(), 1);
+        assert_eq!(f.try_claim("b", now), None, "backing off");
+        now += 30_000;
+    }
+    assert_eq!(f.attempts("r"), 0);
+    assert_eq!(f.store.worker("b").unwrap().unwrap().unstarted_leases, 5);
+    let lease = f.claim("a", now);
+    f.store.decline(&lease.lease_ref(), "a", None, now).unwrap();
+    assert_eq!(f.try_claim("a", now + 1_000 * TTL), None, "never again");
+}
+
+#[test]
+fn a_lease_cannot_be_renewed_forever_without_a_start() {
+    let options = StoreOptions {
+        max_unstarted_ms: 2 * TTL,
+        ..StoreOptions::default()
+    };
+    let f = Fixture::with(options);
+    f.enqueue("r");
+    let lease = f.claim("a", T0).lease_ref();
+    let renew = |now| f.store.renew(&lease, "a", TTL, now);
+    assert_eq!(renew(T0 + 50_000), Ok(T0 + 110_000));
+    assert_eq!(renew(T0 + 100_000), Ok(T0 + 2 * TTL));
+    stale(renew(T0 + 2 * TTL));
+}
+
+#[test]
+fn a_run_cannot_be_renewed_past_its_timeout() {
+    let options = StoreOptions {
+        run_grace_ms: 1_000,
+        ..StoreOptions::default()
+    };
+    let f = Fixture::with(options);
+    let mut new = job("r", FORMAL);
+    new.schedule.timeout_secs = 100;
+    f.store.enqueue(new, T0).unwrap();
+    let lease = f.claim("a", T0).lease_ref();
+    let start = T0 + 5;
+    assert_eq!(
+        f.store.start(&lease, "a", 24 * 3_600_000, start),
+        Ok(start + 101_000)
+    );
+    assert_eq!(f.store.active_leases("a", start), Ok(1));
+    let renew = |now| f.store.renew(&lease, "a", TTL, now);
+    assert_eq!(renew(start + 10_000), Ok(start + 70_000));
+    assert_eq!(renew(start + 60_000), Ok(start + 101_000));
+    stale(renew(start + 101_000));
+    assert_eq!(f.store.active_leases("a", start + 101_000), Ok(0));
+}
+
+#[test]
+fn memory_escalation_is_free_and_ends_at_the_top_tier() {
+    let f = Fixture::new();
+    let tiers = ["a", "m2", "m3", "m4"].into_iter().zip(MemoryTier::ALL);
+    for (name, tier) in tiers.clone() {
+        f.store.register_worker(profile(name, tier), T0).unwrap();
+    }
+    f.enqueue("r");
+    for (name, tier) in tiers {
+        let lease = f.run(name, T0);
+        assert_eq!(lease.attempt, 1);
+        let outcome = f.submit(&lease, oom(), T0).unwrap();
+        let Some(next) = tier.next() else {
+            let class = FailureClass::ResourceLimit;
+            assert_eq!(
+                outcome,
+                SubmitOutcome::NeedsReceipt {
+                    outcome: Outcome::InfraFault,
+                    failure_class: class
+                }
+            );
+            f.settle(&lease, Outcome::InfraFault, Some(class), T0)
+                .unwrap();
+            break;
+        };
+        assert_eq!(outcome, SubmitOutcome::Escalated { tier: next });
+        assert_eq!(f.try_claim(name, T0), None, "too small now");
+        assert_eq!(f.attempts("r"), 0);
+    }
+    let job = f.store.job(LANE, "r").unwrap().unwrap();
+    assert_eq!((job.attempts, job.oom_escalations), (1, 3));
+    f.store
+        .job_status(LANE, "r")
+        .unwrap()
+        .unwrap()
+        .view
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn glue_jobs_go_first_and_do_not_escalate() {
+    let f = Fixture::new();
+    f.enqueue("leaf");
+    let mut glue = job("glue", "lean4:l1-glue");
+    glue.schedule.priority = 9;
+    glue.schedule.escalation_allowed = false;
+    f.store.enqueue(glue, T0 + 5).unwrap();
+    let mut wants = filter("a");
+    wants.capabilities.push("lean4:l1-glue".into());
+    let order: Vec<_> = f.store.candidates(&wants, T0 + 5, 10).unwrap();
+    assert_eq!(order[0].request_id, "glue");
+    assert_eq!(order[1].request_id, "leaf");
+    let lease = f.store.claim(wants, T0 + 5).unwrap().unwrap().lease;
+    assert_eq!(lease.request_id, "glue");
+    f.store.start(&lease.lease_ref(), "a", TTL, T0 + 5).unwrap();
+    assert!(matches!(
+        f.submit(&lease, vote("x", "a"), T0 + 5),
+        Err(StoreError::VerdictNotPermitted(_))
+    ));
+    assert!(matches!(
+        f.submit(&lease, oom(), T0 + 5),
+        Ok(SubmitOutcome::NeedsReceipt { .. })
+    ));
+}
+
+#[test]
+fn the_deadline_ends_retries_and_waiting() {
+    let f = Fixture::new();
+    for id in ["escalating", "waiting"] {
+        let mut new = job(id, FORMAL);
+        new.schedule.deadline_ms = Some(T0 + 100);
+        f.store.enqueue(new, T0).unwrap();
+    }
+    let lease = f.run("a", T0);
+    assert_eq!(lease.request_id, "escalating");
+    assert_eq!(
+        f.store.reap_expired(T0 + 99, 10).unwrap(),
+        ReapSummary::default()
+    );
+    assert!(matches!(
+        f.submit(&lease, oom(), T0 + 100),
+        Ok(SubmitOutcome::NeedsReceipt { .. })
+    ));
+    let summary = f.store.reap_expired(T0 + 100, 10).unwrap();
+    assert_eq!(summary.exhausted, [(LANE.to_owned(), "waiting".to_owned())]);
+    f.store
+        .job_status(LANE, "waiting")
+        .unwrap()
+        .unwrap()
+        .view
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn submitters_do_not_verify_their_own_work() {
+    let f = Fixture::new();
+    let mut own = job("own", FORMAL);
+    own.payload.submitter_member_id = Some("MEMBER-A".into());
+    f.store.enqueue(own, T0).unwrap();
+    assert_eq!(f.try_claim("a", T0), None);
+    let mut named = filter("a");
+    named.request_id = Some("own".into());
+    assert_eq!(f.store.claim(named, T0), Ok(None));
+    assert_eq!(
+        f.try_claim("b", T0)
+            .unwrap()
+            .job
+            .submitter_member_id
+            .unwrap(),
+        "MEMBER-A"
+    );
+
+    // Unknown is reported as such, not as "somebody else".
+    let mut unknown = job("unknown", FORMAL);
+    unknown.payload.submitter_member_id = None;
+    f.store.enqueue(unknown, T0).unwrap();
+    assert_eq!(f.try_claim("a", T0).unwrap().job.submitter_member_id, None);
+}
+
+#[test]
+fn a_failure_needs_a_second_member() {
+    let f = Fixture::new();
+    let mut twin = profile("a2", MemoryTier::T1_16G);
+    twin.member_id = "Member-A".into();
+    f.store.register_worker(twin, T0).unwrap();
+    f.enqueue("r");
+    let lease = f.run("a", T0);
+    assert_eq!(
+        f.submit(&lease, failed(), T0),
+        Ok(SubmitOutcome::AwaitingConfirmation)
+    );
+    assert_eq!(f.attempts("r"), 0);
+    assert_eq!(f.try_claim("a", T0 + 100 * TTL), None);
+    assert_eq!(f.try_claim("a2", T0), None, "same member");
+    let lease = f.run("b", T0);
+    let class = FailureClass::ProofRejected;
+    assert_eq!(
+        f.submit(&lease, failed(), T0),
+        Ok(SubmitOutcome::NeedsReceipt {
+            outcome: Outcome::Failed,
+            failure_class: class
+        })
+    );
+    f.settle(&lease, Outcome::Failed, Some(class), T0).unwrap();
+    f.store
+        .job_status(LANE, "r")
+        .unwrap()
+        .unwrap()
+        .view
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn drafts_finish_without_a_signature() {
+    let f = Fixture::new();
+    for id in ["good", "bad"] {
+        f.store.enqueue(job(id, DRAFT), T0).unwrap();
+    }
+    let good = f.run("a", T0);
+    assert!(matches!(
+        f.submit(&good, kproof(), T0),
+        Err(StoreError::VerdictNotPermitted(_))
+    ));
+    let pass = WorkerReport::DraftPassed { detail: None };
+    assert_eq!(
+        f.submit(&good, pass.clone(), T0),
+        Ok(SubmitOutcome::DraftCompleted)
+    );
+    let bad = f.run("a", T0);
+    assert_eq!(
+        f.submit(&bad, failed(), T0),
+        Ok(SubmitOutcome::DraftCompleted)
+    );
+    for (id, outcome) in [("good", Outcome::Passed), ("bad", Outcome::Failed)] {
+        let view = f.store.job_status(LANE, id).unwrap().unwrap().view;
+        view.validate().unwrap();
+        assert_eq!((view.attempts, view.signed), (1, None));
+        assert_eq!(view.draft_result.unwrap().outcome, outcome);
+    }
+    f.enqueue("formal");
+    let formal = f.run("a", T0);
+    assert!(matches!(
+        f.submit(&formal, pass, T0),
+        Err(StoreError::VerdictNotPermitted(_))
+    ));
+}
+
+#[test]
+fn not_run_and_foreign_receipts_settle_nothing() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    f.enqueue("s");
+    let lease = f.run("a", T0);
+    let other = f.run("b", T0);
+    stale(f.settle(&lease, Outcome::Passed, None, T0));
+    f.submit(&lease, kproof(), T0).unwrap();
+    let complete = |signed| {
+        f.store
+            .complete(&lease.lease_ref(), "a", Verdict::Signed(signed), T0)
+    };
+    let not_run = receipt(&f.store, &lease, Outcome::NotRun, None);
+    assert!(matches!(
+        complete(not_run),
+        Err(StoreError::VerdictNotPermitted(_))
+    ));
+    let mut bad = vec![receipt(&f.store, &other, Outcome::Passed, None)];
+    let good = receipt(&f.store, &lease, Outcome::Passed, None);
+    for (from, to) in [
+        ("\"attempt\":1", "\"attempt\":2"),
+        ("\"epoch\":1", "\"epoch\":2"),
+        ("\"trusted\":true", "\"trusted\":false"),
+        ("{", "{ "),
+    ] {
+        let mut signed = good.clone();
+        signed.payload = signed.payload.replacen(from, to, 1);
+        assert_ne!(signed, good);
+        bad.push(signed);
+    }
+    let mut signed = good.clone();
+    signed.mac = "AB".into();
+    bad.push(signed);
+    for signed in bad {
+        let result = complete(signed.clone());
+        assert!(
+            matches!(result, Err(StoreError::Invalid(_))),
+            "{signed:?} {result:?}"
+        );
+    }
+    let state = f.store.job(LANE, "r").unwrap().unwrap().state;
+    assert_eq!(state, InternalJobState::VerifyingCentral);
+    assert_eq!(complete(good), Ok(CompletionStatus::Completed));
+}
+
+#[test]
+fn bad_evidence_returns_the_job_at_no_cost() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let lease = f.run("a", T0);
+    f.submit(&lease, kproof(), T0).unwrap();
+    f.store
+        .reject_evidence(&lease.lease_ref(), "a", "damaged", T0)
+        .unwrap();
+    stale(f.settle(
+        &lease,
+        Outcome::Failed,
+        Some(FailureClass::ProofRejected),
+        T0,
+    ));
+    assert_eq!(f.attempts("r"), 0);
+    assert_eq!(f.try_claim("a", T0 + 1_000 * TTL), None);
+    assert_eq!(f.claim("b", T0).attempt, 1);
+}
+
+#[test]
+fn an_undeliverable_assignment_ends_the_job() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    f.store.enqueue(job("d", DRAFT), T0 + 1).unwrap();
+    let class = FailureClass::Environment;
+    let abandon = |lease: &JobLease| {
+        f.store
+            .abandon(&lease.lease_ref(), "a", class, "too large", TTL, T0 + 1)
+    };
+    let formal = f.claim("a", T0 + 1);
+    assert!(matches!(
+        abandon(&formal),
+        Ok(SubmitOutcome::NeedsReceipt { .. })
+    ));
+    f.settle(&formal, Outcome::InfraFault, Some(class), T0 + 1)
+        .unwrap();
+    let draft = f.claim("a", T0 + 1);
+    assert_eq!(abandon(&draft), Ok(SubmitOutcome::DraftCompleted));
+    for id in ["r", "d"] {
+        let view = f.store.job_status(LANE, id).unwrap().unwrap().view;
+        view.validate().unwrap();
+        assert_eq!((view.state, view.attempts), (JobState::Completed, 1));
+    }
+}
+
+#[test]
+fn stats_and_capacity_follow_unfinished_jobs() {
+    let f = Fixture::with(StoreOptions {
+        max_unsettled_jobs: 3,
+        ..StoreOptions::default()
+    });
+    f.enqueue("r1");
+    f.enqueue("r2");
+    f.store.enqueue(job("d", DRAFT), T0).unwrap();
+    let full = || f.store.enqueue(job("r3", FORMAL), T0);
+    assert_eq!(full(), Err(StoreError::CapacityExceeded));
+    assert_eq!(
+        f.store.enqueue(job("r1", FORMAL), T0).unwrap().status,
+        EnqueueStatus::Replayed,
+        "repeats are fine when full"
+    );
+    let lease = f.run("a", T0);
+    let stats = f.store.lane_stats(LANE, T0).unwrap();
+    assert_eq!(
+        stats.formal,
+        QueueCounts {
+            queued: 1,
+            leased: 1
+        }
+    );
+    assert_eq!(
+        stats.draft,
+        QueueCounts {
+            queued: 1,
+            leased: 0
+        }
+    );
+    assert_eq!(stats.active_by_worker, [("a".to_owned(), 1)].into());
+    let late = f.store.lane_stats(LANE, T0 + TTL).unwrap();
+    assert_eq!(
+        late.formal,
+        QueueCounts {
+            queued: 2,
+            leased: 0
+        }
+    );
+    f.submit(&lease, kproof(), T0).unwrap();
+    assert_eq!(full(), Err(StoreError::CapacityExceeded));
+    f.settle(&lease, Outcome::Passed, None, T0).unwrap();
+    full().unwrap();
+}

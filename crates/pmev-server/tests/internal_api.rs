@@ -1,0 +1,772 @@
+//! End-to-end tests of the Host-facing listeners over real sockets.
+
+mod common;
+
+use common::*;
+use pmev_contract::pm_v1::{FailureClass, Outcome, Receipt, Request};
+use pmev_server::app::lane_signer;
+use pmev_server::config::ServerConfig;
+use pmev_server::now_ms;
+use pmev_store::{ClaimedJob, Store, Verdict, WorkerReport};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn request_head(path: &str, token: Option<&str>, length: usize) -> String {
+    let auth = token.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\nhost: v\r\n{auth}content-type: application/json\r\n\
+         content-length: {length}\r\n\r\n"
+    )
+}
+
+/// Settle a job as rejected, with a receipt from the signer of the lane.
+fn reject(config: &ServerConfig, store: &Store, lane: &str, job: &ClaimedJob, detail: &str) {
+    let report = WorkerReport::Failed {
+        detail: detail.into(),
+        confirmations: 1,
+    };
+    submit(store, job, report);
+    let lane = config.lanes.iter().find(|l| l.id == lane).unwrap();
+    let mut lease = job.lease.execution_lease();
+    if let Some(canonical) = &lane.canonical_worker_id {
+        lease.worker_id = canonical.clone();
+    }
+    let receipt = Receipt::from_request_and_lease(
+        &job.job.request,
+        &lease,
+        Outcome::Failed,
+        Some(FailureClass::ProofRejected),
+        true,
+        Some(detail.into()),
+    );
+    let signed = lane_signer(&config.state_dir, lane)
+        .unwrap()
+        .issue(&receipt)
+        .unwrap();
+    store
+        .complete(
+            &job.lease.lease_ref(),
+            &job.lease.worker_id,
+            Verdict::Signed(signed),
+            now_ms(),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_job_is_accepted_replayed_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    let body = payload("req-1");
+
+    let (status, reply) = host.enqueue(&body).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&reply["status"], &reply["request_id"]),
+        (&json!("enqueued"), &json!("req-1"))
+    );
+    let (status, reply) = host.enqueue(&body).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&reply["status"], &reply["request_id"]),
+        (&json!("replayed"), &json!("req-1"))
+    );
+
+    let (status, view) = host.status("req-1").await;
+    assert_eq!(status, 200);
+    assert_eq!(view["request"], body["request"]);
+    assert_eq!(view["state"], "queued");
+    assert_eq!(view["attempts"], 0);
+    assert!(view.as_object().unwrap().contains_key("signed") && view["signed"].is_null());
+
+    assert_eq!(host.status("req-unknown").await, (404, error("not_found")));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn every_changed_request_field_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    assert_eq!(host.enqueue(&payload("req-1")).await.0, 200);
+
+    for (field, value) in [
+        ("project_id", json!("project-2")),
+        ("bench_id", json!("lean4-glue")),
+        ("manifest_version", json!("m2")),
+        ("work_id", json!("work-2")),
+        ("work_version", json!(2)),
+        ("delivery_id", json!("delivery-2")),
+    ] {
+        let mut changed = payload("req-1");
+        changed["request"][field] = value;
+        assert_eq!(
+            host.enqueue(&changed).await,
+            (409, error("request_conflict")),
+            "{field}"
+        );
+    }
+    // Another source changes content_sha256.
+    let other = payload_for(
+        "req-1",
+        "lean4:l1",
+        "env-v1",
+        "theorem Demo.ok : True := by trivial\n",
+    );
+    assert_eq!(host.enqueue(&other).await, (409, error("request_conflict")));
+    // The stored job is untouched.
+    assert_eq!(
+        host.status("req-1").await.1["request"],
+        payload("req-1")["request"]
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_requests_get_the_codes_of_the_previous_verifier() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    let lean = "/v1/enqueue-lean";
+
+    let trailing = format!("{}}}", payload("req-1"));
+    for bytes in [&b""[..], b"{", b"\xff\xfe", trailing.as_bytes()] {
+        assert_eq!(
+            host.post_bytes(lean, bytes.to_vec()).await.0,
+            400,
+            "{bytes:?}"
+        );
+    }
+    // Well-formed JSON of the wrong shape.
+    let mut unknown = payload("req-1");
+    unknown["directory"] = json!("/srv/lean");
+    let mut missing = payload("req-1");
+    missing["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("work_id");
+    for body in [json!([]), json!({}), unknown, missing] {
+        assert_eq!(host.post(lean, &body).await.0, 422, "{body}");
+    }
+    // Right shape, invalid content.
+    let mut digest = payload("req-1");
+    digest["source"] = json!("theorem Demo.ok : True := sorry\n");
+    let mut id = payload("req-1");
+    id["request"]["request_id"] = json!("../../etc/passwd");
+    let mut version = payload("req-1");
+    version["request"]["work_version"] = json!(0);
+    let mut sorry = payload("req-1");
+    sorry["allow_sorry"] = json!(true);
+    for body in [digest, id, version, sorry] {
+        assert_eq!(
+            host.post(lean, &body).await,
+            (400, error("invalid_request")),
+            "{body}"
+        );
+    }
+    assert_eq!(host.status("../x").await, (400, error("invalid_request")));
+    assert_eq!(
+        host.post("/v1/status", &json!({"request_id": 7})).await.0,
+        422
+    );
+    // Without same-host plans, `/v1/enqueue` points to the data-only endpoint.
+    let request = payload("req-1")["request"].clone();
+    assert_eq!(
+        host.post("/v1/enqueue", &request).await,
+        (422, error("lean_payload_required"))
+    );
+    assert_eq!(host.post("/v1/nothing", &json!({})).await.0, 404);
+    assert_eq!(host.get("/v1/status").await.0, 405);
+    assert_eq!(host.status("req-1").await.0, 404, "nothing was stored");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn authentication_comes_before_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let address = running.address("L1");
+
+    for path in ["/v1/enqueue-lean", "/v1/enqueue", "/v1/status"] {
+        for token in [None, Some("wrong"), Some(AX_SUBMIT), Some(RECEIPT)] {
+            // The announced body never arrives, so only a server that does not wait
+            // for it can answer.
+            let started = Instant::now();
+            let answer = raw(address, request_head(path, token, 1_000_000).as_bytes()).await;
+            assert!(answer.starts_with("HTTP/1.1 401 "), "{path}: {answer}");
+            assert!(answer.ends_with("{\"error\":\"unauthorized\"}"), "{answer}");
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+        // Malformed and oversized bodies change nothing.
+        let mut bytes = request_head(path, Some("wrong"), 3).into_bytes();
+        bytes.extend_from_slice(b"{{{");
+        assert!(raw(address, &bytes).await.starts_with("HTTP/1.1 401 "));
+        let huge = raw(address, request_head(path, None, 1 << 40).as_bytes()).await;
+        assert!(huge.starts_with("HTTP/1.1 401 "), "{huge}");
+    }
+    let two = format!(
+        "GET /v1/stats HTTP/1.1\r\nhost: v\r\nauthorization: Bearer {SUBMIT}\r\n\
+         authorization: Bearer {SUBMIT}\r\n\r\n"
+    );
+    assert!(raw(address, two.as_bytes())
+        .await
+        .starts_with("HTTP/1.1 401 "));
+    // Only liveness is open.
+    let health = raw(address, b"GET /healthz HTTP/1.1\r\nhost: v\r\n\r\n").await;
+    assert!(health.ends_with("{\"ok\":true}"), "{health}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_bodies_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    let too_large = (413, b"{\"error\":\"payload_too_large\"}".to_vec());
+    assert_eq!(
+        host.post_bytes("/v1/enqueue-lean", vec![b' '; 2_621_441])
+            .await,
+        too_large
+    );
+    assert_eq!(
+        host.post_bytes("/v1/status", vec![b' '; 65_537]).await,
+        too_large
+    );
+    // At the limit the content decides: only blanks are not JSON.
+    assert_eq!(
+        host.post_bytes("/v1/enqueue-lean", vec![b' '; 2_621_440])
+            .await
+            .0,
+        400
+    );
+
+    // Chunked, without an announced length.
+    let mut bytes = format!(
+        "POST /v1/status HTTP/1.1\r\nhost: v\r\nauthorization: Bearer {SUBMIT}\r\n\
+         transfer-encoding: chunked\r\n\r\n11000\r\n"
+    )
+    .into_bytes();
+    bytes.extend(std::iter::repeat_n(b' ', 0x11000));
+    bytes.extend_from_slice(b"\r\n0\r\n\r\n");
+    let answer = raw(running.address("L1"), &bytes).await;
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn slow_clients_neither_block_others_nor_stay_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&vars(dir.path()));
+    config.limits.max_connections = 2;
+    config.limits.header_timeout = Duration::from_millis(700);
+    config.limits.body_timeout = Duration::from_millis(700);
+    let running = Running::start(config).await;
+    let address = running.address("L1");
+
+    // One never finishes its headers, the other never sends its body.
+    let mut headers = TcpStream::connect(address).await.unwrap();
+    headers
+        .write_all(b"POST /v1/status HTTP/1.1\r\nhost:")
+        .await
+        .unwrap();
+    let mut body = TcpStream::connect(address).await.unwrap();
+    let head = request_head("/v1/status", Some(SUBMIT), 20);
+    body.write_all(head.as_bytes()).await.unwrap();
+    body.write_all(b"{").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Both slots are taken, so this waits until the server drops one of them.
+    let started = Instant::now();
+    assert_eq!(running.host("L1").status("req-1").await.0, 404);
+    let waited = started.elapsed();
+    assert!(
+        waited > Duration::from_millis(200),
+        "the limit was not applied"
+    );
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    // The other lane has its own limit.
+    assert_eq!(running.host("AXIOMS").status("req-1").await.0, 404);
+
+    let answer = read_all(&mut body).await;
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    let answer = read_all(&mut headers).await;
+    assert!(
+        answer.is_empty() || answer.starts_with("HTTP/1.1 408 "),
+        "{answer}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_running_request_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let address = running.address("L1");
+    let body = payload("req-1").to_string();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let head = request_head("/v1/enqueue-lean", Some(SUBMIT), body.len());
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body.as_bytes()[..10]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    running.request_stop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stream.write_all(&body.as_bytes()[10..]).await.unwrap();
+    let answer = read_all(&mut stream).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 200 ") && answer.contains("enqueued"),
+        "{answer}"
+    );
+    running.wait().await;
+    // WSL lets connections to a port that was just closed succeed, so look for an
+    // answer instead of a refusal.
+    if let Ok(mut stream) = TcpStream::connect(address).await {
+        let _ = stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nhost: v\r\n\r\n")
+            .await;
+        let mut answer = [0; 16];
+        let read = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut answer)).await;
+        assert!(!matches!(read, Ok(Ok(1..))), "still serving");
+    }
+}
+
+#[tokio::test]
+async fn verdicts_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&vars(dir.path()));
+    let running = Running::start(config.clone()).await;
+    let detail = "error: unsolved goals";
+    for id in ["req-done", "req-waiting"] {
+        assert_eq!(running.host("L1").enqueue(&payload(id)).await.0, 200);
+    }
+    register(running.store(), "edge-1");
+    let job = run_job(running.store(), "L1", "lean4:l1", "edge-1");
+    assert_eq!(job.job.request.request_id, "req-done");
+    let (_, leased) = running.host("L1").status("req-done").await;
+    assert_eq!(
+        (&leased["state"], &leased["signed"]),
+        (&json!("leased"), &Value::Null)
+    );
+    reject(&config, running.store(), "L1", &job, detail);
+    let before = running.host("L1").status("req-done").await;
+    running.stop().await;
+
+    let running = Running::start(config).await;
+    let host = running.host("L1");
+    let after = host.status("req-done").await;
+    assert_eq!(after, before);
+    let (status, view) = after;
+    assert_eq!((status, &view["state"]), (200, &json!("completed")));
+    assert!(mac_is_valid(RECEIPT, &view["signed"]));
+    assert!(!mac_is_valid(AX_RECEIPT, &view["signed"]));
+    assert_eq!(view["signed"]["kid"], "k1");
+    let receipt: Value = serde_json::from_str(view["signed"]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt.as_object().unwrap().len(), 19);
+    assert_eq!(receipt["attempt"], view["attempts"]);
+    assert_eq!(receipt["worker_id"], "edge-1");
+    assert_eq!(receipt["detail"], detail);
+
+    assert_eq!(host.status("req-waiting").await.1["state"], "queued");
+    assert_eq!(
+        host.enqueue(&payload("req-done")).await.1["status"],
+        "replayed"
+    );
+    let mut changed = payload("req-done");
+    changed["request"]["work_version"] = json!(9);
+    assert_eq!(host.enqueue(&changed).await.0, 409);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn settled_jobs_are_forgotten_only_after_the_retention_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&vars(dir.path()));
+    let running = Running::start(config.clone()).await;
+    for id in ["req-done", "req-waiting"] {
+        assert_eq!(running.host("L1").enqueue(&payload(id)).await.0, 200);
+    }
+    register(running.store(), "edge-1");
+    let job = run_job(running.store(), "L1", "lean4:l1", "edge-1");
+    reject(&config, running.store(), "L1", &job, "no");
+    let receipts = || {
+        std::fs::read_dir(dir.path().join("lanes/L1/signed_receipts"))
+            .unwrap()
+            .count()
+    };
+    let kept = receipts();
+    assert_eq!(kept, 1);
+    running.stop().await;
+
+    // With the default period a restart removes nothing.
+    let running = Running::start(config.clone()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(running.host("L1").status("req-done").await.0, 200);
+    assert_eq!(receipts(), kept);
+    running.stop().await;
+
+    config.retention = Duration::ZERO;
+    let running = Running::start(config).await;
+    let started = Instant::now();
+    while running.host("L1").status("req-done").await.0 != 404 || receipts() == kept {
+        assert!(started.elapsed() < Duration::from_secs(10), "not pruned");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A job without a verdict never expires.
+    assert_eq!(running.host("L1").status("req-waiting").await.0, 200);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn lanes_do_not_share_tokens_scopes_or_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&vars(dir.path()));
+    let running = Running::start(config.clone()).await;
+    let (l1, axioms) = (running.host("L1"), running.host("AXIOMS"));
+
+    // Tokens.
+    let crossed = Host::new(running.address("AXIOMS"), SUBMIT);
+    assert_eq!(crossed.enqueue(&axioms_payload("req-1")).await.0, 401);
+    assert_eq!(crossed.get("/v1/stats").await.0, 401);
+    // Scopes: capability, then environment.
+    let scope = (422, error("scope_mismatch"));
+    assert_eq!(l1.enqueue(&axioms_payload("req-1")).await, scope);
+    assert_eq!(axioms.enqueue(&payload("req-1")).await, scope);
+    let source = "theorem Demo.ok : True := trivial\n";
+    let other_env = payload_for("req-1", "lean4:l1", "env-ax", source);
+    assert_eq!(l1.enqueue(&other_env).await, scope);
+    // Drafts belong to the L1 pool only.
+    let draft = payload_for("req-draft", "lean4:l1-draft", "env-ax", source);
+    assert_eq!(axioms.enqueue(&draft).await, scope);
+
+    // The same id names different jobs in different lanes.
+    assert_eq!(l1.enqueue(&payload("req-1")).await.0, 200);
+    assert_eq!(axioms.status("req-1").await.0, 404);
+    assert_eq!(
+        axioms.enqueue(&axioms_payload("req-1")).await.1["status"],
+        "enqueued"
+    );
+    assert_eq!(
+        l1.status("req-1").await.1["request"]["capability"],
+        "lean4:l1"
+    );
+
+    // Receipts of a specialized lane carry its key and its canonical worker.
+    register(running.store(), "edge-1");
+    let job = run_job(running.store(), "AXIOMS", "lean4:axioms", "edge-1");
+    reject(&config, running.store(), "AXIOMS", &job, "forbidden axiom");
+    let (_, view) = axioms.status("req-1").await;
+    assert!(mac_is_valid(AX_RECEIPT, &view["signed"]));
+    assert!(view["signed"].get("kid").is_none());
+    let receipt: Value = serde_json::from_str(view["signed"]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["worker_id"], "axioms-worker");
+    assert_eq!(l1.status("req-1").await.1["state"], "queued");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn drafts_are_never_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    let source = "theorem Demo.ok : True := sorry\n";
+    let mut draft = payload_for("req-draft", "lean4:l1-draft", "env-v1", source);
+    draft["allow_sorry"] = json!(true);
+    assert_eq!(host.enqueue(&draft).await.0, 200);
+
+    register(running.store(), "edge-1");
+    let job = run_job(running.store(), "L1", "lean4:l1-draft", "edge-1");
+    let report = WorkerReport::DraftPassed {
+        detail: Some("uses sorry".into()),
+    };
+    submit(running.store(), &job, report);
+    let (status, view) = host.status("req-draft").await;
+    assert_eq!((status, &view["state"]), (200, &json!("completed")));
+    assert!(view.as_object().unwrap().contains_key("signed") && view["signed"].is_null());
+    assert_eq!(
+        view["draft_result"],
+        json!({
+            "outcome": "passed", "failure_class": null,
+            "detail": "uses sorry", "worker_id": "edge-1",
+        })
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn glue_checks_run_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    assert_eq!(host.enqueue(&payload("req-leaf")).await.0, 200);
+    let mut glue = payload("req-glue");
+    glue["request"]["bench_id"] = json!("lean4-glue");
+    assert_eq!(host.enqueue(&glue).await.0, 200);
+    register(running.store(), "edge-1");
+    let job = run_job(running.store(), "L1", "lean4:l1", "edge-1");
+    assert_eq!(job.job.request.request_id, "req-glue");
+    assert!(!job.job.schedule.escalation_allowed);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stats_describe_queue_and_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let host = running.host("L1");
+    for id in ["req-1", "req-2"] {
+        host.enqueue(&payload(id)).await;
+    }
+    register(running.store(), "edge-1");
+    run_job(running.store(), "L1", "lean4:l1", "edge-1");
+    let (status, text) = host.get("/v1/stats").await;
+    assert_eq!(status, 200);
+    let stats: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (&stats["queued_jobs"], &stats["leased_jobs"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(stats["workers"][0]["worker_id"], "edge-1");
+    assert_eq!(stats["workers"][0]["status"], "PROBING");
+    // A new node is not trusted, so it adds no capacity yet.
+    assert_eq!(stats["online_workers"], 0);
+
+    // Hundreds of nodes still fit into an answer the Host accepts.
+    for n in 0..900 {
+        register(running.store(), &format!("edge-{n:04}-{}", "x".repeat(100)));
+    }
+    let (status, text) = host.get("/v1/stats").await;
+    assert_eq!(status, 200);
+    assert!(text.len() < 262_144);
+    let stats: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(stats["total_workers"], 901);
+    assert!(stats["workers"].as_array().unwrap().len() < 901);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn admin_port_needs_its_own_token_and_names_no_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    running.host("L1").enqueue(&payload("req-1")).await;
+    register(running.store(), "edge-1");
+    let address = running.address("admin");
+    for path in ["/metrics", "/admin/workers"] {
+        assert_eq!(Host::new(address, SUBMIT).get(path).await.0, 401);
+        let (status, text) = Host::new(address, ADMIN).get(path).await;
+        assert_eq!(status, 200);
+        assert!(!text.contains("member"), "{text}");
+        assert!(!text.contains("theorem"), "{text}");
+        assert!(SECRETS.iter().all(|secret| !text.contains(secret)));
+        // Not reachable through the Host port.
+        assert_eq!(running.host("L1").get(path).await.0, 404);
+    }
+    let (_, metrics) = Host::new(address, ADMIN).get("/metrics").await;
+    assert!(metrics.contains("pmev_jobs{"), "{metrics}");
+    running.stop().await;
+}
+
+/// Log output of all tests in this process.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_logs() -> Captured {
+    static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        // Everything, including what HTTP libraries say at trace level about us.
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .init();
+        *CAPTURED.lock().unwrap() = Some(captured);
+    });
+    let captured = CAPTURED.lock().unwrap();
+    captured.clone().unwrap()
+}
+
+#[tokio::test]
+async fn secrets_and_sources_stay_out_of_logs_and_errors() {
+    let logs = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = vars(dir.path());
+    // Nothing listens there, so every delivery fails and is logged.
+    vars.insert("PM_VERIFY_HOST_URL".into(), "http://127.0.0.1:9".into());
+    vars.insert("PM_VERIFY_HOST_CALLBACK_TOKEN".into(), CALLBACK.into());
+    let config = config(&vars);
+    let debug = format!("{config:?}");
+    let running = Running::start(config).await;
+    let host = running.host("L1");
+    register(running.store(), "edge-1");
+    let order = pmev_store::QuarantineOrder {
+        worker_id: "edge-1".into(),
+        reason: "canary failed".into(),
+        canary_kind: None,
+        sample_request_id: None,
+    };
+    running.store().quarantine_worker(order, now_ms()).unwrap();
+
+    let marker = "theorem Marker.secret_source : True := trivial\n";
+    let mut answers = String::new();
+    let mut wrong_type = payload_for("req-1", "lean4:l1", "env-v1", marker);
+    wrong_type["signatures"] = json!(SUBMIT);
+    let mut unknown = payload_for("req-1", "lean4:l1", "env-v1", marker);
+    unknown[SUBMIT] = json!(1);
+    for body in [
+        wrong_type,
+        unknown,
+        payload_for("req-1", "lean4:l1", "env-v1", marker),
+    ] {
+        answers += &host.enqueue(&body).await.1.to_string();
+    }
+    answers += &host.status(SUBMIT).await.1.to_string();
+    let stranger = Host::new(running.address("L1"), CALLBACK);
+    answers += &stranger.status("req-1").await.1.to_string();
+    let path = format!("/v1/{SUBMIT}");
+    answers += &host.post(&path, &json!({})).await.1.to_string();
+
+    let failed = Instant::now();
+    loop {
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        if text.contains("quarantine notice not confirmed") {
+            break;
+        }
+        assert!(
+            failed.elapsed() < Duration::from_secs(15),
+            "no delivery was logged"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    running.stop().await;
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(logged.contains("listening"), "the log was not captured");
+    for (name, text) in [("log", &logged), ("answers", &answers), ("debug", &debug)] {
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{name} contains a secret");
+        }
+        assert!(
+            !text.contains("Marker.secret_source"),
+            "{name} contains a source"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn same_host_plans_are_refused_where_they_cannot_be_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = vars(dir.path());
+    vars.insert(
+        "PM_VERIFY_PLANS".into(),
+        dir.path().to_str().unwrap().into(),
+    );
+    assert!(ServerConfig::load(&|name| Ok(vars.get(name).cloned())).is_err());
+}
+
+/// The plan the Host writes before `POST /v1/enqueue`.
+#[cfg(unix)]
+fn write_plan(
+    directory: &std::path::Path,
+    request_id: &str,
+    mode: u32,
+) -> (Value, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let body = payload(request_id);
+    let plan = json!({
+        "request": body["request"], "source": body["source"],
+        "signatures": body["signatures"], "allowed_imports": [],
+        "lean": "/opt/secret-toolchain/bin/lean", "lake": "/opt/secret-toolchain/bin/lake",
+        "directory": "/srv/secret-workspace", "revision": "a".repeat(40),
+        "toolchain": "leanprover/lean4:v4.36.0", "manifest_sha256": "b".repeat(64),
+        "timeout_secs": 180, "memory_mb": 4096,
+    });
+    let path = directory.join(pmev_contract::pm_v1::plan_file_name(request_id));
+    std::fs::write(&path, plan.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    (body["request"].clone(), path)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_host_plans_are_read_checked_and_stripped() {
+    let dir = tempfile::tempdir().unwrap();
+    let plans = tempfile::tempdir().unwrap();
+    let mut vars = vars(dir.path());
+    vars.insert(
+        "PM_VERIFY_PLANS".into(),
+        plans.path().to_str().unwrap().into(),
+    );
+    let running = Running::start(config(&vars)).await;
+    let host = running.host("L1");
+    let rejected = (422, error("plan_rejected"));
+
+    let (request, path) = write_plan(plans.path(), "req-plan", 0o640);
+    assert_eq!(
+        host.post("/v1/enqueue", &request).await.1["status"],
+        "enqueued"
+    );
+    assert!(path.exists(), "the Host deletes its plans itself");
+    let stored = running.store().load_payload("L1", "req-plan").unwrap();
+    assert!(!serde_json::to_string(&stored).unwrap().contains("/secret-"));
+    // A repeat needs no plan any more, but it must be the same request.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        host.post("/v1/enqueue", &request).await.1["status"],
+        "replayed"
+    );
+    let mut changed = request.clone();
+    changed["work_version"] = json!(5);
+    assert_eq!(host.post("/v1/enqueue", &changed).await.0, 409);
+
+    // Missing, readable by others, a link, a pipe, and the plan of another request.
+    let request: Value = payload("req-missing")["request"].clone();
+    assert_eq!(host.post("/v1/enqueue", &request).await, rejected);
+    let (request, _) = write_plan(plans.path(), "req-open", 0o644);
+    assert_eq!(host.post("/v1/enqueue", &request).await, rejected);
+    let (request, path) = write_plan(plans.path(), "req-link", 0o640);
+    let target = plans.path().join("elsewhere.json");
+    std::fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert_eq!(host.post("/v1/enqueue", &request).await, rejected);
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg("-m")
+        .arg("640")
+        .arg(&path)
+        .status();
+    assert!(made.unwrap().success());
+    let started = Instant::now();
+    assert_eq!(host.post("/v1/enqueue", &request).await, rejected);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "blocked on a pipe"
+    );
+    let (_, other) = write_plan(plans.path(), "req-other", 0o640);
+    let request = payload("req-swapped")["request"].clone();
+    let name = pmev_contract::pm_v1::plan_file_name("req-swapped");
+    std::fs::rename(other, plans.path().join(name)).unwrap();
+    assert_eq!(host.post("/v1/enqueue", &request).await, rejected);
+    running.stop().await;
+}
+
+#[test]
+fn requests_round_trip_through_the_contract() {
+    let request: Request = serde_json::from_value(payload("req-1")["request"].clone()).unwrap();
+    assert!(request.validate().is_ok());
+}

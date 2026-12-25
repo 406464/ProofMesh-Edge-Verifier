@@ -6,5 +6,30 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# 发布端工具才需要的 Ed25519 签名函数；worker 不启用。
+publisher = []
+# 可选的 P2P 分块来源。默认关闭：依赖多，且 iroh 要求 Rust 1.91。
+p2p = ["dep:iroh", "dep:tokio"]
+
+[[bin]]
+name = "pmev-pack"
+required-features = ["publisher"]
+
 [dependencies]
 pmev-contract.workspace = true
+blake3 = "1.8"
+ed25519-dalek = "3"
+fs4 = "1.1"
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"], optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+url = "2.5"
+zstd = { version = "0.14", default-features = false, features = ["arrays", "zdict_builder"] }
+
+[dev-dependencies]
+bao-tree = { version = "0.17", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["net", "test-util"] }

@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Cook compiled Lean libraries into a relocated base pack directory.
+
+Every module keeps all parts that the official Lean 4.36 importer opens: .olean,
+.olean.server, .olean.private, .ir.sig and .ir. A module without its .olean.private cannot be
+imported normally, and leanchecker accepts it without checking any proof, so an incomplete
+module stops the cook. Only .ilean, .c and Lake bookkeeping files are dropped.
+
+Output:
+  OUT/lib/lean/...    relocated files; use this directory as LEAN_PATH
+  OUT/slots.txt       address table; pass OUT as --previous to the next cook to keep addresses
+  OUT/manifest.json   path, size and SHA-256 of every file
+  OUT/packs/...       with --packer: signed .lcas/.ltoc/.obao packs of the relocated files, listed
+                      in packs.tsv, ready to upload
+
+The order is fixed: relocate, pack, sign. The signed manifest records the final addresses.
+Signing keys are read by pmev-pack from the --key files; this script never opens them.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# Order matters: later parts hold pointers into earlier ones.
+OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
+IR_PARTS = (".ir.sig", ".ir")
+HEADER_LEN = 88
+
+
+class CookError(Exception):
+    pass
+
+
+def toolchain(olean: Path) -> tuple[str, str]:
+    """Lean version and git hash from an olean header."""
+    with olean.open("rb") as file:
+        header = file.read(HEADER_LEN)
+    if len(header) != HEADER_LEN or header[:5] != b"olean":
+        raise CookError(f"{olean}: not an olean file")
+    fields = (header[7:40], header[40:80])
+    version, githash = (f.rstrip(b"\0").decode("ascii", "replace") for f in fields)
+    return version, githash
+
+
+def discover(libs: list[Path], only: list[str]) -> tuple[list[tuple[str, str, list[Path], list[str]]], tuple[str, str]]:
+    """Return (kind, slot name, inputs, relative outputs) per group, and the toolchain."""
+    groups = []
+    owner: dict[str, Path] = {}
+    versions: dict[tuple[str, str], Path] = {}
+    for lib in libs:
+        if not lib.is_dir():
+            raise CookError(f"{lib}: not a directory")
+        stems: dict[str, set[str]] = {}
+        for folder, dirs, files in os.walk(lib):
+            dirs.sort()
+            base = Path(folder).relative_to(lib).as_posix()
+            for name in files:
+                # Longest suffix first, so that X.olean.private is not a part of module "X.olean".
+                for suffix in sorted(OLEAN_PARTS + IR_PARTS, key=len, reverse=True):
+                    if name.endswith(suffix):
+                        stem = name.removesuffix(suffix)
+                        stem = stem if base == "." else f"{base}/{stem}"
+                        stems.setdefault(stem, set()).add(suffix)
+                        break
+        for stem, present in sorted(stems.items()):
+            if only and stem.split("/")[0] not in only:
+                continue
+            if any(ord(c) < 32 for c in stem):
+                raise CookError(f"{lib}: control character in {stem!r}")
+            if ".olean" not in present:
+                raise CookError(f"{lib}/{stem}: {sorted(present)} without .olean")
+            if stem in owner:
+                raise CookError(f"module {stem} is in both {owner[stem]} and {lib}")
+            owner[stem] = lib
+            versions.setdefault(toolchain(lib / f"{stem}.olean"), lib / f"{stem}.olean")
+            for kind, suffixes in (("olean", OLEAN_PARTS), ("ir", IR_PARTS)):
+                parts = [f"{stem}{s}" for s in suffixes if s in present]
+                # The relocator compares the olean part count with the isModule flag.
+                if kind == "ir" and len(parts) == 1:
+                    raise CookError(f"{lib}/{stem}: .ir and .ir.sig must come together")
+                if parts:
+                    groups.append((kind, f"{stem}.{kind}", [lib / p for p in parts], parts))
+    if not groups:
+        raise CookError("no modules found")
+    if len(versions) != 1:
+        raise CookError(f"mixed toolchains: {[(v, str(p)) for v, p in versions.items()]}")
+    return groups, next(iter(versions))
+
+
+def describe(root: Path, relative: str) -> dict:
+    path = root / relative
+    with path.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    return {"path": relative, "bytes": path.stat().st_size, "sha256": digest}
+
+
+def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = None,
+         only: list[str] | None = None, jobs: int = 4) -> dict:
+    if out.exists():
+        raise CookError(f"{out} already exists")
+    groups, (version, githash) = discover(libs, only or [])
+    staging = out.with_name(out.name + ".partial")
+    staging.mkdir(parents=True)  # fails if another cook is using it
+    try:
+        lines = []
+        for kind, name, inputs, outputs in groups:
+            pairs = (str(p) for i, o in zip(inputs, outputs) for p in (i, staging / "lib/lean" / o))
+            lines.append("\t".join((kind, name, *pairs)) + "\n")
+        command = [str(relocator), str(jobs), str(staging / "slots.txt")]
+        if previous:
+            command.append(str(previous / "slots.txt"))
+        run = subprocess.run(command, input="".join(lines).encode(), capture_output=True)
+        if run.returncode != 0:
+            raise CookError(f"relocator failed: {run.stderr.decode(errors='replace').strip()}")
+        names = sorted(["slots.txt"] + [f"lib/lean/{o}" for g in groups for o in g[3]])
+        with ThreadPoolExecutor(jobs) as pool:
+            files = list(pool.map(lambda name: describe(staging, name), names))
+        manifest = {
+            "schema": "pmev-base-pack-v1",
+            "lean_version": version,
+            "lean_githash": githash,
+            "files": files,
+        }
+        text = json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+        (staging / "manifest.json").write_bytes(text.encode())
+        staging.rename(out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return manifest
+
+
+def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 19,
+         raw_limit: int = 256 << 20, jobs: int = 4) -> Path:
+    """Pack and sign the files of an earlier cook() into cooked/packs."""
+    lib = cooked / "lib/lean"
+    groups, (version, _) = discover([lib], [])
+    modules: dict[str, list[str]] = {}
+    for _, name, inputs, _ in groups:
+        stem = name.rpartition(".")[0]
+        if "." in stem:
+            raise CookError(f"module path {stem!r} contains a dot and has no unambiguous name")
+        modules.setdefault(stem.replace("/", "."), []).extend(map(str, inputs))
+    lines = ["\t".join((name, *files)) + "\n" for name, files in modules.items()]
+    out, staging = cooked / "packs", cooked / "packs.partial"
+    if out.exists():
+        raise CookError(f"{out} already exists")
+    staging.mkdir()
+    try:
+        command = [str(packer), "build", str(staging), f"base-e{epoch}", f"leanprover/lean4:v{version}",
+                   str(epoch), str(level), str(raw_limit), str(jobs), *map(str, keys)]
+        run = subprocess.run(command, input="".join(lines).encode(), capture_output=True)
+        if run.returncode != 0:
+            raise CookError(f"packer failed: {run.stderr.decode(errors='replace').strip()}")
+        staging.rename(out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--lib", type=Path, action="append", required=True,
+                        help="library root such as .../lib/lean; repeatable")
+    parser.add_argument("--out", type=Path, required=True, help="new directory to create")
+    parser.add_argument("--relocator", type=Path, required=True, help="pmev-relocate executable")
+    parser.add_argument("--previous", type=Path, help="earlier output whose addresses are kept")
+    parser.add_argument("--only", action="append", help="top-level module name to include; repeatable")
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--packer", type=Path, help="pmev-pack executable; also build signed packs")
+    parser.add_argument("--key", type=Path, action="append", default=[], help="Ed25519 seed file; repeatable")
+    parser.add_argument("--epoch", type=int, help="snapshot number written into the packs")
+    parser.add_argument("--level", type=int, default=19, help="zstd level")
+    args = parser.parse_args()
+    if args.packer and (not args.key or args.epoch is None or args.epoch < 0):
+        parser.error("--packer needs --key and a nonnegative --epoch")
+    try:
+        jobs = max(1, args.jobs)
+        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs)
+        if args.packer:
+            pack(args.out, args.packer, args.key, args.epoch, args.level, jobs=jobs)
+    except (CookError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    total = sum(f["bytes"] for f in manifest["files"])
+    print(f"{args.out}: {len(manifest['files'])} files, {total} bytes, Lean {manifest['lean_version']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

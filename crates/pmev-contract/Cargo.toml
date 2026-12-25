@@ -9,3 +9,17 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+blake3 = "1"
+xorf = { version = "0.13", default-features = false, features = ["binary-fuse"] }
+hex = "0.4"
+
+[dev-dependencies]
+pmev-arbiter.workspace = true
+hmac = "0.12"
+tempfile = "3"
+
+# See decision D2: the signer lives in pmev-arbiter, the test in the root directory.
+[[test]]
+name = "compat_pm_host_e2e"
+path = "../../tests/compat_pm_host_e2e.rs"

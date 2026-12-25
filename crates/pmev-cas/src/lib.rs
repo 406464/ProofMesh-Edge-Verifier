@@ -1,1 +1,12 @@
 #![forbid(unsafe_code)]
+
+pub mod bao_verify;
+pub mod fetch_policy;
+pub mod local_store;
+#[cfg(feature = "p2p")]
+pub mod p2p_swarm;
+pub mod packfile;
+pub mod r2_fetcher;
+pub mod relocator;
+
+pub use blake3::Hash;
