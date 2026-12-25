@@ -1,0 +1,53 @@
+{
+  "lean4-mathlib-v4.36.0": {
+    "lean": "/opt/pmev/toolchains/lean-4.36.0",
+    "native": {
+      "bin/lean": "0000000000000000000000000000000000000000000000000000000000000000",
+      "lib/libleanshared.so": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "exporter": {
+      "program": "/opt/pmev/kproof-export/kproof-export",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "library": [
+      {
+        "dir": "/opt/pmev/toolchains/lean-4.36.0/lib/lean",
+        "manifests": [
+          {
+            "file": "/opt/pmev/manifests/lean-stdlib-0000.ltoc",
+            "pack_id": "lean-stdlib-0000",
+            "bao_root": "0000000000000000000000000000000000000000000000000000000000000000",
+            "size": 1048576
+          }
+        ]
+      },
+      {
+        "dir": "/opt/pmev/libraries/mathlib4/lib/lean",
+        "manifests": [
+          {
+            "file": "/opt/pmev/manifests/mathlib-0000.ltoc",
+            "pack_id": "mathlib-0000",
+            "bao_root": "0000000000000000000000000000000000000000000000000000000000000000",
+            "size": 1048576
+          }
+        ]
+      }
+    ],
+    "replay": {
+      "program": "/opt/pmev/bin/kproof-replay",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "preload": [
+      "Mathlib"
+    ],
+    "resources": {
+      "workers": 1,
+      "kernel_threads": 4,
+      "kernel_memory_mb": 12288,
+      "compiler_memory_mb": 4096,
+      "startup_secs": 300,
+      "check_secs": 300,
+      "proofs_per_process": 50
+    }
+  }
+}

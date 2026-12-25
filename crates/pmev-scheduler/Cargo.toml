@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 pmev-contract.workspace = true
-pmev-store.workspace = true
 pmev-cas.workspace = true
 blake3 = "1"
 xorf = { version = "0.13", default-features = false, features = ["binary-fuse"] }
