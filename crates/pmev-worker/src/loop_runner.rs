@@ -260,6 +260,10 @@ pub trait JobEngine: Sync {
     fn capabilities(&self) -> BTreeSet<String>;
     /// 已装好并在沙箱里跑通过的工具链，中心只派用得上它们的任务。
     fn toolchains(&self) -> BTreeSet<String>;
+    /// 当前 P2P 状态。默认未开启（D37）。
+    fn p2p_status(&self) -> P2pStatus {
+        crate::p2p::disabled_p2p_status()
+    }
     /// 当前持有的包签名信任根版本号（若未配置则为 `None`）。
     fn trust_root_version(&self) -> Option<u64> {
         None
@@ -474,14 +478,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 worker_id: self.client.worker_id().to_owned(),
                 free_ram_mb: self.free_memory_mb(),
                 sandbox_slots_free: self.free_slots(),
-                // P2P 尚未接入：如实上报不提供上传。
-                p2p: P2pStatus {
-                    iroh_node_id: None,
-                    listen_port: None,
-                    nat_type: NatType::Symmetric,
-                    uplink_kbps: 0,
-                    upload_limit_kbps: 0,
-                },
+                p2p: self.engine.p2p_status(),
                 cache: cache.next(self.engine.store()),
                 profile: send_profile.then(|| self.profile.clone()),
                 custody_response: custody.clone(),
@@ -638,6 +635,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             return;
         };
         let usage = self.engine.store().map(LocalStore::usage);
+        let p2p = self.engine.p2p_status();
         let status = serde_json::json!({
             "worker_id": self.client.worker_id(),
             "updated_at_ms": system_now_ms(),
@@ -645,6 +643,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             "running_jobs": lock(&self.running).jobs,
             "slots": self.settings.slots,
             "capabilities": self.engine.capabilities(),
+            "p2p_enabled": p2p.iroh_node_id.is_some(),
+            "p2p_upload_limit_kbps": p2p.upload_limit_kbps,
             "trust_root_version": self.engine.trust_root_version(),
             "min_trust_root_version": reply.min_trust_root_version,
             "trust_root_outdated": self.trust_root_outdated.load(Ordering::SeqCst),

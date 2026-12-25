@@ -31,6 +31,7 @@ use crate::config::{ConfigError, PackTrustRoot};
 use crate::host::{base_environment, usable_swap, SandboxRunner, MEASURES_PRESSURE};
 use crate::log;
 use crate::loop_runner::{infra_fault, JobControl, JobEngine, Submission};
+use crate::p2p::WorkerP2p;
 use crate::verdict::{classify, rejected, stopped_by_limits, Expectation, Redactor, Verdict};
 
 /// 正式档能力，只有接入导出器后才声明。
@@ -246,6 +247,7 @@ pub struct LeanEngine {
     home: Option<PathBuf>,
     sandbox: Box<dyn SandboxRunner>,
     exporter: Option<Box<dyn KproofExporter>>,
+    p2p: WorkerP2p,
     /// 本机从源码编译过的模块：键为模块名和公开 olean 的哈希，值为整组产物。
     builds: Mutex<HashMap<(String, Hash), BuiltFiles>>,
 }
@@ -292,7 +294,35 @@ impl LeanEngine {
             home: config.home,
             sandbox,
             exporter: None,
+            p2p: WorkerP2p::disabled(),
             builds: Mutex::default(),
+        })
+    }
+
+    /// 接入已启动的 P2P 节点；若已配置信任根，立即在后台刷新可分享列表。
+    pub fn enable_p2p(&mut self, p2p: WorkerP2p) {
+        if let Some(trust) = self.trust_store_snapshot() {
+            p2p.refresh_shared(trust);
+        }
+        self.p2p = p2p;
+    }
+
+    /// 停止 P2P 节点并中止进行中的上传。
+    pub fn shutdown_p2p(&self) {
+        self.p2p.shutdown();
+    }
+
+    #[cfg(all(test, feature = "p2p"))]
+    pub(crate) fn wait_p2p_refresh_idle(&self) {
+        self.p2p.wait_refresh_idle();
+    }
+
+    fn trust_store_snapshot(&self) -> Option<TrustStore> {
+        self.trust_snapshot.as_ref().map(|snapshot| {
+            snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         })
     }
 
@@ -389,16 +419,16 @@ impl LeanEngine {
             return Ok(Vec::new());
         }
         let trust = self
-            .trust_snapshot
-            .as_ref()
-            .ok_or(FetchFailure::NoTrustRoot)?
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
+            .trust_store_snapshot()
+            .ok_or(FetchFailure::NoTrustRoot)?;
+        let base_fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
         let store = &self.store;
         let mut files: Vec<ResolvedFile> = Vec::new();
         for (pack, names) in wanted.into_values() {
+            let fetcher = match self.p2p.source_for(pack) {
+                Some(source) => base_fetcher.with_source(source),
+                None => base_fetcher.clone(),
+            };
             let all;
             let names: Vec<&str> = match &names {
                 Some(names) => names.iter().copied().collect(),
@@ -409,6 +439,9 @@ impl LeanEngine {
             };
             for module in fetcher.install_pack(pack, toolchain, &names, &trust, store)? {
                 files.extend(module.files);
+            }
+            if self.p2p.is_enabled() {
+                self.p2p.refresh_shared(trust.clone());
             }
         }
         // 两个包给出同一路径而内容不同时，无法判断该信哪个。
@@ -779,6 +812,10 @@ impl JobEngine for LeanEngine {
         self.toolchains.keys().cloned().collect()
     }
 
+    fn p2p_status(&self) -> P2pStatus {
+        self.p2p.status()
+    }
+
     fn trust_root_version(&self) -> Option<u64> {
         self.trust_snapshot.as_ref().map(|snapshot| {
             snapshot
@@ -825,10 +862,11 @@ impl JobEngine for LeanEngine {
             let before = guard.version();
             let result = fetcher.rotate_ledger(base_url, min_version, &mut guard);
             if guard.version() > before {
+                let updated = guard.store().clone();
                 if let Some(snapshot) = &self.trust_snapshot {
-                    *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
-                        guard.store().clone();
+                    *snapshot.lock().unwrap_or_else(PoisonError::into_inner) = updated.clone();
                 }
+                self.p2p.refresh_shared(updated);
             }
             match result {
                 Ok(version) if version >= min_version => return Ok(version),

@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use pmev_contract::edge_v2::MAX_CLAIM_TOOLCHAINS;
+use pmev_contract::edge_v2::{NatType, MAX_CLAIM_TOOLCHAINS};
 use pmev_contract::pm_v1::{is_valid_identifier, is_valid_lean_toolchain};
 use serde::Deserialize;
 use url::{Host, Url};
@@ -275,6 +276,45 @@ pub struct KproofExport {
     pub lean_version: String,
 }
 
+/// 机主主动开启的 P2P 依赖分发配置（D37）。
+///
+/// 默认关闭（`enabled: false`），中心不能远程开启。开启后，本机与其他同样开启的
+/// 成员节点直连互传，对方会看到本机的公网 IP。`Debug` 隐藏绑定的 IP 地址。
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct P2pConfig {
+    /// 默认关闭（D37 §1）。
+    pub enabled: bool,
+    /// 可选的 UDP 监听地址，例如 `"0.0.0.0:41234"` 或 `"[::]:41234"`。
+    pub bind: Option<String>,
+    /// 本机 NAT 类型；缺省视为 `Symmetric`（只下载不上传）。
+    pub nat_type: Option<NatType>,
+    /// 实测物理上行带宽（kbps），0 表示未知（只下载不上传）。
+    pub uplink_kbps: u32,
+    /// 自设上传速率上限（字节/秒），内部封顶 2 MB/s，0 表示只下载。
+    pub max_upload_bytes_per_sec: Option<u64>,
+}
+
+impl P2pConfig {
+    /// 解析已通过配置校验的 UDP 监听地址。
+    #[cfg(any(test, feature = "p2p"))]
+    pub fn parsed_bind(&self) -> Option<SocketAddr> {
+        self.bind.as_deref().and_then(|raw| raw.parse().ok())
+    }
+}
+
+impl fmt::Debug for P2pConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("P2pConfig")
+            .field("enabled", &self.enabled)
+            .field("bind_configured", &self.bind.is_some())
+            .field("nat_type", &self.nat_type)
+            .field("uplink_kbps", &self.uplink_kbps)
+            .field("max_upload_bytes_per_sec", &self.max_upload_bytes_per_sec)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -305,6 +345,8 @@ pub struct Config {
     pub disk_reserve_gb: u32,
     #[serde(default, rename = "yield")]
     pub yield_policy: YieldPolicy,
+    #[serde(default)]
+    pub p2p: P2pConfig,
     #[serde(default)]
     pub mmap_lock: MmapLockMode,
     #[serde(default)]
@@ -405,6 +447,13 @@ impl Config {
             "trust_root_base_url must be an https (or loopback http) URL without credentials, query, fragment or control characters",
         )?;
         require(
+            self.p2p
+                .bind
+                .as_deref()
+                .is_none_or(|addr| addr.parse::<SocketAddr>().is_ok()),
+            "p2p.bind must be a valid socket address such as 0.0.0.0:41234",
+        )?;
+        require(
             self.kproof_export.as_ref().is_none_or(|export| {
                 export.program.is_absolute()
                     && export.sha256.len() == 64
@@ -461,8 +510,51 @@ mod tests {
         assert!(config.yield_policy.when_active && config.yield_policy.pause_on_battery);
         assert!(config.max_memory_mb.is_none() && config.update_feed_url.is_none());
         assert_eq!(config.mmap_lock, MmapLockMode::Auto);
+        assert!(!config.p2p.enabled);
+        assert!(config.p2p.bind.is_none());
+        assert!(config.p2p.nat_type.is_none());
+        assert_eq!(config.p2p.uplink_kbps, 0);
+        assert!(config.p2p.max_upload_bytes_per_sec.is_none());
         let on = parse(r#","mmap_lock":"on""#).unwrap();
         assert_eq!(on.mmap_lock, MmapLockMode::On);
+    }
+
+    #[test]
+    fn p2p_config_validates_bind_and_redacts_ip_in_debug() {
+        let cfg = parse(
+            r#","p2p":{"enabled":true,"bind":"93.184.216.34:41234","nat_type":"public_v4","uplink_kbps":100000,"max_upload_bytes_per_sec":1500000}"#,
+        )
+        .unwrap();
+        assert!(cfg.p2p.enabled);
+        assert_eq!(
+            cfg.p2p.parsed_bind(),
+            Some("93.184.216.34:41234".parse().unwrap())
+        );
+        assert_eq!(cfg.p2p.nat_type, Some(NatType::PublicV4));
+        assert_eq!(cfg.p2p.uplink_kbps, 100_000);
+        assert_eq!(cfg.p2p.max_upload_bytes_per_sec, Some(1_500_000));
+
+        let rendered = format!("{:?}", cfg.p2p);
+        assert!(!rendered.contains("93.184.216.34"), "{rendered}");
+        assert!(!rendered.contains("41234"), "{rendered}");
+        assert!(rendered.contains("bind_configured: true"), "{rendered}");
+
+        // IPv6 bind and download-only config parse cleanly.
+        let v6 = parse(r#","p2p":{"enabled":true,"bind":"[::]:0","max_upload_bytes_per_sec":0}"#)
+            .unwrap();
+        assert_eq!(v6.p2p.parsed_bind(), Some("[::]:0".parse().unwrap()));
+        assert_eq!(v6.p2p.max_upload_bytes_per_sec, Some(0));
+
+        // Invalid bind or unknown fields rejected cleanly.
+        for bad in [
+            r#","p2p":{"enabled":true,"bind":"not-a-socket"}"#,
+            r#","p2p":{"enabled":true,"bind":"0.0.0.0"}"#,
+            r#","p2p":{"enabled":true,"bind":" 0.0.0.0:41234"}"#,
+            r#","p2p":{"enabled":true,"nat_type":"invalid"}"#,
+            r#","p2p":{"enabled":true,"unknown_field":1}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

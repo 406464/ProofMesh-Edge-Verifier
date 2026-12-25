@@ -7,6 +7,7 @@ mod host;
 mod kproof_exporter;
 mod lean_engine;
 mod loop_runner;
+mod p2p;
 mod preload;
 mod self_updater;
 mod verdict;
@@ -193,13 +194,14 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     host::lower_priority();
 
     let store = open_store(dirs, config)?;
+    let p2p = start_p2p(&config.p2p, store.clone());
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
     let mut engine = LeanEngine::new(
         EngineConfig {
             toolchains,
             store,
             jobs_root: jobs_root(dirs),
-            fetcher: HttpFetcher::new(fetch_config(&client)),
+            fetcher: HttpFetcher::new(fetch_config(&client, p2p.keep_packs())),
             trust: match &config.pack_trust_root {
                 Some(root) => {
                     let genesis = lean_engine::trust_root(root).map_err(|e| e.to_string())?;
@@ -220,6 +222,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
         sandbox,
     )
     .map_err(|error| format!("job directory: {error}"))?;
+    engine.enable_p2p(p2p);
     let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
     let export = config.kproof_export.as_ref().or(bundled.as_ref());
     match export {
@@ -284,6 +287,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
             scope.spawn(move || update_loop(updater, runner, every))
         });
         runner.run();
+        engine.shutdown_p2p();
         // 守卫要持有到进程退出，防止换版后旧进程又领到任务。
         if let Some(Ok(Some(activated))) = installed.map(|thread| thread.join()) {
             log!("installed version {}; restarting", activated.version);
@@ -294,11 +298,23 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     Ok(())
 }
 
+/// 按本机配置启动 P2P；启动失败时降级为纯 HTTPS，不影响任务执行（D37 §5）。
+fn start_p2p(config: &config::P2pConfig, store: LocalStore) -> p2p::WorkerP2p {
+    match p2p::WorkerP2p::start(config, store) {
+        Ok(p2p) => p2p,
+        Err(error) => {
+            log!("p2p failed to start ({error}); continuing with HTTPS only");
+            p2p::WorkerP2p::disabled()
+        }
+    }
+}
+
 /// 中心本身是本机明文 HTTP 服务时，才允许从回环地址用 HTTP 取包（此时取包也不走代理）。
-/// 其他地址始终要求 HTTPS，重定向的每一跳也一样。
-fn fetch_config(client: &EdgeClient) -> FetchConfig {
+/// 其他地址始终要求 HTTPS，重定向的每一跳也一样。开启 P2P 时保留已校验整包供分享。
+fn fetch_config(client: &EdgeClient, keep_packs: bool) -> FetchConfig {
     FetchConfig {
         allow_loopback_http: client.is_plain_loopback(),
+        keep_packs,
         ..FetchConfig::default()
     }
 }
@@ -627,11 +643,10 @@ mod tests {
             ("https://edge.example.org", false),
         ] {
             let client = EdgeClient::new(server, &token).unwrap();
-            assert_eq!(
-                fetch_config(&client).allow_loopback_http,
-                expected,
-                "{server}"
-            );
+            let cfg = fetch_config(&client, false);
+            assert_eq!(cfg.allow_loopback_http, expected, "{server}");
+            assert!(!cfg.keep_packs);
+            assert!(fetch_config(&client, true).keep_packs);
         }
     }
 
