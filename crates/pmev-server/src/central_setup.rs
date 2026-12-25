@@ -537,4 +537,28 @@ mod tests {
             assert!(check(value).is_err(), "{resources}");
         }
     }
+
+    #[test]
+    fn deploy_central_example_parses_in_d46_official_only_mode() {
+        let raw = include_str!("../../../deploy/central.json.example");
+        let config: CentralConfig =
+            serde_json::from_str(raw).expect("deploy/central.json.example must parse");
+        assert!(!config.is_empty());
+        for (env_id, env) in &config {
+            assert!(
+                env.sieve.is_none(),
+                "{env_id}: example must omit optional sieve (D46 official-only mode)"
+            );
+            assert_eq!(env.resources.proofs_per_process.get(), 50);
+            for root in &env.library {
+                for manifest in &root.manifests {
+                    Hash::from_hex(&manifest.bao_root)
+                        .expect("example manifest bao_root must be valid 64-hex");
+                }
+            }
+            #[cfg(unix)]
+            env.check()
+                .unwrap_or_else(|why| panic!("{env_id}: example failed check(): {why}"));
+        }
+    }
 }
