@@ -7,5 +7,6 @@ mod durability;
 mod escalation;
 mod fencing;
 mod lifecycle;
+mod modules;
 mod quorum;
 mod reputation;

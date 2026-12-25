@@ -24,7 +24,7 @@ fn crash_child() {
     f.store
         .register_worker(profile("a", pmev_contract::tier::MemoryTier::T1_16G), T0)
         .unwrap();
-    for n in 0.. {
+    for n in 0u64..=u64::MAX {
         let id = format!("r{n}");
         f.enqueue(&id);
         println!("ACK enqueued {id}");

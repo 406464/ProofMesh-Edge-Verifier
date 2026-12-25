@@ -74,7 +74,7 @@ fn kind(theorem: &str) -> String {
     sha(&format!("type of {theorem}"))
 }
 
-/// 诚实的中心对该模块给出的证书。
+/// 诚实的中心对该模块给出的完整闭包证书（决策 D39：assumed 恒为空）。
 fn certificate(plan: &Plan, progress: &Progress, name: &str) -> Certificate {
     let theorems = plan.module(name).unwrap().signatures.iter().map(|s| {
         let theorem = s.split(' ').nth(1).unwrap().to_owned();
@@ -87,12 +87,7 @@ fn certificate(plan: &Plan, progress: &Progress, name: &str) -> Certificate {
         dependencies: progress.order(plan, name).unwrap().dependencies,
         theorems: theorems.collect(),
         axioms: ["propext".into()].into(),
-        assumed: progress
-            .assumptions(plan, name)
-            .unwrap()
-            .into_iter()
-            .map(|(n, t)| (n.to_owned(), t.to_owned()))
-            .collect(),
+        assumed: BTreeMap::new(),
     }
 }
 
@@ -334,7 +329,9 @@ fn the_largest_progress_fits_the_store() {
     }
     let plan = parse(&large).unwrap();
     let progress = sealed(&plan);
-    assert!(progress.awaits_closure());
+    assert!(!progress.awaits_closure());
+    assert_eq!(progress.outcome(&plan), Some(DagOutcome::Complete));
+    assert!(progress.closure_sha256(&plan).is_some());
     let text = progress.to_json();
     // 失败说明最多再占几十 KiB：条数、长度都有上限，也不含需要长转义的控制字符。
     assert!(text.len() > 1_000_000 && text.len() < 2 * 1_024 * 1_024);
@@ -464,7 +461,7 @@ fn modules_wait_for_all_their_dependencies() {
     assert_eq!(names, ["Big.A", "Big.B", "Big.Defs", "Big.Side"]);
 }
 
-/// 伪造上游：换产物、漏报、多报，或给上游命题换一个更强的类型。
+/// 伪造上游与 D39 封口公理收紧：换产物、漏报、多报，或携带任何非空 `assumed`。
 #[test]
 fn forged_dependencies_are_refused() {
     let plan = plan();
@@ -473,13 +470,16 @@ fn forged_dependencies_are_refused() {
         seal(&plan, &mut progress, name);
     }
     progress.start(&plan, "Big.B").unwrap();
-    let good = certificate(&plan, &progress, "Big.B");
-    // 间接上游 Defs 也在内，无关的 Side 不在。
-    assert_eq!(good.dependencies.len(), 2);
+    // 合成器仍可经 assumptions 查询上游已封口定理的类型摘要用于替换与核对。
+    let expected_type = kind("Big.A.main");
     assert_eq!(
-        good.assumed,
-        BTreeMap::from([("Big.A.main".into(), kind("Big.A.main"))])
+        progress.assumptions(&plan, "Big.B"),
+        Some(BTreeMap::from([("Big.A.main", expected_type.as_str())]))
     );
+    let good = certificate(&plan, &progress, "Big.B");
+    // 间接上游 Defs 也在内，无关的 Side 不在；按 D39 assumed 必须为空。
+    assert_eq!(good.dependencies.len(), 2);
+    assert!(good.assumed.is_empty());
 
     use ProgressError as E;
     type Change = fn(&mut Certificate);
@@ -502,6 +502,13 @@ fn forged_dependencies_are_refused() {
                     .insert("Big.Side".into(), sha("artifact of Big.Side"));
             },
             E::DependencyMismatch,
+        ),
+        // D39：即使名字和类型都与上游已封口定理完全一致，非空 assumed 也一律拒绝。
+        (
+            |c| {
+                c.assumed.insert("Big.A.main".into(), kind("Big.A.main"));
+            },
+            E::UnexpectedAxiom,
         ),
         // 名字对，类型不对。
         (
@@ -599,12 +606,27 @@ fn sealing_needs_a_started_module() {
     );
 }
 
-/// 各层都封口了也不算完成，还要一次完整的闭包复核。
+/// 构造一份 D30 遗留格式的快照：全部模块已封口但 `closure` 仍为 `pending`。
+fn legacy_pending_closure(plan: &Plan) -> Progress {
+    let complete = sealed(plan);
+    let mut value: serde_json::Value = serde_json::from_str(&complete.to_json()).unwrap();
+    value["closure"] = serde_json::json!("pending");
+    Progress::from_json(plan, &value.to_string()).unwrap()
+}
+
+/// D39：根模块自身以完整闭包证书封口时即直接闭环，无需第二轮内核复核；
+/// 同时继续拒绝伪造证书，并兼容遗留 `closure = pending` 快照。
 #[test]
 fn completion_needs_the_closure_review() {
     let plan = plan();
     let mut early = Progress::new(&plan);
+    for name in ["Big.Defs", "Big.Side", "Big.A", "Big.B"] {
+        seal(&plan, &mut early, name);
+    }
+    // 根模块尚未封口：整体仍未完成，不能提前 close。
     assert!(!early.awaits_closure());
+    assert_eq!(early.outcome(&plan), None);
+    assert_eq!(early.closure_sha256(&plan), None);
     assert_eq!(
         early.close(&plan, &closure(&plan)),
         Err(ProgressError::NotReady)
@@ -614,9 +636,63 @@ fn completion_needs_the_closure_review() {
         Err(ProgressError::NotReady)
     );
 
-    let mut progress = sealed(&plan);
+    // 根模块携带非空 assumed 时不得封口，也不得闭环。
+    early.start(&plan, "Big.Root").unwrap();
+    let root_cert = certificate(&plan, &early, "Big.Root");
+    let mut bad_root = root_cert.clone();
+    bad_root
+        .assumed
+        .insert("Big.B.main".into(), kind("Big.B.main"));
+    assert_eq!(
+        early.seal(&plan, &bad_root),
+        Err(ProgressError::UnexpectedAxiom)
+    );
+    assert_eq!(early.outcome(&plan), None);
+    assert_eq!(early.closure_sha256(&plan), None);
+
+    // 根模块以合法完整闭包证书（assumed 为空、仅标准内核公理）封口后，直接达成 Complete。
+    early.seal(&plan, &root_cert).unwrap();
+    early.seal(&plan, &root_cert).unwrap();
+    assert_eq!(early.outcome(&plan), Some(DagOutcome::Complete));
+    assert!(!early.awaits_closure());
+    assert_eq!(
+        early.closure_sha256(&plan),
+        Some(root_cert.artifact_sha256.as_str())
+    );
+    assert_eq!(
+        early.fail_closure(FailureClass::ResourceLimit),
+        Err(ProgressError::Conflict)
+    );
+
+    // `ClosureCertificate::from_root` 与 `close_from_root` 直接复用根证书且校验不变量。
+    let derived = ClosureCertificate::from_root(&plan, &root_cert).unwrap();
+    assert_eq!(derived.manifest_sha256, plan.manifest_sha256());
+    assert_eq!(derived.definitions, closure(&plan).definitions);
+    assert_eq!(derived.theorems, root_cert.theorems);
+    early.close(&plan, &derived).unwrap();
+    early.close_from_root(&plan, &root_cert).unwrap();
+    assert_eq!(
+        ClosureCertificate::from_root(&plan, &bad_root),
+        Err(ProgressError::UnexpectedAxiom)
+    );
+    let mut wrong_artifact = root_cert.clone();
+    wrong_artifact.artifact_sha256 = sha("other-root-closure");
+    assert_eq!(
+        early.close_from_root(&plan, &wrong_artifact),
+        Err(ProgressError::Conflict)
+    );
+    let mut non_root_cert = root_cert.clone();
+    non_root_cert.module_name = "Big.B".into();
+    assert_eq!(
+        ClosureCertificate::from_root(&plan, &non_root_cert),
+        Err(ProgressError::InvalidCertificate)
+    );
+
+    // 遗留 `closure = pending` 快照仍必须逐项校验闭包证书后才可关闭。
+    let mut progress = legacy_pending_closure(&plan);
     assert!(progress.awaits_closure());
     assert_eq!(progress.outcome(&plan), None);
+    assert_eq!(progress.closure_sha256(&plan), None);
     use ProgressError as E;
     type Change = fn(&mut ClosureCertificate);
     let cases: &[(Change, E)] = &[
@@ -654,6 +730,8 @@ fn completion_needs_the_closure_review() {
         change(&mut bad);
         assert_eq!(progress.close(&plan, &bad), Err(*expected), "case {i}");
         assert_eq!(progress.outcome(&plan), None, "case {i}");
+        // 即使在已通过根封口自动闭环的进度上，伪造的闭包证书同样被拒。
+        assert_eq!(early.close(&plan, &bad), Err(*expected), "early case {i}");
     }
 
     let mut limited = progress.clone();
@@ -676,6 +754,15 @@ fn completion_needs_the_closure_review() {
     assert_eq!(
         contradicted.outcome(&plan),
         fault(FailureClass::Environment)
+    );
+
+    // 遗留快照可经 `close_from_root` 直接用根证书关闭。
+    let mut via_root = progress.clone();
+    via_root.close_from_root(&plan, &root_cert).unwrap();
+    assert_eq!(via_root.outcome(&plan), Some(DagOutcome::Complete));
+    assert_eq!(
+        via_root.closure_sha256(&plan),
+        Some(root_cert.artifact_sha256.as_str())
     );
 
     progress.close(&plan, &closure(&plan)).unwrap();
@@ -788,16 +875,38 @@ fn an_expired_dag_waits_for_nothing_but_keeps_what_was_decided() {
         .fail(&plan, "Big.A", FailureClass::ProofRejected, "")
         .unwrap();
     let mut complete = sealed(&plan);
-    let mut unreviewed = complete.clone();
-    complete.close(&plan, &closure(&plan)).unwrap();
     for progress in [&mut rejected, &mut complete] {
         let before = progress.clone();
         progress.expire(&plan);
         assert_eq!(*progress, before);
     }
+
+    // 根模块正在执行时到期，晚到的根封口也不能把超时改写为 Complete。
+    let mut racing = Progress::new(&plan);
+    for name in ["Big.Defs", "Big.Side", "Big.A", "Big.B"] {
+        seal(&plan, &mut racing, name);
+    }
+    racing.start(&plan, "Big.Root").unwrap();
+    let root_cert = certificate(&plan, &racing, "Big.Root");
+    racing.expire(&plan);
+    assert_eq!(racing.outcome(&plan), timeout);
+    racing.seal(&plan, &root_cert).unwrap();
+    assert_eq!(racing.outcome(&plan), timeout);
+    assert_eq!(racing.closure_sha256(&plan), None);
+    assert!(!racing.awaits_closure());
+    assert_eq!(
+        racing.close(&plan, &closure(&plan)),
+        Err(ProgressError::Conflict)
+    );
+
+    let mut unreviewed = legacy_pending_closure(&plan);
     unreviewed.expire(&plan);
     assert_eq!(unreviewed.outcome(&plan), timeout);
     assert!(!unreviewed.awaits_closure());
+    assert_eq!(
+        unreviewed.close(&plan, &closure(&plan)),
+        Err(ProgressError::Conflict)
+    );
 }
 
 #[test]
@@ -814,7 +923,11 @@ fn central_attempts_are_limited_across_restarts() {
         progress = Progress::from_json(&plan, &progress.to_json()).unwrap();
     }
     assert_eq!(progress.begin_closure(), Err(ProgressError::NotReady));
-    let mut progress = sealed(&plan);
+    // 按 D39 封口根模块后已闭环，无需单独的闭包计次。
+    let mut complete = sealed(&plan);
+    assert_eq!(complete.begin_closure(), Err(ProgressError::NotReady));
+    // 遗留未闭环快照仍保留闭包计次上限。
+    let mut progress = legacy_pending_closure(&plan);
     for more in [true, true, true, false] {
         assert_eq!(progress.begin_closure(), Ok(more));
         progress = Progress::from_json(&plan, &progress.to_json()).unwrap();
@@ -868,8 +981,12 @@ fn progress_survives_a_restart_at_every_step() {
         seal(&plan, &mut progress, name);
         progress = reload(&progress);
     }
-    progress.close(&plan, &closure(&plan)).unwrap();
-    assert_eq!(reload(&progress).outcome(&plan), Some(DagOutcome::Complete));
+    let reloaded = reload(&progress);
+    assert_eq!(reloaded.outcome(&plan), Some(DagOutcome::Complete));
+    assert_eq!(
+        reloaded.closure_sha256(&plan),
+        Some(sha("artifact of Big.Root").as_str())
+    );
 }
 
 #[test]
@@ -1064,15 +1181,17 @@ fn random_graphs_agree_with_a_naive_model() {
             }
             progress = Progress::from_json(&plan, &progress.to_json()).unwrap();
         }
-        assert_eq!(progress.awaits_closure(), done.len() == n);
+        assert!(!progress.awaits_closure());
         if done.len() == n {
-            assert_eq!(progress.outcome(&plan), None);
+            assert_eq!(progress.outcome(&plan), Some(DagOutcome::Complete));
+            assert!(progress.closure_sha256(&plan).is_some());
             complete += 1;
         } else {
             assert!(matches!(
                 progress.outcome(&plan),
                 Some(DagOutcome::Fault { .. })
             ));
+            assert_eq!(progress.closure_sha256(&plan), None);
             failed += 1;
         }
     }

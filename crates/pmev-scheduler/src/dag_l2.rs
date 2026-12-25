@@ -1,15 +1,15 @@
 //! 模块依赖图任务 `lean4:dag-l2` 的纯逻辑：清单校验、拓扑序、就绪推进与失败传播。
 //!
-//! 设计与信任论证见 `docs/DAG_L2.md`。要点：
+//! 设计与信任论证见 `docs/DAG_L2.md` 及决策 D30、D39。要点：
 //!
 //! - 边缘节点编译出的 `.olean` 不会交给下游。下游只导入中心生成的封口模块，其中只有
 //!   冻结的命题；定义模块只由中心从冻结源码编译。
-//! - 封口命题在下游眼里等同公理。[`Certificate`] 必须写明实际装载的每个上游产物，以及
-//!   用到的每个封口命题的名称和完整类型，逐个与上游的封口记录比对（决策 D30）。
-//! - 全部封口还不够：[`DagOutcome::Complete`] 要等 [`ClosureCertificate`]，即把各模块的
-//!   原证明合成闭包后再做的一次双内核复核，最终公理只许三个标准公理。
+//! - 按决策 D39，每个模块终审时由合成器把封口公理换成上游真实证明，对“该模块加全部上游”
+//!   的完整闭包执行题面锁和双内核复核。因此 [`Certificate::assumed`] 必须恒为空，
+//!   允许的公理只有三个标准内核公理。
+//! - 根模块的终审就是整棵树的完整闭包复核：封口根模块时直接闭环，不再另跑一遍内核。
 //!
-//! 本模块不做 I/O，也不判断证书真伪：两种证书都只能由中心终审的结果构造，
+//! 本模块不做 I/O，也不判断证书真伪：证书只能由中心终审的结果构造，
 //! 边缘上报的任何内容都不得直接填进来。
 
 use pmev_contract::{
@@ -573,23 +573,26 @@ impl fmt::Display for ProgressError {
 
 impl std::error::Error for ProgressError {}
 
-/// 中心对一个模块的终审结论。
+/// 中心对一个模块的终审结论（决策 D39：完整闭包双内核复核）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
     pub module_name: String,
-    /// 中心生成、供下游导入的产物。
+    /// 中心生成、供下游导入的产物摘要；对根模块而言即完整闭包 `.kproof` 的 SHA-256。
     pub artifact_sha256: String,
     /// 复核时实际装载的清单内产物，含间接上游。
     pub dependencies: BTreeMap<String, String>,
     /// 清单声明的每个定理及其完整类型的摘要，取自内核检查过的环境。
     pub theorems: BTreeMap<String, String>,
-    /// 用到的内核公理。
+    /// 用到的内核公理（只允许三个标准内核公理）。
     pub axioms: BTreeSet<String>,
-    /// 用到的其余公理及其完整类型的摘要。只能是上游的封口命题。
+    /// 按决策 D39 必须恒为空；非空一律以 `UnexpectedAxiom` 拒绝。
     pub assumed: BTreeMap<String, String>,
 }
 
-/// 中心把全部模块的原证明合成闭包后，双内核完整复核的结论。
+/// 中心对整棵树完整闭包双内核复核的结论。
+///
+/// 按决策 D39，根模块的终审证书本身即覆盖完整闭包，可经 [`ClosureCertificate::from_root`]
+/// 构造而无需第二轮内核复核；[`Progress::seal`] 在封口根模块时亦会直接完成闭环。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClosureCertificate {
     pub manifest_sha256: String,
@@ -599,6 +602,50 @@ pub struct ClosureCertificate {
     pub theorems: BTreeMap<String, String>,
     /// 闭包中剩下的全部公理。
     pub axioms: BTreeSet<String>,
+}
+
+impl ClosureCertificate {
+    /// 从根模块的完整闭包 [`Certificate`] 派生 [`ClosureCertificate`]（决策 D39），
+    /// 避免在根模块终审之后再跑第二轮内核。
+    pub fn from_root(plan: &Plan, certificate: &Certificate) -> Result<Self, ProgressError> {
+        let i = Progress::find(plan, &certificate.module_name)?;
+        if i != plan.root {
+            return Err(ProgressError::InvalidCertificate);
+        }
+        if !is_valid_sha256_hex(&certificate.artifact_sha256)
+            || !certificate
+                .theorems
+                .values()
+                .all(|t| is_valid_sha256_hex(t))
+        {
+            return Err(ProgressError::InvalidCertificate);
+        }
+        if !states(plan.root(), &certificate.theorems) {
+            return Err(ProgressError::TheoremMismatch);
+        }
+        if !only_kernel(&certificate.axioms) || !certificate.assumed.is_empty() {
+            return Err(ProgressError::UnexpectedAxiom);
+        }
+        let mut definitions = BTreeMap::new();
+        for module in plan.modules() {
+            if module.role != Role::Definitions {
+                continue;
+            }
+            let Some(digest) = certificate.dependencies.get(&module.module_name) else {
+                return Err(ProgressError::DependencyMismatch);
+            };
+            if !is_valid_sha256_hex(digest) {
+                return Err(ProgressError::InvalidCertificate);
+            }
+            definitions.insert(module.module_name.clone(), digest.clone());
+        }
+        Ok(Self {
+            manifest_sha256: plan.sha256.clone(),
+            definitions,
+            theorems: certificate.theorems.clone(),
+            axioms: certificate.axioms.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,8 +835,10 @@ impl Progress {
         })
     }
 
-    /// 复核 `name` 时除三个内核公理外可接受的全部名字，及各自的完整类型摘要：
-    /// 直接与间接上游的封口命题。上游还没有全部封口时为 `None`。
+    /// 供合成器核对的上游封口命题及其完整类型摘要（决策 D39 第 2 条）。
+    ///
+    /// 这些命题在合成完整闭包时必须被替换为上游真实证明，不得残留在
+    /// [`Certificate::assumed`] 中。上游还没有全部封口时为 `None`。
     pub fn assumptions<'a>(
         &'a self,
         plan: &Plan,
@@ -853,7 +902,11 @@ impl Progress {
         self.expired |= self.outcome(plan).is_none();
     }
 
-    /// 记下中心的终审通过。同一结论可重复提交。
+    /// 记下中心的终审通过（决策 D39）。同一结论可重复提交。
+    ///
+    /// 按 D39，[`Certificate::assumed`] 必须为空，且允许的公理只有三个标准内核公理。
+    /// 当被封口的是根模块且整体尚未到期时，根模块本身的完整闭包终审即直接关闭整体，
+    /// 无需第二轮内核复核。
     pub fn seal(&mut self, plan: &Plan, certificate: &Certificate) -> Result<(), ProgressError> {
         let i = Self::find(plan, &certificate.module_name)?;
         if !is_valid_sha256_hex(&certificate.artifact_sha256)
@@ -878,22 +931,22 @@ impl Progress {
             }
             State::Sealed { .. } | State::Building => {}
         }
+        if i == plan.root && matches!(self.closure, Closure::Failed(_)) {
+            return Err(ProgressError::Conflict);
+        }
         if certificate.dependencies != self.artifacts(plan, i) {
             return Err(ProgressError::DependencyMismatch);
         }
-        let known = self
-            .assumptions(plan, &certificate.module_name)
-            .ok_or(ProgressError::NotReady)?;
-        let sealed = |(name, kind): (&String, &String)| {
-            known.get(name.as_str()).copied() == Some(kind.as_str())
-        };
-        if !only_kernel(&certificate.axioms) || !certificate.assumed.iter().all(sealed) {
+        if !only_kernel(&certificate.axioms) || !certificate.assumed.is_empty() {
             return Err(ProgressError::UnexpectedAxiom);
         }
         self.modules[i] = State::Sealed {
             artifact: certificate.artifact_sha256.clone(),
             theorems: certificate.theorems.clone(),
         };
+        if i == plan.root && !self.expired && self.all_sealed() {
+            self.closure = Closure::Reviewed;
+        }
         Ok(())
     }
 
@@ -927,12 +980,24 @@ impl Progress {
         self.details.get(plan.index.get(name)?).map(String::as_str)
     }
 
-    /// 只差闭包复核。
+    /// 只差闭包复核。按 D39 封口根模块后会直接完成闭环，这里仅在读回旧版未闭环快照时为真。
     pub fn awaits_closure(&self) -> bool {
         self.closure == Closure::Pending && self.all_sealed() && !self.expired
     }
 
-    /// 记下闭包复核通过。同一结论可重复提交。
+    /// 整体已达成 [`DagOutcome::Complete`] 时，返回根模块完整闭包证书的 SHA-256，
+    /// 供 `Store::complete_dag_passed` 落盘。
+    pub fn closure_sha256(&self, plan: &Plan) -> Option<&str> {
+        if self.outcome(plan) != Some(DagOutcome::Complete) {
+            return None;
+        }
+        match &self.modules[plan.root] {
+            State::Sealed { artifact, .. } => Some(artifact.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 记下闭包复核通过。同一结论可重复提交（包括在根模块已按 D39 自动闭环之后）。
     pub fn close(
         &mut self,
         plan: &Plan,
@@ -941,7 +1006,9 @@ impl Progress {
         if !self.all_sealed() {
             return Err(ProgressError::NotReady);
         }
-        if matches!(self.closure, Closure::Failed(_)) {
+        if matches!(self.closure, Closure::Failed(_))
+            || (self.expired && self.closure == Closure::Pending)
+        {
             return Err(ProgressError::Conflict);
         }
         let mut definitions = self.artifacts(plan, plan.root);
@@ -961,6 +1028,26 @@ impl Progress {
         }
         self.closure = Closure::Reviewed;
         Ok(())
+    }
+
+    /// 按决策 D39 直接以根模块的完整闭包 [`Certificate`] 核验并闭环，无需第二轮内核复核。
+    pub fn close_from_root(
+        &mut self,
+        plan: &Plan,
+        certificate: &Certificate,
+    ) -> Result<(), ProgressError> {
+        let closure = ClosureCertificate::from_root(plan, certificate)?;
+        if !self.all_sealed() {
+            return Err(ProgressError::NotReady);
+        }
+        if certificate.dependencies != self.artifacts(plan, plan.root) {
+            return Err(ProgressError::DependencyMismatch);
+        }
+        match &self.modules[plan.root] {
+            State::Sealed { artifact, .. } if *artifact == certificate.artifact_sha256 => {}
+            _ => return Err(ProgressError::Conflict),
+        }
+        self.close(plan, &closure)
     }
 
     /// 记下闭包复核没有完成。超出中心能力用 `ResourceLimit`。
