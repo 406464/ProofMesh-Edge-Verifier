@@ -37,10 +37,18 @@
   - **D46 官方单内核模式（路线 A，不含 `sieve`）验证（2026-12-26）**：
     - 门禁：`cargo fmt --check`、`xtask check-layers`、三套 `clippy -D warnings` 全部 0 警告通过；`crates/pmev-arbiter/mutations.sh` **7/7** 安全变异全捕获；全仓隔离网络测试 **945+3=948/948** 通过（`pmev-cas --features p2p,publisher` **115+1**、`pmev-worker --features p2p` **144**）。
     - 无 `PMEV_SIEVE` 实机验证：`pmev-arbiter::real_kernels::official_only_locks_accepts_control_and_rejects_counterexamples`（6.64 秒，确认官方 Lean 4.36.0 `kproof-replay` 放行对照并拒绝 `issue446`/D27/`forged_nat_add`/弱证）与非 root `Ubuntu` 沙箱 `pmev-server --test full_chain real_worker_real_lean_real_server_official_only`（21.43 秒，真实 server+worker+Lean 4.36.0+`kproof-export`+`kproof-replay` 签发 `Passed` 并拒绝错题重放）均通过。
-  - **此轮仍未复跑**：完整 Mathlib 真实 `server + worker` 跨进程全链路（`full_chain` 仍仅在 Init 小题实测）、Windows 原生 `rustc`/`cargo` 与 AppContainer 沙箱用例。
+  - **Wave 4 专项闭环与独立 Teamwork 验收（2026-12-26，`dev`，D46 官方单内核模式）**：并行完成 D34 C++ 内核审计、20 类真实红队与金丝雀隔离回调端到端、完整 Mathlib 跨进程全链路与运维配置清理，并经独立只读验收审查（0 Critical / 1 High / 2 Medium / 2 Low）全项修复与双环境复验：
+    - **D34 C++ 内核跨请求全局缓存审计（[KERNEL_CPP_AUDIT.md](KERNEL_CPP_AUDIT.md)、D47）**：覆盖官方 Lean `v4.36.0`（`611c117b`）全部 34 个 `src/kernel/*.{h,cpp}` 及可达 runtime/util/Environment/Replay 路径，结论 **SOUNDNESS CLEAR（0 `CONCERN_SOUNDNESS`）**；修复 `official_replay.rs` Finding A 限制异常误判并落盘 H1 4000 字符截断防伪造加固。
+    - **20 类真实红队（34 项攻击子用例）与真实 Lean 金丝雀隔离回调端到端（`crates/pmev-server/tests/redteam_e2e.rs`，非 root `Ubuntu` + `Delegate=yes`，零 `PMEV_SIEVE`）**：
+      - `real_server_redteam_twenty_attack_classes_produce_zero_false_passes`：**通过（43.64 秒）**，覆盖 `guard_v2` 逃逸、题面锁篡改、`issue446`、D27/D34 跨请求污染（含 13a `unlisted_recursor`、13b 无 `sorry` `Forge.Two.rec` 跨请求泄漏探针、13c 同进程 `kproof-replay` `official:` 拒绝）、伪造基座重声明、替换递归子、畸形/哈希错配/zstd 炸弹、自验证与单节点误报等 20 类 / 34 项攻击，经上游未改动的 `pm_host_judge` 核验零误放行（`passed=4` 仅为诚实对照与恢复题，且零秘密/令牌泄露）；
+      - `real_lean_canary_false_pass_triggers_host_quarantine_callback`：**通过**（真实 `CenterCanaryChecker` 在 Linux 沙箱生成并验收 `relation_flip` 隐蔽金丝雀 → 作弊节点报假通过触发 `FalsePass` → 中心实发带鉴权令牌的 `POST /internal/verifiers/quarantine` 回调并核对 `draft-<12hex>` `worker_id` → 后续请求返回 `403 worker_quarantined`）。
+    - **完整 Mathlib 跨进程 `pmev-server + pmev-worker` 全链路（`crates/pmev-server/tests/full_chain.rs::real_worker_real_lean_real_server_mathlib_official_only`，非 root `Ubuntu` `--release`，`preload=["Mathlib"]`，零 `PMEV_SIEVE`）**：**通过（373.64 秒）**——5 个已签名基座包（1,511 模块 / 323.2 MiB `.lcas`）、中心加载 11,726 模块；服务就绪 **49.3 秒**；边缘冷拉包 + `p11.lean` 编译导出上传 **278.6 秒**；中心终审签发 `Passed`（守卫 + 沙箱题面编译 + 题面锁 + 官方 `kproof-replay` + `pm_host_judge`）**7.8 秒**；篡改 Mathlib 负例拦截 **3.4 秒**（`invalid=1`、`passed=1`）；峰值内存：server **6,257.4 MiB**（`kproof-replay` VmHWM 6,242 MiB）、worker **2,158.7 MiB**、双进程同时峰值 **6,687.0 MiB**（swap 增量 +35 MiB）。
+    - **运维卫生**：新增并通过单元测试校验的 `deploy/central.json.example`，同步更新 `deploy/pmev-server.env.example` 与 `docs/DAG_L2.md`，移除 `pmev-arbiter` 与 `pmev-scheduler` 中未使用的 `pmev-store` 依赖（`Cargo.lock` 净减 2 行，无依赖版本变化）。
+    - **复验全仓门禁**：`cargo fmt --check`、`xtask check-layers`、三套 `clippy -D warnings` 全 0 警告；`crates/pmev-arbiter/mutations.sh` **7/7** 全捕获；隔离网络 `--workspace` **947 过，0 失败，55 忽略，3 跳过** + 非 root `Ubuntu` 补跑全部 3 项权限/沙箱测试 = **950/950** 通过；`pmev-cas --features p2p,publisher` **115+1 过**、`pmev-worker --features p2p` **144 过**；全部 5 份冻结文件与基线 `d68619f` 0 字节差异。
+  - **此轮仍未复跑**：Windows 原生 `rustc`/`cargo` 与 AppContainer 沙箱用例、外部 M7 真实线上影子流量与多机硬件压测。
 - 在 WSL2 的共用网络里，`pmev-server` 的测试会失败，`a_vanished_poll_does_not_hold_a_job` 尤其频繁（6 轮中 5 轮）。独立网络里没有出现，推测是 WSL 的回环转发没有及时传递断开，根因没有证实。请按 [SERVER.md](SERVER.md) 的命令在独立网络里跑，并在原生 Linux 上复核这一项。
-- 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。上述 `dev` 迭代已于 Linux 实机复跑 `pmev-arbiter`（`real_kernels`、`statement_lock`、`dag_closure`、`mathlib`）、`pmev-sandbox`（`linux_sandbox` 含真实 Lean）、`pmev-worker`（`kproof_exporter`、`lean_engine`、`preload`、`release_e2e`）、`pmev-server`（`statement_compiler` 含完整 Mathlib、`full_chain` Init 小题）；较早的 Windows 侧与压测结果见各专题文档。
-- 中心编译与终审在 Linux 上针对 `p1`/`p11` 的两道完整 Mathlib 题已于本轮实机复跑通过（见上表实测数据）；带完整 Mathlib 的跨进程 `server + worker` 全链路尚未实跑。
+- 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。上述 `dev` 迭代已于 Linux 实机复跑 `pmev-arbiter`（`real_kernels`、`statement_lock`、`dag_closure`、`mathlib`）、`pmev-sandbox`（`linux_sandbox` 含真实 Lean）、`pmev-worker`（`kproof_exporter`、`lean_engine`、`preload`、`release_e2e`）、`pmev-server`（`statement_compiler` 含完整 Mathlib、`full_chain` 含 Init 小题与完整 Mathlib 跨进程官方单内核模式、`redteam_e2e` 20 类攻击与金丝雀隔离回调）；较早的 Windows 侧与压测结果见各专题文档。
+- 中心编译、终审与带完整 Mathlib 的跨进程 `server + worker` 全链路（D46 官方单内核模式）均已在 Linux 非 root 真实沙箱实跑通过（见上表实测数据与峰值内存）。
 
 ## 3. 代码在哪里
 
@@ -64,7 +72,7 @@
 - 各模块负责人的交接笔记在 [handoff-notes/](handoff-notes/)，其中的 `E:\cache` 路径已删除，内容可能早于最终代码。
 - 决定与依据：[DECISIONS.md](DECISIONS.md)。后面的条目会修订前面的，以编号大的为准。
 - `.kproof`、题面锁与导出工具：[KPROOF.md](KPROOF.md)、[../tools/kproof-export/README.md](../tools/kproof-export/README.md)
-- 上游联调：[HOST_E2E.md](HOST_E2E.md)；调度：[SCHEDULING.md](SCHEDULING.md)；内核池：[KERNEL_POOL.md](KERNEL_POOL.md)；中心服务的配置与测试：[SERVER.md](SERVER.md)；中心可信编译与守卫：[m2-guard/README.md](m2-guard/README.md)
+- 上游联调：[HOST_E2E.md](HOST_E2E.md)；调度：[SCHEDULING.md](SCHEDULING.md)；内核池：[KERNEL_POOL.md](KERNEL_POOL.md)；官方 C++ 内核审计：[KERNEL_CPP_AUDIT.md](KERNEL_CPP_AUDIT.md)；中心服务的配置与测试：[SERVER.md](SERVER.md)；中心可信编译与守卫：[m2-guard/README.md](m2-guard/README.md)
 - 沙箱：[SANDBOX_WINDOWS.md](SANDBOX_WINDOWS.md)、[LINUX_DEV.md](LINUX_DEV.md)
 - 分发：[CAS_P2P.md](CAS_P2P.md)、[../deploy/release/BASE_PACKS.md](../deploy/release/BASE_PACKS.md)、[../deploy/release/README.md](../deploy/release/README.md)
 - 超大证明：[DAG_L2.md](DAG_L2.md)、[QUORUM_THREAT_MODEL.md](QUORUM_THREAT_MODEL.md)
@@ -85,8 +93,8 @@
 **上线前必须解决**
 
 - ~~信任根轮转没有接线~~（已在 `dev` 闭环，见 D44：共享 `TrustRootLedger`、心跳通告最低版本与轮转 URL、worker 有界逐级验签与防扣留 fail-closed）。
-- 官方内核 C++ 部分的跨请求全局缓存没有审计（D34；D46 官方单内核模式下依赖 `proofs_per_process` 定期轮换重启缓解，但仍须在全量切流前完成 C++ 侧缓存审计）。
-- （若需恢复异构双内核纵深防御）sieve 尚缺同时加载完整 Mathlib v4.36.0 且含全部健全性修复的版本（D15、D18），或为 `leck` 补齐 `.kproof` 读取接口；按 D46 已支持先以官方单内核模式启动运行与影子双跑。
+- ~~官方内核 C++ 部分的跨请求全局缓存没有审计~~（已在 `dev` 完成源码级审计并结案，见 [KERNEL_CPP_AUDIT.md](KERNEL_CPP_AUDIT.md) 与 D47：结论 SOUNDNESS CLEAR，0 项健全性缺陷；同步修复 `official_replay.rs` Finding A 限制重分类与 H1 截断防伪造，并保留 `proofs_per_process` 周期轮换策略）。
+- D46 官方单内核模式已无代码层健全性阻塞，可进入正式密钥/基础设施准备与 M7 影子双跑；若后续需恢复异构双内核纵深防御，再挂载修复完整 Mathlib v4.36.0 加载的 `sieve` 或支持 `.kproof` 的 `leck` 适配器（D15、D18、D46）。
 
 **残余风险**
 
@@ -101,7 +109,7 @@
 - 建表语句直接改过而版本号仍是 v1，旧的开发库须删除重建。
 - ~~`environments.json` 与 `central.json` 只能手写~~（`dev` 已补齐 `xtask gen-config`）。
 - 中心编译 Mathlib 题面实测峰值 3,068 MiB，默认上限 4 GiB 只剩约 1 GiB；上限还受空闲内存 60% 约束，空闲低于约 5 GiB 时会编译失败。
-- 中心要常驻两个加载了 Mathlib 的内核，两者同时常驻的内存没有测过。单独测时各自在 10 GiB 上限内。
+- 中心在 D46 官方单内核模式下常驻完整 Mathlib `kproof-replay` 实测峰值 6,257.4 MiB（含同机 worker 双进程同时峰值 6,687.0 MiB）；若启用双内核，两者同时常驻完整 Mathlib 的合并内存尚未实测（单独测时各自在 10 GiB 上限内）。
 - 题面锁的内存随文件增长，靠上传大小上限控制（D42）。
 - ~~Linux 沙箱库不限制并发任务的合计内存~~（`dev` 已在 `pmev-sandbox` 补齐进程级 `MemoryBudget` 与 `pmev-jobs` 父 cgroup，见 D44；16 GB 机器 50 GB 毒单仍待原生硬件实测）。
 - 没有设置 `PM_VERIFY_EDGE_PACK_TRUST_ROOT` 时，中心不核实节点声明的缓存，派单会受虚报影响。
@@ -109,7 +117,7 @@
 
 **缺的功能**
 
-- 金丝雀检查器 `CenterCanaryChecker` 已在 `dev` 接入 `app.rs` 与 `central_setup.rs`（`pmev_canary_checker_attached=1`），但尚未使用真实 Lean 坏证明构造端到端隔离回调验证，且草稿任务仍不做金丝雀。
+- 金丝雀检查器 `CenterCanaryChecker` 已在 `dev` 接入 `app.rs` 与 `central_setup.rs`（`pmev_canary_checker_attached=1`），并已通过真实 Lean `relation_flip` 坏证明端到端隔离回调验证（`redteam_e2e::real_lean_canary_false_pass_triggers_host_quarantine_callback`）；草稿任务仍按设计不做金丝雀。
 - 策略 B 已在 `dev` 补齐离线索引器 `xtask index-modules`、`pmev-store` 模块索引及 `pmev-server` 依赖规划/扩展包下发接线（D45），但 `edge_api.rs` 生产路径默认维持 `allow_source_compile = false`（仅走预编译包下发），直至 worker 侧补齐 D20 编译前重定位注入及 D38 §2/§3 三件套完备性与单模块回落打包逻辑；`module-build` 仍不派给边缘。
 - ~~Windows 没有安装脚本~~（`dev` 已补齐 `deploy/scripts/install_home_worker.ps1`）。
 - ~~P2P 已写完但没有接入 worker~~（`dev` 已完成 D37 可选 P2P 双端接线，默认关闭，含防 IP 抓取与客户端公网单播 SSRF 过滤，见 D45；尚未开展百台规模真实跨机实测）。
@@ -117,14 +125,11 @@
 
 ## 7. 建议的接手顺序
 
-1. 重建环境（第 8 节），跑 `cargo test --workspace`，再按专题文档跑默认忽略的真实 Lean 与内核测试。
-2. 处理第 6 节的已知缺陷，并接入金丝雀检查器。
-3. 用完整 Mathlib 基座和真实的 server、worker 进程跑通从提交到签发的链路。真实进程的整条链路目前只用 Init 基座的小题跑通过（[SERVER.md](SERVER.md)），两道 Mathlib 题只在终审编排这一层跑通过（[KERNEL_POOL.md](KERNEL_POOL.md)）。
-4. 解决 sieve 的版本问题：需要一个既能加载完整 Mathlib v4.36.0，又含全部健全性修复的版本（D15、D18）。
-5. 准备正式签名密钥、R2 和真实 Linux 主机，再做影子双跑。
-6. 影子双跑达标后才按计划书第 7 章分阶段切流；切流前必做事项见 STATUS.md。
-
-超大证明通道和 P2P 不影响普通任务，可以放在最后。
+1. 重建环境（第 8 节），跑 `cargo test --workspace`，再按专题文档跑默认忽略的真实 Lean、红队与 Mathlib 全链路测试（当前 `dev` 上 D34 C++ 审计、20 类红队、金丝雀隔离回调、完整 Mathlib 官方单内核跨进程全链路均已实机通过）。
+2. 准备离线正式签名密钥、R2 与原生 Linux 主机（含反向代理、TLS、PostgreSQL 与原生 Ubuntu AppArmor/多机实测）。
+3. 接入真实旧 verifier 与线上流量开展 M7 影子双跑（务必配置 `PM_VERIFY_HOLD_QUARANTINE_NOTICES=1`），在空闲物理机复测派单与存储 P99 指标。
+4. 影子双跑达标后按计划书第 7 章分阶段切流；切流前必做事项见 [STATUS.md](STATUS.md)。
+5. （可选纵深防御与扩展）按需接入修复 Mathlib v4.36.0 的 `sieve` 或支持 `.kproof` 的 `leck` 作为第二内核，并按需收口 DAG-L2（`app.rs`/`assign.rs` 通道接线）、策略 B 边缘源码编译（D20/D38）及百台规模 P2P 实测。
 
 ## 8. 重建环境
 

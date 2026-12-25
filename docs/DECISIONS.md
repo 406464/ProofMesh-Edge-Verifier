@@ -422,3 +422,16 @@ read-kernel 在 Mathlib 基座（11,125 个模块）上的实测，只跑一轮�
    - 配置了 `sieve` 时，`FinalReviewer`、`CentralReview` 与 `ArbiterDagClosureReviewer` 保持原有双内核规则（D18/D22/D25 全部不变，任一方分歧即保存样本告警、不签 `Passed`）。
    - 未配置 `sieve` 时，中心不启动 `KernelPool`（省去约 8–10 GiB Mathlib 常驻内存），并在启动日志打印显式告警提示运行于 D46 官方单内核模式；官方内核的 `ProofRejected`/`NotAllowed` 拒绝仍维持 D33/D41 双成员/中心节点确认约束，不得因单名不可信成员提交而误签 `proof_rejected`。
 3. **D34 风险约束与缓解**：在单内核模式下失去异构第二内核的纵深防御，官方 Lean 4.36.0 C++ 侧跨请求全局缓存尚未审计（D34）仍是已知风险。作为工程缓解，`CentralEnvironment::check` 将 `resources.proofs_per_process` 硬限在 `1..=10_000`（默认 `100`，正式切流前可按吞吐下调并配多进程轮换重启），确保每个 `kproof-replay` 进程定期销毁重建并重跑 7 项反例自检。
+
+## D47 官方 Lean 4.36.0 C++ 内核跨请求全局状态审计闭环（结案 D34）
+
+已完成对官方 Lean `v4.36.0`（commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`）全部 34 个 `src/kernel/*.{h,cpp}` 文件及可达 `src/runtime/`、`src/util/`、`src/library/`、`src/Lean/{Environment,Declaration}.lean` 与冻结 `tools/kproof-export/Replay.lean` 的源码级审计，完整报告见 [KERNEL_CPP_AUDIT.md](KERNEL_CPP_AUDIT.md)：
+
+1. **健全性结论（SOUNDNESS CLEAR，0 项 `CONCERN_SOUNDNESS`）**：
+   - `Replay.lean` 通过 `SMap` 双阶段 CoW（`stage₁ = false`）叠加 `IO.asTask .dedicated`（触发 `lean_mark_mt`）实现双层不可变隔离，单次请求的 `addDeclCore` 永不回写跨请求共享的基座 `Environment`；
+   - 每次请求经 `task_manager::spawn_dedicated_worker` 创建并销毁独立 OS 线程，线程局部状态（`g_max_rec_depth`、`g_heartbeat` 等）不跨请求残留；
+   - `type_checker::state`（`whnf_core`/`infer`/`is_def_eq` 指针缓存与 `local_ctx`，且已移除 `equiv_manager`）均为栈上 RAII 作用域对象，调用结束即销毁，无跨请求 ABA 或缓存投毒面。
+2. **可用性/反误拒修复（Finding A 与验收加固 H1）**：
+   - 审计发现官方内核的 `deepRecursion` 与 `Nat.{pow,shiftLeft}`/`LEAN_NAT_MAX_SIZE` 上限异常会被冻结的 `Replay.lean` 归为 `kind: "invalid"`。在不改动冻结文件的前提下，`crates/pmev-arbiter/src/official_replay.rs` 对这 5 类精确限制后缀重分类为 `Reply::Error(NotChecked)` 并触发 `Health::Spent` 进程轮换，避免把资源限额误签为 `ProofRejected`；
+   - 同步加入验收审查 H1 反伪造约束：凡被 `Replay.lean` 4000 字符截断或前缀含 `(kernel)` 的错误一律不触发重分类，防止恶意声明名借截断伪造限制后缀消耗常驻进程或绕过 `MAX_INVALID_CERTIFICATES`。
+3. **保留周期轮换策略**：`src/util/name.cpp` 全局名称驻留池与进程堆碎片仍随请求数单调增长，因此维持 D46 的 `resources.proofs_per_process` 硬限（`1..=10_000`，默认 `100`）作为内存卫生与纵深防御；D34 正式结案，D46 官方单内核模式不再存在代码层健全性上线阻塞。
