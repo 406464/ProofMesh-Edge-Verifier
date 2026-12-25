@@ -126,10 +126,10 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 - 上游各层都已通过，本模块的证明却只在闭包里被内核拒绝，可能是中心自相矛盾，应告警。合成失败记为 `infra_fault/environment`，不算提交者的错。
 - 代价：上游会被重复检查，长链总耗时可能按平方增长。十个小模块的链实测如下（Windows，Init 基座，只跑一轮，机器上有其他任务）：闭包从 7,212 字节增到 29,540 字节，合计 183,610 字节，是单模块合计 74,241 字节的 2.5 倍；合成与加锁合计 53 ms，官方内核合计 617 ms，sieve 合计 675 ms，两个内核全部接受。复现用 `pmev-arbiter` 的忽略测试 `a_chain_of_ten_modules`，环境变量见 `tools/kproof-export/README.md`。这些证明很小，**不能推算 Mathlib 规模，那部分没有测**。
 
-现有代码按 D30 写成，与 D39 有两处差别，都不会放过错误，接手时应收紧：
+按 D39，现行 `crates/pmev-scheduler/src/dag_l2.rs` 已收紧以下两条不变量：
 
-- `Certificate.assumed` 仍允许填写与上游封口记录逐项相符的命题。按 D39 它应恒为空，非空即拒。
-- `Progress::close` 仍要求在根封口后另交一份 `ClosureCertificate`。按 D39 可用根模块那次终审的结果填写它，不必再跑内核；闭包复核的单独计次 `begin_closure` 也就用不上了。
+- `Certificate.assumed` 恒须为空，非空一律以 `UnexpectedAxiom` 拒绝。
+- `Progress::seal` 在封口根模块时直接由根模块的完整闭包证书关闭整体（`ClosureCertificate::from_root`），不再要求另跑第二轮内核。
 
 ### 题面锁
 
@@ -148,7 +148,7 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 | 某个模块的证明被拒 | `failed/proof_rejected` |
 | 没有模块被拒，但有模块超时、超限或环境故障 | `infra_fault`，类别取自该模块 |
 | 全部封口，闭包复核出故障 | `infra_fault` |
-| 全部封口，闭包通过 | 可以签 passed（尚未实现） |
+| 全部封口，闭包通过 | 由 `DagDriver` 经 `Store::complete_dag_passed` 签发 `passed`（通道待 `app.rs` 接线启用） |
 | 整体期限已到，没有更早的结论 | `infra_fault`；已有模块故障时取其类别，否则为 `timeout` |
 
 出现失败后不再派发新模块，等在途模块结束才下结论；有模块被拒时优先报告被拒。这样结论不取决于各份报告到达的先后。到期后不再等待在途模块。

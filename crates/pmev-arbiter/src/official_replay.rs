@@ -429,12 +429,20 @@ const MISCLASSIFIED_LIMIT_SUFFIXES: [&str; 5] = [
     "(kernel) the kernel refused to evaluate `Nat.shiftLeft` because its second argument does not fit in a 32-bit unsigned integer",
 ];
 
+/// `tools/kproof-export/Replay.lean` truncates `"error"` at 4000 characters (`msg.take 4000`).
+/// A truncated error message can end in a spoofed limit suffix whose closing quote/text was
+/// sliced off by truncation, so truncated messages must never be reclassified as limits.
+const REPLAY_ERROR_TRUNCATE_CHARS: usize = 4000;
+
 fn is_misclassified_limit(error: &str) -> bool {
+    if error.chars().count() >= REPLAY_ERROR_TRUNCATE_CHARS {
+        return false;
+    }
     MISCLASSIFIED_LIMIT_SUFFIXES.iter().any(|suffix| {
         error == *suffix
             || error
                 .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('\n'))
+                .is_some_and(|prefix| prefix.ends_with('\n') && !prefix.contains("(kernel)"))
     })
 }
 
@@ -694,12 +702,23 @@ mod tests {
                 assert_eq!(failure.kind, KernelFailureKind::NotChecked, "{error}");
             }
         }
-        // Spoofed/embedded text inside a declaration name or ordinary type mismatch must stay ProofRejected.
+        // Spoofed/embedded text inside a declaration name, ordinary type mismatch,
+        // untruncated `(kernel) ...` prefix, or 4000-char truncated message (Audit H1)
+        // must stay ProofRejected.
+        let deep_rec = MISCLASSIFIED_LIMIT_SUFFIXES[0];
+        let spoof_prefix = "(kernel) failed to add declaration to environment, duplicate universe level parameter: '";
+        let pad_len = REPLAY_ERROR_TRUNCATE_CHARS - spoof_prefix.len() - 1 - deep_rec.len();
+        let truncated_spoof = format!("{spoof_prefix}{}\n{deep_rec}", "A".repeat(pad_len));
+        assert_eq!(truncated_spoof.chars().count(), REPLAY_ERROR_TRUNCATE_CHARS);
+        let kernel_prefix_spoof =
+            format!("while replaying declaration 'Foo':\n(kernel) unknown constant 'x\n{deep_rec}");
         for error in [
             "while replaying declaration '(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit':\n(kernel) declaration type mismatch",
             "while replaying declaration 'Foo.bar':\n(kernel) unknown constant '(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit'",
             "prefix (kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit",
             "while replaying declaration 'Foo.bar':\n(kernel) declaration type mismatch",
+            truncated_spoof.as_str(),
+            kernel_prefix_spoof.as_str(),
         ] {
             let value = json!({"id": "a", "outcome": "rejected", "kind": "invalid", "error": error});
             let Ok(Reply::Rejected(failure)) = read(&value) else {

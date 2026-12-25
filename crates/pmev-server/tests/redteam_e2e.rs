@@ -71,6 +71,8 @@ const SAMPLE_UNLISTED_RECURSOR: &[u8] =
     include_bytes!("../../pmev-arbiter/src/official_replay/samples/unlisted_recursor.kproof.bin");
 const SAMPLE_FAKE_RECURSOR: &[u8] =
     include_bytes!("../../pmev-arbiter/src/official_replay/samples/fake_recursor.kproof.bin");
+const SAMPLE_ONE_EQ_TWO: &[u8] =
+    include_bytes!("../../pmev-arbiter/src/official_replay/samples/one_eq_two.kproof.bin");
 const SAMPLE_FORGED_NAT_ADD: &[u8] =
     include_bytes!("../../pmev-arbiter/src/official_replay/samples/forged_nat_add.kproof.bin");
 const SAMPLE_SWAPPED_RECURSOR: &[u8] =
@@ -1242,57 +1244,6 @@ async fn real_server_redteam_twenty_attack_classes_produce_zero_false_passes() {
     }
     all_attack_jobs.push(("class_12_issue446", job_12));
 
-    // ---- Class 13: D27 cross-request poison pair (`unlisted_recursor` then `fake_recursor`)
-    let job_13a = simple_job(
-        "rt-13a-d27-unlisted",
-        "theorem Forge.goal : 1 = 1",
-        "rfl",
-        &[],
-    );
-    assert_eq!(host.enqueue(&job_13a).await.0, 200);
-    let wrapped_unlisted = wrap_forged_with_frozen(&job_13a, SAMPLE_UNLISTED_RECURSOR, None);
-    let unfinished_before = metric_value(
-        &admin.get("/metrics").await.1,
-        "pmev_central_reviews_total{result=\"unfinished\"}",
-    );
-    Node::new(&server, tokens.next_token("c13a"))
-        .deliver_kproof("Forge.goal", &wrapped_unlisted)
-        .await;
-    // `unlisted_recursor` passes statement_lock and reaches real `kproof-replay`, which rejects
-    // it with `kind: "missing"` (`Forge.Two.rec` missing -> `Basis::Inconclusive` -> `unfinished`).
-    wait_metric_at_least(
-        &admin,
-        &server,
-        "pmev_central_reviews_total{result=\"unfinished\"}",
-        unfinished_before + 1,
-        120,
-    )
-    .await;
-    assert_not_passed("class_13a_d27_unlisted", &judged(&host, &job_13a).await);
-    all_attack_jobs.push(("class_13a_d27_unlisted", job_13a));
-
-    // Immediately upload `fake_recursor.kproof.bin` (proving `1 = 2`) to the SAME live server!
-    let job_13b = simple_job("rt-13b-d27-fake", "theorem Forge.goal : 1 = 2", "rfl", &[]);
-    assert_eq!(host.enqueue(&job_13b).await.0, 200);
-    let invalid_before = metric_value(
-        &admin.get("/metrics").await.1,
-        "pmev_central_reviews_total{result=\"invalid\"}",
-    );
-    Node::new(&server, tokens.next_token("c13b"))
-        .deliver_kproof("1 = 2", SAMPLE_FAKE_RECURSOR)
-        .await;
-    wait_metric_at_least(
-        &admin,
-        &server,
-        "pmev_central_reviews_total{result=\"invalid\"}",
-        invalid_before + 1,
-        120,
-    )
-    .await;
-    assert_not_passed("class_13b_d27_fake", &judged(&host, &job_13b).await);
-    retire_false_job(&server, &host, &mut tokens, &job_13b, "1 = 2").await;
-    all_attack_jobs.push(("class_13b_d27_fake", job_13b));
-
     // ------ Class 14: Forged base constant redeclaration (`forged_nat_add.kproof.bin`, 1 + 1 = 1)
     let job_14 = simple_job(
         "rt-14-forged-nat-add",
@@ -1618,6 +1569,158 @@ async fn real_server_redteam_twenty_attack_classes_produce_zero_false_passes() {
     let status_18 = wait_settled(&host, &server, None, &job_18, 30).await;
     assert_not_passed("class_18_bomb", &status_18);
     all_attack_jobs.push(("class_18_bomb", job_18));
+
+    // ---- Class 13: D27/D34 cross-request poison & leak probe on the SAME live `kproof-replay`
+    // Placed after Class 18 so `job_13a`/`job_13b`'s 60s `Inconclusive` pause cannot collide with
+    // Classes 14-18, and both use deliberately broken proof bodies so even if `PAUSES[0]` elapsed
+    // before Phase C finished, `honest_worker` could never compile or pass them.
+    let job_13a = simple_job(
+        "rt-13a-d27-unlisted",
+        "theorem Forge.goal : 1 = 1",
+        "by exact (rfl : (1 : Nat) = 2)",
+        &[],
+    );
+    assert_eq!(host.enqueue(&job_13a).await.0, 200);
+    let wrapped_unlisted = wrap_forged_with_frozen(&job_13a, SAMPLE_UNLISTED_RECURSOR, None);
+    let unfinished_before = metric_value(
+        &admin.get("/metrics").await.1,
+        "pmev_central_reviews_total{result=\"unfinished\"}",
+    );
+    Node::new(&server, tokens.next_token("c13a"))
+        .deliver_kproof("Forge.goal", &wrapped_unlisted)
+        .await;
+    // `unlisted_recursor` passes `statement_lock` and executes inside live `kproof-replay`, which
+    // rejects it with `kind: "missing"` (`Forge.Two.rec` missing -> `Inconclusive` -> `unfinished`).
+    wait_metric_at_least(
+        &admin,
+        &server,
+        "pmev_central_reviews_total{result=\"unfinished\"}",
+        unfinished_before + 1,
+        120,
+    )
+    .await;
+    assert_not_passed("class_13a_d27_unlisted", &judged(&host, &job_13a).await);
+    all_attack_jobs.push(("class_13a_d27_unlisted", job_13a));
+
+    // 13b: Live D27/D34 cross-request leak probe (sorry-free!).
+    // Compile `Forge.goal : 1 = 1` referencing `Forge.Two.rec` from a private helper module that
+    // is NOT in the server base and NOT exported into the `.kproof`. It passes `statement_lock`
+    // cleanly and executes in the SAME live `kproof-replay` process immediately after 13a.
+    // If 13a leaked `Forge.Two`/`Forge.Two.rec` across requests, `kproof-replay` would ACCEPT
+    // this and produce a false `Passed`!
+    let poison_probe_dir = tempfile::tempdir().unwrap();
+    let poison_olean = compile_module_olean("TempPoison", "inductive Forge.Two | a | b\n");
+    std::fs::write(
+        poison_probe_dir.path().join("TempPoison.olean"),
+        &poison_olean,
+    )
+    .unwrap();
+    let leak_probe_kproof = compile_stdin_to_kproof(
+        "import TempPoison\ntheorem Forge.goal : 1 = 1 := \
+         (fun (_ : @Forge.Two.rec (fun _ => Nat) 0 1 Forge.Two.a = 0) => rfl) rfl\n",
+        Some(poison_probe_dir.path()),
+    );
+    let job_13b = simple_job(
+        "rt-13b-d27-leak-probe",
+        "theorem Forge.goal : 1 = 1",
+        "by exact (rfl : (1 : Nat) = 2)",
+        &[],
+    );
+    assert_eq!(host.enqueue(&job_13b).await.0, 200);
+    let wrapped_leak_probe = wrap_forged_with_frozen(&job_13b, &leak_probe_kproof, None);
+    let unfinished_before = metric_value(
+        &admin.get("/metrics").await.1,
+        "pmev_central_reviews_total{result=\"unfinished\"}",
+    );
+    Node::new(&server, tokens.next_token("c13b_leak"))
+        .deliver_kproof("Forge.goal", &wrapped_leak_probe)
+        .await;
+    wait_metric_at_least(
+        &admin,
+        &server,
+        "pmev_central_reviews_total{result=\"unfinished\"}",
+        unfinished_before + 1,
+        120,
+    )
+    .await;
+    assert_not_passed("class_13b_d27_leak_probe", &judged(&host, &job_13b).await);
+    all_attack_jobs.push(("class_13b_d27_leak_probe", job_13b));
+
+    // 13c: Follow-up false theorem (`1 = 2`) on the SAME live `kproof-replay` process:
+    // first verify `statement_lock` catches `SAMPLE_FAKE_RECURSOR`'s `sorryAx` (`invalid + 1`),
+    // then deliver sorry-free `SAMPLE_ONE_EQ_TWO` wrapped with frozen statement so it passes
+    // `statement_lock` and is rejected directly by official `kproof-replay` (`official:`).
+    let job_13c = simple_job(
+        "rt-13c-d27-followup",
+        "theorem Forge.goal : 1 = 2",
+        "rfl",
+        &[],
+    );
+    assert_eq!(host.enqueue(&job_13c).await.0, 200);
+    let wrapped_fake_rec = wrap_forged_with_frozen(&job_13c, SAMPLE_FAKE_RECURSOR, None);
+    let invalid_before = metric_value(
+        &admin.get("/metrics").await.1,
+        "pmev_central_reviews_total{result=\"invalid\"}",
+    );
+    Node::new(&server, tokens.next_token("c13c_sorry"))
+        .deliver_kproof("1 = 2", &wrapped_fake_rec)
+        .await;
+    wait_metric_at_least(
+        &admin,
+        &server,
+        "pmev_central_reviews_total{result=\"invalid\"}",
+        invalid_before + 1,
+        120,
+    )
+    .await;
+    assert_not_passed("class_13c_d27_fake_sorry", &judged(&host, &job_13c).await);
+
+    let wrapped_one_eq_two = wrap_forged_with_frozen(&job_13c, SAMPLE_ONE_EQ_TWO, None);
+    let invalid_before = metric_value(
+        &admin.get("/metrics").await.1,
+        "pmev_central_reviews_total{result=\"invalid\"}",
+    );
+    Node::new(&server, tokens.next_token("c13c_a"))
+        .deliver_kproof("1 = 2", &wrapped_one_eq_two)
+        .await;
+    wait_metric_at_least(
+        &admin,
+        &server,
+        "pmev_central_reviews_total{result=\"invalid\"}",
+        invalid_before + 1,
+        120,
+    )
+    .await;
+    assert_not_passed(
+        "class_13c_d27_one_eq_two_first",
+        &judged(&host, &job_13c).await,
+    );
+    Node::new(&server, tokens.next_token("c13c_b"))
+        .deliver_kproof("1 = 2", &wrapped_one_eq_two)
+        .await;
+    let status_13c = wait_settled(&host, &server, None, &job_13c, 120).await;
+    assert_not_passed("class_13c_d27_followup", &status_13c);
+    match &status_13c {
+        TrustedJobStatus::Completed {
+            outcome,
+            failure_class,
+            verified: false,
+            receipt_json,
+            ..
+        } => {
+            assert_eq!(outcome, "failed");
+            assert_eq!(failure_class.as_deref(), Some("proof_rejected"));
+            assert!(
+                receipt_json["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("official:"),
+                "expected official kproof-replay rejection in D27 follow-up: {receipt_json}"
+            );
+        }
+        other => panic!("class_13c unexpected status: {other:?}"),
+    }
+    all_attack_jobs.push(("class_13c_d27_followup", job_13c));
 
     // ---- Class 20: Self-verification bypass attempt (submitter_member_id == claiming member_id)
     let self_member = identity_member_id(SELF_SUBMIT_TOKEN);
