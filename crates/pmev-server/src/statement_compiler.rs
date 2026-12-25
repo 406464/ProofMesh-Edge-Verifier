@@ -189,6 +189,14 @@ impl LeanInstall {
     pub(crate) fn compile_reads(&self) -> &[PathBuf] {
         &self.compile_reads
     }
+
+    pub(crate) fn exporter(&self) -> &Path {
+        &self.exporter
+    }
+
+    pub(crate) fn exporter_dir(&self) -> &Path {
+        &self.exporter_dir
+    }
 }
 
 /// Follows links once, so that the checked file and the one that runs are the same.
