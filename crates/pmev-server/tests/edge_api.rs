@@ -19,7 +19,8 @@ use pmev_contract::tier::MemoryTier;
 use pmev_scheduler::stealth_canary::{CheckVerdict, EdgeTask, TrustedChecker};
 use pmev_server::app::lane_signer;
 use pmev_server::edge_api::{
-    self, EdgeConfig, EdgeEnvironment, EdgeHooks, EdgeSetup, FinalReview, UploadTimeouts, Vault,
+    self, CanaryDesk, EdgeConfig, EdgeEnvironment, EdgeHooks, EdgeSetup, FinalReview,
+    UploadTimeouts, Vault,
 };
 use pmev_server::http_util::serve;
 use pmev_server::metrics::Metrics;
@@ -86,6 +87,7 @@ struct Rig {
     store: Store,
     metrics: Arc<Metrics>,
     vault: Vault,
+    canaries: Arc<CanaryDesk>,
     wake: Arc<Notify>,
     members: Arc<Members>,
     address: SocketAddr,
@@ -196,6 +198,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         store,
         metrics,
         vault: service.vault,
+        canaries: service.canaries,
         wake,
         members,
         address,
@@ -1270,6 +1273,78 @@ async fn without_a_checker_there_are_no_canaries_and_the_metrics_say_so() {
         .ready_canaries("L1", "lean4:l1", ENVIRONMENT, 10)
         .unwrap();
     assert!(stock.is_empty());
+}
+
+#[tokio::test]
+async fn late_attached_canary_checker_forges_dispatches_and_quarantines_false_pass() {
+    let rig = rig_in(with_a_passed_job(), EdgeHooks::default(), |_| {}).await;
+    let before = rig.rendered();
+    assert!(
+        before.contains("pmev_canary_checker_attached{lane=\"L1\"} 0\n"),
+        "{before}"
+    );
+    assert!(
+        before.contains("pmev_canaries_ready{lane=\"L1\"} 0\n"),
+        "{before}"
+    );
+
+    // Dynamically attach the trusted checker after startup, just as `central_setup` does.
+    rig.canaries.attach(ENVIRONMENT, Box::new(Kernel));
+    let attached = rig.rendered();
+    assert!(
+        attached.contains("pmev_canary_checker_attached{lane=\"L1\"} 1\n"),
+        "{attached}"
+    );
+
+    // Poking the stock task immediately forges a canary from the completed job.
+    let ready = "pmev_canaries_ready{lane=\"L1\"} 1\n";
+    rig.eventually("canary forged after late attach", |rig| {
+        rig.rendered().contains(ready)
+    })
+    .await;
+
+    let node = rig.node(1).await;
+    rig.enqueue_as(real_job(1), JobSchedule::default());
+    let claimed = node.claim_for(10, "lean4:l1").await;
+    assert_eq!(claimed.0, 200, "{:?}", code(&claimed));
+    let text = String::from_utf8(claimed.1.clone()).unwrap();
+    assert!(!text.contains("canary"));
+    let assignment = ClaimAssignment::decode(&claimed.1).unwrap();
+    assert!(is_valid_job_handle(&assignment.lease.request_id));
+    assert_eq!((assignment.lease.epoch, assignment.lease.attempt), (1, 1));
+    let lease = lease_of(&assignment);
+    let (canary_id, is_canary) = rig.behind(&lease);
+    assert!(is_canary);
+    assert_eq!(node.start(&lease).await.0, 200);
+
+    // A dishonest worker falsely reports passing on the confirmed-failing canary.
+    let plain = kproof(100);
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    let answer = node.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    let reply = SubmitResultResponse::decode(&answer.1).unwrap();
+    assert_eq!(reply.disposition, SubmitDisposition::VerifyingCentral);
+
+    rig.eventually("false pass quarantined", |rig| {
+        rig.metrics.canaries_false_pass.get() == 1
+    })
+    .await;
+    let worker = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert_eq!(worker.trust_state, TrustState::Quarantined);
+    assert!(
+        HeartbeatResponse::decode(&node.heartbeat(false).await.1)
+            .unwrap()
+            .drain
+    );
+
+    let reports = rig.store.due_quarantine_reports(now_ms(), 10).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].member_id, "member-1");
+    assert_eq!(reports[0].reason, "CANARY_FALSE_PASS");
+    assert_eq!(
+        reports[0].sample_request_id.as_deref(),
+        Some(&canary_id[..])
+    );
 }
 
 #[tokio::test]

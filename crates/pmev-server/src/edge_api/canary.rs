@@ -37,6 +37,7 @@ const JUDGE_INTERVAL: Duration = Duration::from_secs(5);
 const JUDGED_PER_ROUND: u32 = 256;
 
 pub type Checkers = BTreeMap<String, Box<dyn TrustedChecker + Send>>;
+type CheckerSlot = Arc<Mutex<Box<dyn TrustedChecker + Send>>>;
 
 /// Numbers from the operating system.
 #[derive(Default)]
@@ -209,17 +210,20 @@ struct Lane {
     id: String,
     capability: String,
     environment: String,
-    checked: bool,
+    drafts: bool,
 }
 
 pub struct CanaryDesk {
     store: Store,
     lanes: Vec<Lane>,
-    /// By environment. Held during kernel runs, so only the stock round takes it.
-    checkers: Mutex<Checkers>,
-    /// Fingerprints of the environments as of the last stock round.
+    /// By environment. Each checker has its own mutex so attaching or forging for one
+    /// environment never blocks another environment or the dispatch path.
+    checkers: Mutex<BTreeMap<String, CheckerSlot>>,
+    /// Fingerprints of environments with an attached checker.
     fingerprints: Mutex<HashMap<String, String>>,
     metrics: Arc<Metrics>,
+    stock_poke: Arc<Notify>,
+    judge_poke: Arc<Notify>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -232,36 +236,62 @@ impl CanaryDesk {
         lanes: &[EdgeLane],
         checkers: Checkers,
         metrics: Arc<Metrics>,
+        judge_poke: Arc<Notify>,
     ) -> Self {
+        let mut slots = BTreeMap::new();
+        let mut fingerprints = HashMap::new();
+        for (environment, checker) in checkers {
+            fingerprints.insert(environment.clone(), checker.environment_fingerprint());
+            slots.insert(environment, Arc::new(Mutex::new(checker)));
+        }
         let lanes: Vec<Lane> = lanes
             .iter()
             .map(|lane| Lane {
                 id: lane.id.clone(),
                 capability: lane.capability.clone(),
                 environment: lane.environment.clone(),
-                // The engine only knows how to alter L1 submissions.
-                checked: lane.drafts && checkers.contains_key(&lane.environment),
+                drafts: lane.drafts,
             })
             .collect();
         for lane in &lanes {
-            if !lane.checked {
+            // The engine only knows how to alter L1 submissions.
+            let checked = lane.drafts && fingerprints.contains_key(&lane.environment);
+            if !checked {
                 tracing::warn!(lane = %lane.id, "no canaries: a trusted checker is not attached");
             }
-            metrics.canary_lane(
-                &lane.id,
-                CanaryLane {
-                    checked: lane.checked,
-                    ready: 0,
-                },
-            );
+            metrics.canary_lane(&lane.id, CanaryLane { checked, ready: 0 });
         }
         Self {
             store,
             lanes,
-            checkers: Mutex::new(checkers),
-            fingerprints: Mutex::default(),
+            checkers: Mutex::new(slots),
+            fingerprints: Mutex::new(fingerprints),
             metrics,
+            stock_poke: Arc::new(Notify::new()),
+            judge_poke,
         }
+    }
+
+    /// Attach or replace the trusted checker for an environment after startup.
+    /// Updates lane metrics and immediately wakes the stock and judging tasks.
+    pub fn attach(&self, environment_id: &str, checker: Box<dyn TrustedChecker + Send>) {
+        let fingerprint = checker.environment_fingerprint();
+        lock(&self.checkers).insert(environment_id.to_owned(), Arc::new(Mutex::new(checker)));
+        lock(&self.fingerprints).insert(environment_id.to_owned(), fingerprint);
+        for lane in &self.lanes {
+            if lane.drafts && lane.environment == environment_id {
+                self.metrics.canary_lane(
+                    &lane.id,
+                    CanaryLane {
+                        checked: true,
+                        ready: 0,
+                    },
+                );
+            }
+        }
+        tracing::info!(environment = environment_id, "canary checker attached");
+        self.stock_poke.notify_one();
+        self.judge_poke.notify_one();
     }
 
     fn fingerprint(&self, environment: &str) -> Option<String> {
@@ -288,7 +318,7 @@ impl CanaryDesk {
         let Some(lane) = self
             .lanes
             .iter()
-            .find(|lane| lane.id == lane_id && lane.checked)
+            .find(|lane| lane.id == lane_id && lane.drafts)
         else {
             return Ok(None);
         };
@@ -409,15 +439,19 @@ impl CanaryDesk {
     // ------------------------------------------------------------------ stock
 
     fn restock_all(&self) {
-        let mut checkers = lock(&self.checkers);
-        for (environment, checker) in checkers.iter() {
-            let fingerprint = checker.environment_fingerprint();
+        let entries: Vec<(String, CheckerSlot)> = lock(&self.checkers)
+            .iter()
+            .map(|(environment, slot)| (environment.clone(), slot.clone()))
+            .collect();
+        for (environment, slot) in &entries {
+            let fingerprint = lock(slot).environment_fingerprint();
             lock(&self.fingerprints).insert(environment.clone(), fingerprint);
         }
-        for lane in self.lanes.iter().filter(|lane| lane.checked) {
-            let Some(checker) = checkers.get_mut(&lane.environment) else {
+        for lane in self.lanes.iter().filter(|lane| lane.drafts) {
+            let Some(slot) = lock(&self.checkers).get(&lane.environment).cloned() else {
                 continue;
             };
+            let mut checker = lock(&slot);
             match self.restock(lane, checker.as_mut()) {
                 Ok(ready) => {
                     let ready = ready as u64;
@@ -537,12 +571,12 @@ async fn repeat(
 }
 
 pub async fn run_stock(desk: Arc<CanaryDesk>, shutdown: watch::Receiver<bool>) {
-    let never = Arc::new(Notify::new());
+    let poke = desk.stock_poke.clone();
     repeat(
         desk,
         CanaryDesk::restock_all,
         STOCK_INTERVAL,
-        never,
+        poke,
         shutdown,
     )
     .await;

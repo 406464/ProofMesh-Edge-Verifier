@@ -228,6 +228,7 @@ pub async fn start(
                     state_dir: config.state_dir.clone(),
                     metrics: metrics.clone(),
                     central,
+                    canaries: service.canaries,
                 };
                 server
                     .tasks

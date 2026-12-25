@@ -4,6 +4,7 @@
 pub mod admin_metrics;
 pub mod app;
 pub mod callback;
+pub mod canary_checker;
 pub mod central_review;
 pub mod central_setup;
 pub mod config;

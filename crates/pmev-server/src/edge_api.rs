@@ -20,7 +20,7 @@ mod upload;
 mod vault;
 
 pub use assign::EdgeEnvironment;
-pub use canary::Checkers;
+pub use canary::{CanaryDesk, Checkers};
 pub use packs::PackIndex;
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
@@ -39,7 +39,6 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use canary::CanaryDesk;
 use chunks::{Chunks, Sender};
 use dispatch::{Demand, Dispatcher, Offer};
 use handle::Handles;
@@ -512,6 +511,7 @@ pub struct EdgeService {
     /// `None` without a pack trust root.
     pub packs: Option<Arc<PackIndex>>,
     pub scheduler: Arc<Scheduler>,
+    pub canaries: Arc<CanaryDesk>,
 }
 
 #[derive(Debug)]
@@ -592,11 +592,13 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             prewarm.push(pack.clone());
         }
     }
+    let judge = Arc::new(Notify::new());
     let desk = Arc::new(CanaryDesk::new(
         store.clone(),
         &served,
         hooks.checkers,
         metrics.clone(),
+        judge.clone(),
     ));
     let packs = config.pack_trust.clone().map(|trust| {
         Arc::new(PackIndex::new(
@@ -626,7 +628,6 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         wake.clone(),
     ));
     let settle = Arc::new(Notify::new());
-    let judge = Arc::new(Notify::new());
     let edge = Arc::new(Edge {
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
@@ -669,7 +670,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         Box::pin(settler.run(settle, shutdown.clone())),
         Box::pin(sweep_files(store, vault.clone(), chunks, shutdown.clone())),
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
-        Box::pin(canary::run_stock(desk, shutdown.clone())),
+        Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
     if let Some(packs) = &packs {
         tasks.push(Box::pin(load_packs(
@@ -687,6 +688,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         vault,
         packs,
         scheduler,
+        canaries: desk,
     })
 }
 
