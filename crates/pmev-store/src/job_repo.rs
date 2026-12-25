@@ -1519,7 +1519,7 @@ impl Store {
         now_ms: u64,
     ) -> Result<Vec<WaitingJob>> {
         let now = int(now_ms)?;
-        let limit = limit.min(1_024) as usize;
+        let limit = limit.min(1_024);
         self.read(|conn| {
             let mut out = Vec::new();
             // Seek on one more index column at each tie. A tuple comparison alone
@@ -1531,22 +1531,28 @@ impl Store {
                     params![lane_id, now, limit, c.priority, c.created_at_ms, c.job_id],
                     &mut out,
                 )?;
-                if out.len() < limit {
+                if out.len() < limit as usize {
                     append_waiting(
                         conn,
                         WAITING_LATER,
-                        params![lane_id, now, limit - out.len(), c.priority, c.created_at_ms],
+                        params![
+                            lane_id,
+                            now,
+                            limit - out.len() as u32,
+                            c.priority,
+                            c.created_at_ms
+                        ],
                         &mut out,
                     )?;
                 }
             }
             // A bound above the highest priority reads the first page in one seek.
             let below = after.map_or(256, |c| u16::from(c.priority));
-            if below > 0 && out.len() < limit {
+            if below > 0 && out.len() < limit as usize {
                 append_waiting(
                     conn,
                     WAITING_LOWER,
-                    params![lane_id, now, limit - out.len(), below],
+                    params![lane_id, now, limit - out.len() as u32, below],
                     &mut out,
                 )?;
             }
@@ -1803,7 +1809,7 @@ fn waiting_history(conn: &Connection, jobs: &mut [WaitingJob], now: i64) -> Resu
     let mut stmt = conn.prepare_cached(WAITING_HISTORY)?;
     let mut rows = stmt.query(params![ids, now])?;
     while let Some(row) = rows.next()? {
-        let job = &mut jobs[row.get::<_, usize>(0)?];
+        let job = &mut jobs[row.get::<_, u32>(0)? as usize];
         job.excluded_members
             .extend(row.get::<_, Option<String>>(1)?);
         job.spent_members.extend(row.get::<_, Option<String>>(2)?);
