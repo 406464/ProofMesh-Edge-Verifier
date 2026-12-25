@@ -732,7 +732,7 @@ mod tests {
         let v3_doc = sign_trust_root(&root_spec(3, &k3), &[k2.clone(), k3.clone()]).unwrap();
 
         let pack = pack();
-        let v2_manifest = sign_manifest(&pack.manifest, &[k2.clone()]).unwrap();
+        let v2_manifest = sign_manifest(&pack.manifest, std::slice::from_ref(&k2)).unwrap();
         let (manifest_url, _) = serve(v2_manifest);
         let envs = environments(&pack, &manifest_url);
         let root_hex = envs["env-v1"].base_packs[0].bao_root.clone();

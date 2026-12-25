@@ -2195,15 +2195,15 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
     let v2_doc = sign_trust_root(&make_root(2, &k2), &[k1, k2]).unwrap();
 
     // Local HTTP server serving published `v<N>.pmroot` files.
-    let published: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+    type PublishedRoots = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    let published: PublishedRoots = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/roots", listener.local_addr().unwrap());
     let app = Router::new()
         .route(
             "/roots/{name}",
             get(
-                |State(files): State<Arc<Mutex<HashMap<String, Vec<u8>>>>>,
-                 UrlPath(name): UrlPath<String>| async move {
+                |State(files): State<PublishedRoots>, UrlPath(name): UrlPath<String>| async move {
                     match files.lock().unwrap().get(&name).cloned() {
                         Some(bytes) => (StatusCode::OK, bytes).into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
