@@ -609,8 +609,9 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
                     3 => ("quarantined", 0),
                     _ => ("active", 180_000),
                 };
+                let seen_at = i64::try_from(now - age).unwrap();
                 insert
-                    .execute(rusqlite::params![format!("node-{i}"), trust, now - age])
+                    .execute(rusqlite::params![format!("node-{i}"), trust, seen_at])
                     .unwrap();
             }
         }
