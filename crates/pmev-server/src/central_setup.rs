@@ -4,7 +4,7 @@
 
 use crate::canary_checker::{CanaryCheckerLimits, CenterCanaryChecker};
 use crate::central_review::{alert, CentralKernels, CentralReview};
-use crate::edge_api::{CanaryDesk, EdgeConfig};
+use crate::edge_api::{CanaryDesk, EdgeConfig, PackIndex};
 use crate::http_util::stopped;
 use crate::metrics::Metrics;
 use crate::statement_compiler::{
@@ -376,6 +376,7 @@ pub struct CentralSetup {
     pub metrics: Arc<Metrics>,
     pub central: Arc<CentralReview>,
     pub canaries: Arc<CanaryDesk>,
+    pub packs: Option<Arc<PackIndex>>,
 }
 
 /// Attach one environment after the other while the server already listens, then wait for
@@ -399,9 +400,12 @@ fn attach_all(setup: &CentralSetup, stop: &Arc<AtomicBool>) {
             return;
         }
         // Both were checked by `read_config`.
-        let (Some(offered), Some(trust)) =
-            (setup.edge.environments.get(id), &setup.edge.pack_trust)
-        else {
+        let trust = setup
+            .packs
+            .as_ref()
+            .map(|packs| packs.trust_store())
+            .or_else(|| setup.edge.pack_trust.clone());
+        let (Some(offered), Some(trust)) = (setup.edge.environments.get(id), trust) else {
             continue;
         };
         let name = hex::encode(&Sha256::digest(id.as_bytes())[..8]);
@@ -410,7 +414,7 @@ fn attach_all(setup: &CentralSetup, stop: &Arc<AtomicBool>) {
             id,
             environment,
             &offered.toolchain,
-            trust,
+            &trust,
             &directory,
             setup.metrics.clone(),
             stop,

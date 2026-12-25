@@ -245,6 +245,8 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         max_kproof_bytes: 64 << 20,
         upload_stall: Duration::from_secs(120),
         pack_trust: Some(pack.trust.clone()),
+        trust_root_base_url: None,
+        min_trust_root_version: None,
     };
     // A server that was just stopped may take a moment to let go of the store.
     let end = Instant::now() + Duration::from_secs(20);

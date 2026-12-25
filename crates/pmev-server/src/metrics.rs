@@ -42,6 +42,12 @@ pub struct Metrics {
     formal_limits: Mutex<HashMap<(FormalLimit, String), Instant>>,
     /// Members whose machines count as the center. Set once at the start.
     pub central_members: Counter,
+    /// Active pack trust root version (0 when pack trust root is not configured).
+    trust_root_version: AtomicU64,
+    /// Heartbeats received from nodes reporting a missing or outdated trust root version.
+    pub outdated_trust_root_heartbeats: Counter,
+    /// Workers recently seen with a missing or outdated trust root version (counted only).
+    outdated_trust_root_nodes: Mutex<HashMap<String, Instant>>,
 }
 
 /// Why a member gets no formal jobs for a while.
@@ -145,6 +151,26 @@ impl Metrics {
     pub fn reviewed(&self, result: &'static str) {
         let mut reviews = self.reviews.lock().unwrap_or_else(PoisonError::into_inner);
         *reviews.entry(result).or_default() += 1;
+    }
+
+    /// Record the currently active pack trust root version.
+    pub fn set_trust_root_version(&self, version: u64) {
+        self.trust_root_version.store(version, Ordering::Relaxed);
+    }
+
+    /// Track whether a node reported an outdated (or missing) trust root version.
+    /// Worker IDs are never emitted in labels; only the aggregate count is exposed.
+    pub fn trust_root_status(&self, worker_id: &str, outdated: bool) {
+        let mut nodes = self
+            .outdated_trust_root_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if outdated {
+            nodes.insert(worker_id.to_owned(), Instant::now());
+            self.outdated_trust_root_heartbeats.add(1);
+        } else {
+            nodes.remove(worker_id);
+        }
     }
 
     /// Prometheus text format.
@@ -320,6 +346,41 @@ impl Metrics {
                 reason.as_str()
             );
         }
+        drop(limited);
+        header(
+            out,
+            "pmev_trust_root_version",
+            "gauge",
+            "Active pack trust root version (0 when pack trust root is not configured).",
+        );
+        let _ = writeln!(
+            out,
+            "pmev_trust_root_version {}",
+            self.trust_root_version.load(Ordering::Relaxed)
+        );
+        header(
+            out,
+            "pmev_outdated_trust_root_heartbeats_total",
+            "counter",
+            "Heartbeats from nodes holding a missing or outdated pack trust root version.",
+        );
+        let _ = writeln!(
+            out,
+            "pmev_outdated_trust_root_heartbeats_total {}",
+            self.outdated_trust_root_heartbeats.get()
+        );
+        header(
+            out,
+            "pmev_outdated_trust_root_nodes",
+            "gauge",
+            "Recently seen nodes reporting a missing or outdated pack trust root version.",
+        );
+        let mut outdated = self
+            .outdated_trust_root_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        outdated.retain(|_, seen| seen.elapsed() < NODE_SEEN);
+        let _ = writeln!(out, "pmev_outdated_trust_root_nodes {}", outdated.len());
     }
 }
 

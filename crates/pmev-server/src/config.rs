@@ -9,7 +9,7 @@ use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{is_valid_identifier, is_valid_secret, is_valid_worker_id};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -594,6 +594,36 @@ pub(crate) fn validate_origin(name: &str, raw: &str) -> Result<String, ConfigErr
     Ok(url.origin().ascii_serialization())
 }
 
+/// HTTPS anywhere, or plain HTTP to literal loopback (`127.0.0.1` or `[::1]`).
+/// May include a path prefix, but no credentials, query or fragment.
+pub(crate) fn validate_artifact_base_url(name: &str, raw: &str) -> Result<String, ConfigError> {
+    let invalid = || {
+        ConfigError(format!(
+            "{name} must be an https:// URL, or http:// on 127.0.0.1/[::1], without credentials or query"
+        ))
+    };
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(_)) => false,
+        None => return Err(invalid()),
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    let normalized = url.as_str().trim_end_matches('/').to_owned();
+    if normalized.len() > 2_000 || !normalized.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +815,135 @@ mod tests {
             "not a url",
         ] {
             assert!(validate_origin("X", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trust_root_rotation_env_vars_require_pack_trust_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let envs_file = dir.path().join("environments.json");
+        let pack = serde_json::json!({
+            "pack_id": "base",
+            "bao_root": "ab".repeat(32),
+            "size": 1024,
+            "r2_url": "https://packs.example.org/base.lcas",
+            "manifest_url": "https://packs.example.org/base.ltoc",
+            "manifest_size": 512,
+            "outboard_url": "https://packs.example.org/base.obao",
+            "p2p_peers": [],
+        });
+        std::fs::write(
+            &envs_file,
+            serde_json::json!({
+                "env-v1": { "toolchain": "leanprover/lean4:v4.36.0", "base_packs": [pack] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let trust_file = dir.path().join("trust.json");
+        let key_hex = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        std::fs::write(
+            &trust_file,
+            serde_json::json!({
+                "version": 1,
+                "base_keys": [key_hex],
+                "base_threshold": 1,
+                "extension_threshold": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut edge_vars = base(dir.path());
+        edge_vars.insert("PM_VERIFY_HOST_URL".into(), "http://127.0.0.1:8787".into());
+        edge_vars.insert("PM_VERIFY_HOST_CALLBACK_TOKEN".into(), OTHER.into());
+        edge_vars.insert("PM_VERIFY_EDGE_BIND".into(), "127.0.0.1:8792".into());
+        edge_vars.insert(
+            "PM_VERIFY_EDGE_ENVIRONMENTS".into(),
+            envs_file.to_str().unwrap().into(),
+        );
+
+        // Without PM_VERIFY_EDGE_PACK_TRUST_ROOT both new vars must be refused.
+        let mut missing_root = edge_vars.clone();
+        missing_root.insert(
+            "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL".into(),
+            "https://packs.example.org/roots".into(),
+        );
+        rejects(&missing_root, "PM_VERIFY_EDGE_PACK_TRUST_ROOT");
+
+        let mut missing_root_min = edge_vars.clone();
+        missing_root_min.insert("PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION".into(), "2".into());
+        rejects(&missing_root_min, "PM_VERIFY_EDGE_PACK_TRUST_ROOT");
+
+        // With pack trust root configured: valid HTTPS and loopback HTTP succeed.
+        edge_vars.insert(
+            "PM_VERIFY_EDGE_PACK_TRUST_ROOT".into(),
+            trust_file.to_str().unwrap().into(),
+        );
+        let mut valid = edge_vars.clone();
+        valid.insert(
+            "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL".into(),
+            "https://packs.example.org/roots/".into(),
+        );
+        valid.insert("PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION".into(), "3".into());
+        let loaded = load(&valid).unwrap();
+        let edge = loaded.edge.unwrap();
+        assert_eq!(
+            edge.trust_root_base_url.as_deref(),
+            Some("https://packs.example.org/roots")
+        );
+        assert_eq!(edge.min_trust_root_version, Some(3));
+
+        let mut loopback = edge_vars.clone();
+        loopback.insert(
+            "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL".into(),
+            "http://127.0.0.1:9000/roots".into(),
+        );
+        assert_eq!(
+            load(&loopback)
+                .unwrap()
+                .edge
+                .unwrap()
+                .trust_root_base_url
+                .as_deref(),
+            Some("http://127.0.0.1:9000/roots")
+        );
+
+        // Invalid values are refused.
+        for (key, value, needle) in [
+            (
+                "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL",
+                "http://packs.example.org/roots",
+                "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL",
+            ),
+            (
+                "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL",
+                "https://user:pw@packs.example.org/roots",
+                "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL",
+            ),
+            (
+                "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL",
+                "https://packs.example.org/roots?token=secret",
+                "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL",
+            ),
+            (
+                "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION",
+                "0",
+                "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION",
+            ),
+            (
+                "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION",
+                "abc",
+                "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION",
+            ),
+        ] {
+            let mut bad = edge_vars.clone();
+            bad.insert(key.into(), value.into());
+            rejects(&bad, needle);
         }
     }
 

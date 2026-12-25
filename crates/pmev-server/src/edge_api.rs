@@ -25,7 +25,7 @@ pub use packs::PackIndex;
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
 
-use crate::config::{ConfigError, ConnectionLimits, Env, LaneConfig};
+use crate::config::{validate_artifact_base_url, ConfigError, ConnectionLimits, Env, LaneConfig};
 use crate::http_util::{read_body, stopped, ApiError, BlockingGate};
 use crate::metrics::{FormalLimit, Metrics};
 use crate::now_ms;
@@ -139,6 +139,10 @@ pub struct EdgeConfig {
     pub max_kproof_bytes: u64,
     /// Keys that sign pack manifests. Without them the sizes in packs are unknown.
     pub pack_trust: Option<TrustStore>,
+    /// Base URL where signed `v<N>.pmroot` rotation documents are published (O1 / D42).
+    pub trust_root_base_url: Option<String>,
+    /// Minimum pack trust root version announced to nodes (O1 / D42).
+    pub min_trust_root_version: Option<u64>,
 }
 
 impl EdgeConfig {
@@ -168,6 +172,35 @@ impl EdgeConfig {
             .map_err(|reason| {
                 ConfigError::new(format!("PM_VERIFY_EDGE_PACK_TRUST_ROOT {reason}"))
             })?;
+        let trust_root_base_url = env
+            .optional("PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL")?
+            .map(|raw| {
+                if pack_trust.is_none() {
+                    return Err(ConfigError::new(
+                        "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL requires PM_VERIFY_EDGE_PACK_TRUST_ROOT",
+                    ));
+                }
+                validate_artifact_base_url("PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL", &raw)
+            })
+            .transpose()?;
+        let min_trust_root_version = match env.optional("PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION")? {
+            None => None,
+            Some(raw) => {
+                if pack_trust.is_none() {
+                    return Err(ConfigError::new(
+                        "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION requires PM_VERIFY_EDGE_PACK_TRUST_ROOT",
+                    ));
+                }
+                match raw.parse::<u64>() {
+                    Ok(version) if version >= 1 => Some(version),
+                    _ => {
+                        return Err(ConfigError::new(
+                            "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION must be an integer >= 1",
+                        ))
+                    }
+                }
+            }
+        };
         let number = |name, range, default| env.number(name, range, default);
         Ok(Some(Self {
             bind,
@@ -196,6 +229,8 @@ impl EdgeConfig {
                 64,
             )? << 20,
             pack_trust,
+            trust_root_base_url,
+            min_trust_root_version,
         }))
     }
 
@@ -229,7 +264,7 @@ fn read_environments(path: &Path) -> Result<BTreeMap<String, EdgeEnvironment>, &
             || packs.len() > pmev_contract::edge_v2::MAX_PACKS
             || ids.len() != packs.len()
             || packs.chunks(MAX_PREWARM_PACKS).any(|packs| {
-                heartbeat_answer(false, false, Advice::default(), packs)
+                heartbeat_answer(false, false, Advice::default(), packs, None, None)
                     .encode()
                     .is_err()
             })
@@ -470,6 +505,7 @@ struct Edge {
     uploading: Mutex<HashMap<String, String>>,
     dispatcher: Arc<Dispatcher>,
     scheduler: Arc<Scheduler>,
+    packs: Option<Arc<PackIndex>>,
     vault: Vault,
     chunks: Arc<Chunks>,
     staging: PathBuf,
@@ -601,9 +637,12 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         judge.clone(),
     ));
     let packs = config.pack_trust.clone().map(|trust| {
-        Arc::new(PackIndex::new(
+        Arc::new(PackIndex::with_rotation(
             trust,
             HttpFetcher::new(FetchConfig::default()),
+            Some(state_dir.join("trust-roots")),
+            config.trust_root_base_url.clone(),
+            Some(metrics.clone()),
         ))
     });
     let environments = config.environments.clone();
@@ -650,6 +689,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         uploading: Mutex::default(),
         dispatcher: dispatcher.clone(),
         scheduler: scheduler.clone(),
+        packs: packs.clone(),
         vault: vault.clone(),
         chunks: chunks.clone(),
         staging,
@@ -721,7 +761,8 @@ fn new_scheduler(
     })
 }
 
-/// Load the manifests once, repeating those that fail.
+/// Load the manifests once, repeating those that fail. When trust root rotation polling
+/// is enabled, continues polling periodically after manifests are loaded.
 async fn load_packs(
     packs: Arc<PackIndex>,
     environments: BTreeMap<String, EdgeEnvironment>,
@@ -729,6 +770,7 @@ async fn load_packs(
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     let environments = Arc::new(environments);
+    let poll_rotations = packs.polls_trust_root();
     loop {
         let (index, wanted) = (packs.clone(), environments.clone());
         let work = gate.run(move || Ok::<_, ApiError>(index.refresh(&wanted)));
@@ -736,7 +778,7 @@ async fn load_packs(
             () = stopped(&mut shutdown) => return,
             failed = work => failed,
         };
-        if failed == Ok(0) {
+        if failed == Ok(0) && !poll_rotations {
             return stopped(&mut shutdown).await;
         }
         tokio::select! {
@@ -1004,6 +1046,8 @@ fn heartbeat_answer(
     need_profile: bool,
     advice: Advice,
     packs: &[PackRef],
+    min_trust_root_version: Option<u64>,
+    trust_root_base_url: Option<String>,
 ) -> HeartbeatResponse {
     HeartbeatResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
@@ -1013,8 +1057,8 @@ fn heartbeat_answer(
         need_baseline: advice.need_baseline,
         custody_challenge: advice.custody_challenge,
         prewarm_packs: packs.to_vec(),
-        min_trust_root_version: None,
-        trust_root_base_url: None,
+        min_trust_root_version,
+        trust_root_base_url,
     }
 }
 
@@ -1030,6 +1074,7 @@ async fn heartbeat(
         .await?;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
+    let reported_trust_root = request.trust_root_version;
     let Identity {
         worker_id,
         member_id,
@@ -1037,6 +1082,21 @@ async fn heartbeat(
     } = caller.identity;
     if trusted {
         edge.metrics.node_toolchains(&worker_id, None);
+    }
+    let (min_trust_root_version, trust_root_base_url) = match &edge.packs {
+        Some(packs) => {
+            let current = packs.trust_root_version();
+            let min_ver = edge
+                .config
+                .min_trust_root_version
+                .map_or(current, |floor| current.max(floor));
+            (Some(min_ver), edge.config.trust_root_base_url.clone())
+        }
+        None => (None, None),
+    };
+    if let Some(min_ver) = min_trust_root_version {
+        let outdated = reported_trust_root.is_none_or(|version| version < min_ver);
+        edge.metrics.trust_root_status(&worker_id, outdated);
     }
     let (state, advice) = blocking(&edge.writes, move || {
         let result = match request.profile.clone() {
@@ -1073,6 +1133,8 @@ async fn heartbeat(
         state.is_none(),
         advice,
         &edge.prewarm,
+        min_trust_root_version,
+        trust_root_base_url,
     ))
 }
 
