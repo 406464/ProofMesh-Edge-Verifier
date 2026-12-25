@@ -19,10 +19,17 @@
 | WSL2：`pmev-server` 放进独立网络命名空间 | 连跑 5 轮全过 |
 
 - 整仓测试之后只改过 `crates/pmev-server/tests/edge_api.rs` 的一处过期断言（413 改为 400），随后两个平台都重跑了 `pmev-server`。
-- **`dev` 迭代补充验证（2026-12-25 深夜，WSL2 `StrataUbuntu` 独立网络命名空间）**：合入 D44（O1 信任根自动轮转、O3/O4.4 进程级内存预算与父 cgroup、真实 `CenterCanaryChecker` 接入、Finding P 复核公平性、`xtask gen-config`、Windows 安装脚本、DAG-L2 D39 门禁、D38 存储层模块索引）并经独立安全复审修复 2 High / 5 Medium / 2 Low 后：
-  - `cargo fmt --check`、`xtask check-layers`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 及 `pmev-cas --features publisher` clippy 全部通过（0 警告）。
-  - `cargo test --locked --workspace`（独立 `unshare -Urn` 网络命名空间，跳过因 root / 无用户 systemd D-Bus 不可测的 3 项）：**897 过，0 失败，50 忽略，3 跳过**；`pmev-cas --features publisher`：**94 过，0 失败，2 忽略，1 跳过**；`pmev-server --test edge_api` 38 项在独立网络命名空间连跑 20/20 全过（760/760）。
-  - Windows PowerShell 5.1：`deploy/scripts/install_home_worker.ps1` 语法解析 0 错误，隔离 `$env:LOCALAPPDATA` 端到端安装/升级配置合并/门限校验/卸载清理全部通过。Windows 原生 `rustc`/`cargo` 与需真实 Lean/Mathlib 的忽略用例未在此轮复跑。
+- **`dev` 迭代补充验证（2026-12-26 凌晨，WSL2 `StrataUbuntu` 24.04 + 非 root `Ubuntu` 22.04 `systemd-run --user`）**：合入 D44（O1 信任根自动轮转、O3/O4.4 进程级内存预算与父 cgroup、真实 `CenterCanaryChecker` 接入、Finding P 复核公平性、`xtask gen-config`、Windows 安装脚本、DAG-L2 D39 门禁、D38 存储层模块索引）并经独立安全复审修复 2 High / 5 Medium / 2 Low 后：
+  - **基础全仓门禁**：`cargo fmt --check`、`xtask check-layers`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 及 `pmev-cas --features publisher` clippy 全部通过（0 警告）；`cargo test --locked --workspace`（`StrataUbuntu` 独立 `unshare -Urn` 网络命名空间）**897 过，0 失败**，再于非 root `Ubuntu` 补跑全部 3 项先前跳过的权限/沙箱测试（`objects_are_read_only_and_named_by_hash`、`delegated_suite`、`hosts_without_user_namespaces_are_refused`）全过，合计 **900/900** 非忽略用例通过；`pmev-cas --features publisher` **94 过，0 失败**；`pmev-server --test edge_api` 38 项在独立网络命名空间连跑 **20/20** 全过（760/760）。
+  - **第 2 层上游真实客户端联调（`tools/host-e2e`）**：在独立回环网络命名空间对真实 `ProofMesh`（`pm-service` + `pm-router` v4.2.1，rev `42f7ba38`）联调 **10/10 全过**（`client.rs` 8/8、`callback.rs` 1/1、`plans.rs` 1/1）。
+  - **第 3 层真实 Lean 4.36.0 + 双内核 + 非 root Linux 沙箱 + 全链路 + 发布端到端**（官方 Lean 4.36.0 SHA-256 `2b7ab1ed...` + 固定 `sieve` `07954486` + 自编 `kproof-export`/`kproof-replay`）：
+    - `tools/kproof-export`：`lake test`（36 样本 + 单进程 1,296 对两两顺序跨请求零污染）与 `Issue446.lean` 通过；
+    - `pmev-arbiter`：`real_kernels` **5/5** 可运行项全过（仅缺未入库的 `PMEV_REPLAY_VULNERABLE` 1 项）、`statement_lock` **1/1**、`dag_closure` **2/2**（10 模块链与伪造闭包拦截）、`mutations.sh` **7/7** 安全变异全捕获；
+    - `pmev-sandbox`（非 root + `Delegate=yes` + Landlock ABI 3 + 真实 Lean 4.36.0）：`delegated_suite` **16/16**（含 `lean_toolchain_works_inside`）+ `hosts_without_user_namespaces_are_refused` **1/1** 全过；
+    - `pmev-worker`（非 root + `Delegate=yes`）：`kproof_exporter`、`lean_engine`（17 项真实 Lean 任务含超时与 cgroup 1024 MiB 真实 OOM 击杀）、`preload` **3/3** 全过；`deploy/release/e2e.sh`（配真实 `kproof-export`）端到端通过（多签发布、内嵌根 release 构建、`release_tool_output_is_accepted`、Linux 安装脚本）；
+    - `pmev-server`（非 root + `Delegate=yes`）：`statement_compiler`（非 Mathlib）**2/2** 全过；真实全链路 `full_chain`（`real_worker_real_lean_real_server`）**1/1** 通过（16.15 秒），日志实测确认 `pmev-worker: trust root ledger ready at v1` 与 `canary checker attached environment="env-v1"` 正常生效；
+    - Windows PowerShell 5.1：`deploy/scripts/install_home_worker.ps1` 语法解析 0 错误，隔离 `$env:LOCALAPPDATA` 端到端安装/升级配置合并/门限校验/卸载清理全部通过。
+  - **此轮仍未复跑**：Mathlib 12 GiB 基座用例、Windows 原生 `rustc`/`cargo` 与 AppContainer 沙箱用例。
 - 在 WSL2 的共用网络里，`pmev-server` 的测试会失败，`a_vanished_poll_does_not_hold_a_job` 尤其频繁（6 轮中 5 轮）。独立网络里没有出现，推测是 WSL 的回环转发没有及时传递断开，根因没有证实。请按 [SERVER.md](SERVER.md) 的命令在独立网络里跑，并在原生 Linux 上复核这一项。
 - 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。除上面的全链路外，最终代码上没有逐项重跑，较早的结果见各专题文档。
 - 两道 Mathlib 题签出 passed、Linux 上的全链路和各项性能数据来自模块负责人的报告，lead 没有复跑。
