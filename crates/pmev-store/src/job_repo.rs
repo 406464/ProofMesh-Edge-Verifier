@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 pub const PAYLOAD_FORMAT: u32 = 1;
 
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
-const MAX_RECEIPT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_RUN_BUDGET_MS: u64 = 30 * MAX_TTL_MS;
 /// See `StoreOptions::job_limit_ms`.
@@ -527,13 +527,14 @@ fn is_infra(class: FailureClass) -> bool {
 
 /// A lease joined with its job.
 pub(crate) struct Held {
-    job_id: i64,
+    pub(crate) job_id: i64,
     lane_id: String,
+    pub(crate) capability: String,
     envelope: String,
     payload_sha256: String,
-    state: InternalJobState,
+    pub(crate) state: InternalJobState,
     mode: VerificationMode,
-    canary: bool,
+    pub(crate) canary: bool,
     attempts: u32,
     max_attempts: u32,
     min_tier: MemoryTier,
@@ -565,7 +566,7 @@ pub(crate) struct Held {
     upload_extension_ms: Option<i64>,
     timeout_secs: u32,
     expires_at_ms: i64,
-    released: bool,
+    pub(crate) released: bool,
 }
 
 fn tier(value: i64) -> Result<MemoryTier> {
@@ -592,7 +593,7 @@ impl Held {
                     l.released_at_ms IS NOT NULL, l.started_at_ms, j.timeout_secs, j.trusted_only,
                     j.run_budget_ms, l.trusted, l.central_attempts,
                     j.transient_failures, j.created_at_ms, j.give_up_at_ms, j.preferred_tier,
-                    l.upload_extension_ms, j.center_confirms, j.center_only
+                    l.upload_extension_ms, j.center_confirms, j.center_only, j.capability
              FROM job_leases l JOIN jobs j USING (job_id) WHERE l.lease_id = ?1",
         )?;
         let mut rows = stmt.query([lease_id])?;
@@ -603,6 +604,7 @@ impl Held {
         Ok(Some(Self {
             job_id: r.get(0)?,
             lane_id: r.get(1)?,
+            capability: r.get(39)?,
             envelope: r.get(3)?,
             payload_sha256: r.get(4)?,
             state: parse_enum(r.get(5)?)?,
@@ -646,7 +648,7 @@ impl Held {
     }
 
     /// Load the lease named by a worker or the arbiter. Every field must match.
-    fn fenced(conn: &Connection, lease: &LeaseRef, worker_id: &str) -> Result<Self> {
+    pub(crate) fn fenced(conn: &Connection, lease: &LeaseRef, worker_id: &str) -> Result<Self> {
         let held =
             Self::load(conn, &lease.lease_id)?.ok_or(StoreError::StaleLease("unknown lease"))?;
         if held.lease != *lease || held.worker_id != worker_id {
@@ -2518,7 +2520,7 @@ fn apply_report(
 // ----------------------------------------------------------- central verdict
 
 /// Parse the signed payload and check that it is the receipt for this lease.
-fn check_receipt(held: &Held, signed: &SignedReceipt) -> Result<Receipt> {
+pub(crate) fn check_receipt(held: &Held, signed: &SignedReceipt) -> Result<Receipt> {
     let receipt: Receipt = serde_json::from_str(&signed.payload)
         .map_err(|_| StoreError::Invalid("signed payload is not a receipt"))?;
     // A `Value` would lose the key order if some crate enabled `preserve_order`.
@@ -2570,6 +2572,11 @@ impl Store {
         let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
             let held = Held::fenced(conn, &lease, &worker_id)?;
+            if held.capability == DAG_MODULE_CAPABILITY {
+                return Err(StoreError::VerdictNotPermitted(
+                    "modules of a dag are not signed yet",
+                ));
+            }
             if held.state == InternalJobState::Completed {
                 return replay_completion(conn, &held, &signed);
             }
@@ -2580,11 +2587,6 @@ impl Store {
                 return Err(StoreError::VerdictNotPermitted("job is a canary"));
             }
             let receipt = check_receipt(&held, &signed)?;
-            if receipt.capability == DAG_MODULE_CAPABILITY {
-                return Err(StoreError::VerdictNotPermitted(
-                    "modules of a dag are not signed yet",
-                ));
-            }
             let result = DraftResult {
                 outcome: receipt.outcome,
                 failure_class: receipt.failure_class,
@@ -2594,6 +2596,11 @@ impl Store {
             match result.outcome {
                 Outcome::NotRun => {
                     return Err(StoreError::VerdictNotPermitted("not_run settles nothing"))
+                }
+                Outcome::Passed if held.capability == DAG_CAPABILITY => {
+                    return Err(StoreError::VerdictNotPermitted(
+                        "use complete_dag_passed with a closure certificate",
+                    ))
                 }
                 Outcome::Passed if held.reported_outcome != Some(Outcome::Passed) => {
                     return Err(StoreError::VerdictNotPermitted(
@@ -3120,7 +3127,7 @@ pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64)
     Ok(revoked)
 }
 
-fn replay_completion(
+pub(crate) fn replay_completion(
     conn: &Connection,
     held: &Held,
     signed: &SignedReceipt,

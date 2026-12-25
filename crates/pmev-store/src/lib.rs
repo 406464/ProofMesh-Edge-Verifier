@@ -32,7 +32,13 @@
 //!   [`Store::open_quorum`], [`Store::update_quorum`], [`Store::quorum`],
 //!   [`Store::open_quorums`].
 //! - DAGs: [`Store::enqueue_dag`], [`Store::dag_source`], [`Store::dag`],
-//!   [`Store::save_dag`], [`Store::open_dags`], then [`Store::settle_dag`] and `complete`.
+//!   [`Store::save_dag`], [`Store::open_dags`], [`Store::conclude_dag_module`], then
+//!   [`Store::settle_dag`] with `complete` (failures/faults) or
+//!   [`Store::complete_dag_passed`] (full-closure verified pass).
+//! - Strategy-B module index (D38): [`verify_against_manifest_hashes`],
+//!   [`Store::put_modules`], [`Store::import_verified_modules`], [`Store::module`],
+//!   [`Store::modules_named`], [`Store::modules_for_names`],
+//!   [`Store::list_environment_modules`], [`Store::delete_environment_modules`].
 //! - Canaries: [`Store::insert_canary`], [`Store::ready_canaries`],
 //!   [`Store::outstanding_canary`], [`Store::assign_canary`], [`Store::member_saw_work`],
 //!   [`Store::reported_canaries`], [`Store::settle_canary`], [`Store::conclude_canary`],
@@ -66,7 +72,9 @@ pub use job_repo::{
     ResourceDecision, Submission, SubmitOutcome, SubmitReply, Verdict, VerificationMode,
     WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT,
 };
-pub use module_repo::ModuleArtifact;
+pub use module_repo::{
+    verify_against_manifest_hashes, ManifestModuleDigests, ModuleArtifact, ModuleIndexEntry,
+};
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
 pub use worker_repo::{
