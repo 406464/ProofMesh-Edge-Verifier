@@ -47,8 +47,10 @@ Host 单次请求超时 15 秒，遇到 5xx 或断连会用 `/v1/status` 确认�
 
 除计划书列出的三个入口外，还要兼容：
 
-- `GET /v1/stats`：用提交令牌鉴权，Host 超时 500 ms，响应上限 262144 字节（`pm-service/src/live/verifiers.rs`）。
+- `GET /v1/stats`：用提交令牌鉴权。Host 的统计客户端超时 500 ms，按块累计读取至 1,048,576 字节（含）。依据为 ProofMesh `d7605d17c922` 的 `rust/crates/pm-service/src/live/verifiers.rs:95–97,226–247`，其中 `MAX_POOL_RESPONSE_BYTES` 独立于三个业务接口的上限。
 - `POST /internal/verifiers/quarantine`：由本服务回调 Host，使用独立的隔离令牌（`pm-router/src/routes/account.rs:811-862`）。
+
+M7 影子期，旧主服务生成的 262,455 字节合成统计快照可由 Host 直读，原代理按业务上限读取时返回 502。因此仅 `pmev-shadow` 透传旧主服务 `GET /v1/stats` 时采用上述 1 MiB 上限，超限仍返回 502。统计不发送给候选服务，也不做裁决比对。三个业务接口、健康检查和候选服务的代理读取上限仍为 262,144 字节（业务客户端见同版 `rust/crates/pm-service/src/verifier/client.rs:527–538`）。Edge 自身生成的 v1 响应（含统计）仍严格小于 262,144 字节，遵守计划书 §2.1。
 
 内部状态 `verifying_central`、`awaiting_quorum` 对外一律映射为 `leased`；对外只出现 `queued`、`leased`、`completed`、`exhausted`。
 
