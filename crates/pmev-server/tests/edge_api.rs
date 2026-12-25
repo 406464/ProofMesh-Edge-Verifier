@@ -436,6 +436,7 @@ fn heartbeat(worker_id: &str, profile: bool) -> HeartbeatRequest {
             isp_region_tag: "test".into(),
         }),
         custody_response: None,
+        trust_root_version: None,
     }
 }
 

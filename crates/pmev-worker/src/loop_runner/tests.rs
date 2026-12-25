@@ -245,6 +245,8 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
                 prewarm_packs: Vec::new(),
+                min_trust_root_version: None,
+                trust_root_base_url: None,
             }
             .encode()
         }

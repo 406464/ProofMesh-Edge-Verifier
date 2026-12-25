@@ -532,6 +532,9 @@ pub struct HeartbeatRequest {
     pub profile: Option<NodeProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_response: Option<CustodyResponse>,
+    /// Current pack trust root version held by the node, when configured (O1 / D42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_root_version: Option<u64>,
 }
 
 edge_message!(HeartbeatRequest, 2 * 1024 * 1024, |m| {
@@ -548,8 +551,17 @@ edge_message!(HeartbeatRequest, 2 * 1024 * 1024, |m| {
             is_hex(&r.nonce, 64) && r.digest.as_ref().is_none_or(|d| is_hex(d, 64))
         }),
         "invalid custody_response",
+    )?;
+    check(
+        m.trust_root_version.is_none_or(|v| v >= 1),
+        "trust_root_version must be >= 1",
     )
 });
+
+/// Canonical URL for the signed trust root rotation document of `version`.
+pub fn trust_root_rotation_url(base_url: &str, version: u64) -> String {
+    format!("{}/v{version}.pmroot", base_url.trim_end_matches('/'))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -566,6 +578,13 @@ pub struct HeartbeatResponse {
     /// Packs worth fetching while idle.
     #[serde(default)]
     pub prewarm_packs: Vec<PackRef>,
+    /// Minimum pack trust root version required by the center (O1 / D42).
+    /// A node holding a lower version must rotate or stop accepting pack jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_trust_root_version: Option<u64>,
+    /// Base URL where signed rotation documents (`v<N>.pmroot`) can be fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_root_base_url: Option<String>,
 }
 
 edge_message!(HeartbeatResponse, 1024 * 1024, |m| {
@@ -580,7 +599,21 @@ edge_message!(HeartbeatResponse, 1024 * 1024, |m| {
         m.prewarm_packs.len() <= MAX_PREWARM_PACKS,
         "too many prewarm packs",
     )?;
-    validate_packs(&m.prewarm_packs)
+    validate_packs(&m.prewarm_packs)?;
+    check(
+        m.min_trust_root_version.is_none_or(|v| v >= 1),
+        "min_trust_root_version must be >= 1",
+    )?;
+    check(
+        m.trust_root_base_url
+            .as_deref()
+            .is_none_or(is_valid_artifact_url),
+        "invalid trust_root_base_url",
+    )?;
+    check(
+        m.trust_root_base_url.is_none() || m.min_trust_root_version.is_some(),
+        "trust_root_base_url requires min_trust_root_version",
+    )
 });
 
 // -------------------------------------------------------------------- claim

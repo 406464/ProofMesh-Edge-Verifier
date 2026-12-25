@@ -1011,6 +1011,8 @@ fn heartbeat_answer(
         need_baseline: advice.need_baseline,
         custody_challenge: advice.custody_challenge,
         prewarm_packs: packs.to_vec(),
+        min_trust_root_version: None,
+        trust_root_base_url: None,
     }
 }
 

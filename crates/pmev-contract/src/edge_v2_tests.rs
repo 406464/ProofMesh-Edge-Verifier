@@ -111,6 +111,7 @@ fn heartbeat() -> HeartbeatRequest {
             nonce: HEX64.into(),
             digest: None,
         }),
+        trust_root_version: Some(1),
     }
 }
 
@@ -251,6 +252,8 @@ fn every_message_round_trips() {
             nonce: HEX64.into(),
         }),
         prewarm_packs: vec![pack("p1")],
+        min_trust_root_version: Some(2),
+        trust_root_base_url: Some("https://r2.example/roots".into()),
     });
     round_trip(&claim());
     round_trip(&assignment());
@@ -833,4 +836,35 @@ fn derived_identifiers_match_known_values() {
     for bad in ["", "0123", &HEX64.to_uppercase(), &"é".repeat(32)] {
         assert_eq!(module_key64(bad), None);
     }
+}
+
+#[test]
+fn trust_root_fields_are_validated() {
+    let req = round_trip(&heartbeat());
+    rejects::<HeartbeatRequest>(&req, "/trust_root_version", json!(0));
+
+    let resp = round_trip(&HeartbeatResponse {
+        protocol_version: 2,
+        drain: false,
+        next_heartbeat_secs: 15,
+        need_profile: false,
+        need_baseline: false,
+        custody_challenge: None,
+        prewarm_packs: Vec::new(),
+        min_trust_root_version: Some(3),
+        trust_root_base_url: Some("https://r2.example/roots".into()),
+    });
+    rejects::<HeartbeatResponse>(&resp, "/min_trust_root_version", json!(0));
+    rejects::<HeartbeatResponse>(&resp, "/trust_root_base_url", json!("http://evil.example/roots"));
+    rejects::<HeartbeatResponse>(&resp, "/min_trust_root_version", json!(null));
+
+    // Loopback HTTP is allowed for local testing, and trailing slashes are normalized.
+    assert_eq!(
+        trust_root_rotation_url("https://r2.example/roots/", 4),
+        "https://r2.example/roots/v4.pmroot"
+    );
+    assert_eq!(
+        trust_root_rotation_url("http://127.0.0.1:9000/roots", 2),
+        "http://127.0.0.1:9000/roots/v2.pmroot"
+    );
 }

@@ -440,6 +440,7 @@ pub fn first_heartbeat(worker_id: &str) -> HeartbeatRequest {
         cache: CacheReport::default(),
         profile: Some(node_profile()),
         custody_response: None,
+        trust_root_version: None,
     }
 }
 

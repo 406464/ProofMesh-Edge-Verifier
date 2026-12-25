@@ -468,6 +468,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 cache: cache.next(self.engine.store()),
                 profile: send_profile.then(|| self.profile.clone()),
                 custody_response: custody.clone(),
+                trust_root_version: None,
             };
             let wait = match self.client.heartbeat(&request) {
                 Ok(reply) => {

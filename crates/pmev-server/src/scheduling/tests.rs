@@ -197,6 +197,7 @@ impl Rig {
             },
             profile: None,
             custody_response: None,
+            trust_root_version: None,
         };
         self.scheduler.heartbeat(node.trusted, &request).unwrap()
     }
