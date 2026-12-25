@@ -293,6 +293,73 @@ fn a_compiled_submission_is_locked_and_signed() {
     assert!(review.needs_confirmation() && review.certificate_is_invalid());
 }
 
+/// D46 (Route A): official Lean 4.36.0 `kproof-replay` + statement lock WITHOUT `sieve`.
+/// Needs only `PMEV_TOOLCHAIN` and `PMEV_REPLAY` (no `PMEV_SIEVE`).
+#[test]
+#[ignore = "needs Lean 4.36.0 in PMEV_TOOLCHAIN and kproof-replay in PMEV_REPLAY"]
+fn official_only_locks_accepts_control_and_rejects_counterexamples() {
+    let programs = tempfile::tempdir().unwrap();
+    let from = variable("PMEV_REPLAY");
+    let replay = programs.path().join(from.file_name().unwrap());
+    fs::copy(&from, &replay).unwrap();
+    let replay_sha256 = hash_file(&replay, u64::MAX).unwrap();
+    let installation = Installation {
+        sieve: PathBuf::new(),
+        sieve_sha256: String::new(),
+        replay,
+        replay_sha256,
+        toolchain: variable("PMEV_TOOLCHAIN"),
+        limits: real_limits(1),
+    };
+    let center = Center::new();
+    let official = Arc::new(
+        ReplayPool::start(
+            installation.replay_config(),
+            installation.base(),
+            &center.staging,
+        )
+        .unwrap(),
+    );
+    let ready = Duration::from_secs(300);
+    assert!(official.wait_ready(ready));
+
+    // 1. Open-gate checks on counterexamples: CONTROL passes; issue446 GAP, D27 pair, and
+    //    forged Nat.add are all refused by official Lean 4.36.0.
+    let open = official_only_reviewer(&center, &official);
+    let ok = open.review(&center.goal(CONTROL));
+    assert_eq!(center.receipt(&ok).outcome, Outcome::Passed);
+
+    for (bytes, root, statement) in [
+        (GAP, "Gap.goal", "1 = 1"),
+        (UNLISTED_RECURSOR, "Forge.goal", "1 = 1"),
+        (FAKE_RECURSOR, "Forge.goal", "1 = 2"),
+        (FORGED_NAT_ADD, "Gap.goal", "1 + 1 = 1"),
+    ] {
+        let review = open.review(&center.job("edge-1", bytes, payload(root, statement)));
+        println!("official-only {statement}: {:?}", review.refusal());
+        assert!(!review.passed());
+    }
+
+    // 2. Full guard + statement lock + official replay on compiled Lean submission.
+    let locked = FinalReviewer::new_official_only(
+        center.config(),
+        Arc::new(Compiler(Ok(STATEMENTS))),
+        official.clone(),
+        center.staging.clone(),
+        center.alert(),
+    );
+    let passed = locked.review(&center.job("edge-1", SUBMISSION, node_payload()));
+    assert_eq!(center.receipt(&passed).outcome, Outcome::Passed);
+
+    let weaker = locked.review(&center.job("edge-1", WEAKER, node_payload()));
+    let refusal = weaker.refusal().unwrap();
+    assert_eq!(refusal.basis, Basis::Kernels);
+    assert_eq!(refusal.class, FailureClass::ProofRejected);
+    assert!(refusal.detail.contains("proofMeshWitness.w0"));
+    assert!(weaker.needs_confirmation() && weaker.certificate_is_invalid());
+    assert_eq!(official.status().starts, 1);
+}
+
 /// D27 in a single process. `PMEV_REPLAY_VULNERABLE` is a tool from before the repair.
 #[test]
 #[ignore = "needs the replay tool and an early build of it"]

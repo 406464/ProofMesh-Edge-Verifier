@@ -152,6 +152,28 @@ pub fn install(
     extra: &[(&str, &[u8])],
     key: &SigningKey,
 ) -> PathBuf {
+    install_with_secondary(dir, environment_id, toolchain, extra, key, true)
+}
+
+/// Same as [`install`] without a secondary `sieve` kernel (D46 official-only mode).
+pub fn install_official_only(
+    dir: &Path,
+    environment_id: &str,
+    toolchain: &str,
+    extra: &[(&str, &[u8])],
+    key: &SigningKey,
+) -> PathBuf {
+    install_with_secondary(dir, environment_id, toolchain, extra, key, false)
+}
+
+fn install_with_secondary(
+    dir: &Path,
+    environment_id: &str,
+    toolchain: &str,
+    extra: &[(&str, &[u8])],
+    key: &SigningKey,
+    include_sieve: bool,
+) -> PathBuf {
     let suffix = std::env::consts::EXE_SUFFIX;
     let lean = dir.join("lean");
     for (relative, path) in files(&setting("PMEV_TEST_LEAN")) {
@@ -175,27 +197,38 @@ pub fn install(
         .filter(|(relative, _)| is_native(relative))
         .map(|(relative, path)| (relative, sha256(&path).into()))
         .collect();
-    let config = json!({
-        environment_id: {
-            "lean": lean,
-            "native": native,
-            "exporter": program("PMEV_KPROOF_EXPORT", "kproof-export"),
-            "library": [
-                sign_library(&lean.join("lib").join("lean"), "lean", toolchain, key, dir),
-                sign_library(&modules, "modules", toolchain, key, dir),
-            ],
-            "sieve": program("PMEV_SIEVE", "fast-lean-kernel"),
-            "replay": program("PMEV_REPLAY", "kproof-replay"),
-            "preload": ["Init"],
-            "resources": {
-                "kernel_threads": 2,
-                "kernel_memory_mb": 4096,
-                "compiler_memory_mb": 2048,
-                "startup_secs": 120,
-                "check_secs": 120,
-            },
-        },
-    });
+    let mut env_obj = serde_json::Map::new();
+    env_obj.insert("lean".into(), json!(lean));
+    env_obj.insert("native".into(), Value::Object(native));
+    env_obj.insert(
+        "exporter".into(),
+        program("PMEV_KPROOF_EXPORT", "kproof-export"),
+    );
+    env_obj.insert(
+        "library".into(),
+        json!([
+            sign_library(&lean.join("lib").join("lean"), "lean", toolchain, key, dir),
+            sign_library(&modules, "modules", toolchain, key, dir),
+        ]),
+    );
+    if include_sieve {
+        env_obj.insert("sieve".into(), program("PMEV_SIEVE", "fast-lean-kernel"));
+    }
+    env_obj.insert("replay".into(), program("PMEV_REPLAY", "kproof-replay"));
+    env_obj.insert("preload".into(), json!(["Init"]));
+    env_obj.insert(
+        "resources".into(),
+        json!({
+            "kernel_threads": 2,
+            "kernel_memory_mb": 4096,
+            "compiler_memory_mb": 2048,
+            "startup_secs": 120,
+            "check_secs": 120,
+        }),
+    );
+    let mut root = serde_json::Map::new();
+    root.insert(environment_id.to_owned(), Value::Object(env_obj));
+    let config = Value::Object(root);
     let file = dir.join("central.json");
     fs::write(&file, config.to_string()).unwrap();
     file

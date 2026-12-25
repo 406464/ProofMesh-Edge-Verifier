@@ -64,10 +64,11 @@ pub struct CentralReviewSetup<'a> {
     pub wake: Arc<Notify>,
 }
 
-/// All that decides for one environment. `sieve` and `official` are those of `reviewer`.
+/// All that decides for one environment. `official` is always required; `sieve` is an optional
+/// secondary independent kernel (decision D46).
 pub struct CentralKernels {
     pub reviewer: Arc<FinalReviewer>,
-    pub sieve: Arc<KernelPool>,
+    pub sieve: Option<Arc<KernelPool>>,
     pub official: Arc<ReplayPool>,
     /// Reviews at the same time.
     pub threads: usize,
@@ -76,16 +77,17 @@ pub struct CentralKernels {
 struct Attached {
     // Dropped first, because its threads use the pools.
     service: ReviewService,
-    sieve: Arc<KernelPool>,
+    sieve: Option<Arc<KernelPool>>,
     official: Arc<ReplayPool>,
     threads: usize,
 }
 
 impl Attached {
-    /// An attempt counts even if no kernel was there to take the file, so wait for both.
+    /// An attempt counts even if no kernel was there to take the file, so wait for every
+    /// configured kernel pool to serve.
     fn ready(&self) -> bool {
         let serves = |status: PoolStatus| status.idle + status.busy > 0;
-        serves(self.sieve.status()) && serves(self.official.status())
+        self.sieve.as_ref().is_none_or(|s| serves(s.status())) && serves(self.official.status())
     }
 }
 

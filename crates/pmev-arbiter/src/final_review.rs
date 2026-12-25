@@ -2,8 +2,10 @@
 //!
 //! The text guard runs on the authoritative payload. The proof comes from an edge worker, so
 //! the statement lock compares it with the frozen statements and names the exact bytes that
-//! both kernels then check. A passed review can only be built from the results of all four
-//! steps (docs/DECISIONS.md D16 to D18).
+//! the kernel(s) then check. A passed review always requires the text guard, center statement
+//! compilation + statement lock, and official Lean 4.36.0 kernel replay (`kproof-replay`),
+//! plus an optional independent secondary kernel (such as `sieve`) when configured
+//! (docs/DECISIONS.md D16 to D18, D46).
 
 use std::fmt;
 use std::fs;
@@ -91,15 +93,17 @@ impl StatementGate for CompiledStatements {
     }
 }
 
-/// Both kernels, so that the tests can replace them. The results carry private fields, hence
-/// nobody outside this crate can make one up.
+/// Official Lean kernel plus optional independent secondary kernel, so that the tests can
+/// replace them. The results carry private fields, hence nobody outside this crate can make
+/// one up.
 trait Kernels: Send + Sync {
+    /// Optional independent secondary kernel (e.g., `sieve`). `None` means official-only mode (D46).
     fn check(
         &self,
         proof: &StagedProof,
         roots: &[String],
         imports: &[String],
-    ) -> Result<KernelAccepted, KernelFailure>;
+    ) -> Option<Result<KernelAccepted, KernelFailure>>;
 
     fn replay(
         &self,
@@ -110,7 +114,7 @@ trait Kernels: Send + Sync {
 }
 
 struct Pools {
-    sieve: Arc<KernelPool>,
+    secondary: Option<Arc<KernelPool>>,
     official: Arc<ReplayPool>,
 }
 
@@ -120,16 +124,17 @@ impl Kernels for Pools {
         proof: &StagedProof,
         roots: &[String],
         imports: &[String],
-    ) -> Result<KernelAccepted, KernelFailure> {
-        match self.sieve.check(proof, roots) {
+    ) -> Option<Result<KernelAccepted, KernelFailure>> {
+        let secondary = self.secondary.as_ref()?;
+        Some(match secondary.check(proof, roots) {
             Err(failure)
                 if failure.kind == KernelFailureKind::MissingDependency
-                    && self.sieve.needs_oneshot(imports) =>
+                    && secondary.needs_oneshot(imports) =>
             {
-                self.sieve.check_oneshot(proof, roots, imports)
+                secondary.check_oneshot(proof, roots, imports)
             }
             other => other,
-        }
+        })
     }
 
     fn replay(
@@ -168,7 +173,7 @@ pub enum Basis {
     Evidence,
     /// The file does not prove the frozen statements.
     Statement,
-    /// Both kernels refuse the bytes of the worker.
+    /// The configured kernel(s) refuse the bytes of the worker.
     Kernels,
     /// One kernel accepts what the other refuses.
     Disagreement,
@@ -212,7 +217,8 @@ pub struct Disagreement {
     pub sample: Result<PathBuf, String>,
 }
 
-/// All four confirmations over the same bytes. There is no other way to a passed review.
+/// Confirmations over the exact locked bytes (guard + statement lock + official replay,
+/// plus the secondary kernel whenever configured). There is no other way to a passed review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PassedEvidence {
     kernel_sha256: String,
@@ -232,6 +238,22 @@ impl PassedEvidence {
             && sieve.sha256() == bytes
             && official.sha256() == bytes
             && sieve.roots() == locked.roots
+            && official.roots() == locked.roots;
+        consistent.then(|| Self {
+            kernel_sha256: bytes.to_owned(),
+            foreign_inductives: locked.foreign_inductives.clone(),
+        })
+    }
+
+    fn new_official_only(
+        guarded: &GuardedSource,
+        locked: &LockedInput,
+        official: &ReplayAccepted,
+    ) -> Option<Self> {
+        let bytes = locked.kernel.sha256();
+        let consistent = !guarded.target_constants.is_empty()
+            && covers(&locked.roots, &guarded.target_constants)
+            && official.sha256() == bytes
             && official.roots() == locked.roots;
         consistent.then(|| Self {
             kernel_sha256: bytes.to_owned(),
@@ -426,6 +448,7 @@ pub struct FinalReviewer {
 }
 
 impl FinalReviewer {
+    /// Dual-kernel constructor (`sieve` + official Lean 4.36.0 `kproof-replay`).
     /// `staging` must be the one that both pools were started with. `alert` is called for
     /// every disagreement between the kernels.
     pub fn new(
@@ -436,8 +459,36 @@ impl FinalReviewer {
         staging: Arc<Staging>,
         alert: impl Fn(&Disagreement) + Send + Sync + 'static,
     ) -> Self {
+        Self::with_optional_secondary(config, compiler, Some(sieve), official, staging, alert)
+    }
+
+    /// Official-only constructor (decision D46): requires guard, center statement compilation,
+    /// statement lock, and official Lean 4.36.0 `kproof-replay` without a secondary kernel.
+    pub fn new_official_only(
+        config: ReviewerConfig,
+        compiler: Arc<dyn StatementCompiler>,
+        official: Arc<ReplayPool>,
+        staging: Arc<Staging>,
+        alert: impl Fn(&Disagreement) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_optional_secondary(config, compiler, None, official, staging, alert)
+    }
+
+    /// General constructor with an optional independent secondary kernel (decision D46).
+    /// Official Lean 4.36.0 `kproof-replay` is always mandatory.
+    pub fn with_optional_secondary(
+        config: ReviewerConfig,
+        compiler: Arc<dyn StatementCompiler>,
+        secondary: Option<Arc<KernelPool>>,
+        official: Arc<ReplayPool>,
+        staging: Arc<Staging>,
+        alert: impl Fn(&Disagreement) + Send + Sync + 'static,
+    ) -> Self {
         let gate = Box::new(CompiledStatements(compiler));
-        let kernels = Box::new(Pools { sieve, official });
+        let kernels = Box::new(Pools {
+            secondary,
+            official,
+        });
         Self::with_kernels(config, gate, kernels, staging, Box::new(alert))
     }
 
@@ -529,7 +580,6 @@ impl FinalReviewer {
         staged: &StagedProof,
     ) -> Result<PassedEvidence, Refusal> {
         let inconclusive = |kernel: &str, failure: &KernelFailure| {
-            // Only two kernels together may blame the proof.
             let class = match failure.class() {
                 FailureClass::ProofRejected => FailureClass::Environment,
                 class => class,
@@ -547,6 +597,28 @@ impl FinalReviewer {
             )
         };
         let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
+        let Some(sieve) = sieve else {
+            // Official-only mode (D46): no secondary kernel configured; guard, center statement
+            // compilation, statement lock, and official Lean 4.36.0 replay decide.
+            let official = self.kernels.replay(staged, &locked.roots, &guarded.imports);
+            return match official {
+                Ok(second) => PassedEvidence::new_official_only(guarded, locked, &second)
+                    .ok_or_else(|| {
+                        let why = "the confirmation is about another proof";
+                        Refusal::environment(Basis::Infrastructure, why)
+                    }),
+                Err(ReplayFailure::NotChecked(failure)) => Err(inconclusive("official", &failure)),
+                Err(ReplayFailure::Refused(failure)) if refutes(failure.kind) => {
+                    let detail = format!("official: {failure}");
+                    Err(Refusal::new(
+                        Basis::Kernels,
+                        FailureClass::ProofRejected,
+                        &detail,
+                    ))
+                }
+                Err(ReplayFailure::Refused(failure)) => Err(inconclusive("official", &failure)),
+            };
+        };
         if let Err(failure) = &sieve {
             if !refutes(failure.kind) {
                 return Err(inconclusive("sieve", failure));

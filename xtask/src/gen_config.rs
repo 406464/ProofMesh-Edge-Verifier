@@ -33,7 +33,7 @@ usage: xtask gen-config <subcommand> [options]
   environments --env-id <id> --toolchain <tc> --packs-tsv <path> --base-url <url>
                [--packs-dir <dir>] [--merge] [--out <file>]
 
-  central      --env-id <id> --lean <dir> --exporter <bin> --sieve <bin> --replay <bin>
+  central      --env-id <id> --lean <dir> --exporter <bin> --replay <bin> [--sieve <bin>]
                --library <dir=packs.tsv> [--library <dir2=packs2.tsv> ...]
                --preload <Mod> [--preload <Mod2> ...] [--merge] [--out <file>]
 
@@ -116,7 +116,8 @@ pub struct CentralEnvironmentDoc {
     pub native: BTreeMap<String, String>,
     pub exporter: ProgramDoc,
     pub library: Vec<LibraryDirDoc>,
-    pub sieve: ProgramDoc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sieve: Option<ProgramDoc>,
     pub replay: ProgramDoc,
     pub preload: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +175,7 @@ fn run(args: Vec<String>) -> Result<()> {
             let env_id = options.one("env-id")?;
             let lean = PathBuf::from(options.one("lean")?);
             let exporter = PathBuf::from(options.one("exporter")?);
-            let sieve = PathBuf::from(options.one("sieve")?);
+            let sieve = options.maybe("sieve")?.map(PathBuf::from);
             let replay = PathBuf::from(options.one("replay")?);
             let library_specs = options.many("library");
             let preloads = options.many("preload");
@@ -186,7 +187,13 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let libraries = parse_library_specs(&library_specs)?;
             let central_doc = build_central_environment(
-                &env_id, &lean, &exporter, &sieve, &replay, &libraries, &preloads,
+                &env_id,
+                &lean,
+                &exporter,
+                sieve.as_deref(),
+                &replay,
+                &libraries,
+                &preloads,
             )?;
             emit_config_map(
                 env_id,
@@ -654,7 +661,7 @@ pub fn build_central_environment(
     env_id: &str,
     lean_dir: &Path,
     exporter: &Path,
-    sieve: &Path,
+    sieve: Option<&Path>,
     replay: &Path,
     libraries: &[(PathBuf, PathBuf)],
     preloads: &[String],
@@ -723,7 +730,9 @@ pub fn build_central_environment(
             ));
         }
     }
-    let sieve_doc = describe_program("sieve", sieve)?;
+    let sieve_doc = sieve
+        .map(|path| describe_program("sieve", path))
+        .transpose()?;
     let replay_doc = describe_program("replay", replay)?;
 
     let expected_lean_lib = lean_abs.join("lib").join("lean");
@@ -1149,10 +1158,36 @@ mod tests {
         let env = &config["lean436"];
         assert!(env.lean.is_absolute());
         assert_eq!(env.exporter.sha256, sha(b"exporter-bin"));
-        assert_eq!(env.sieve.sha256, sha(b"sieve-bin"));
+        assert_eq!(env.sieve.as_ref().unwrap().sha256, sha(b"sieve-bin"));
         assert_eq!(env.replay.sha256, sha(b"replay-bin"));
         assert_eq!(env.preload, ["Init", "Mathlib"]);
         assert_eq!(env.resources, None);
+
+        // D46: omitting --sieve produces a valid official-only central.json with no `sieve` field.
+        let out_official = tmp.path().join("central-official-only.json");
+        run(vec![
+            "central".into(),
+            "--env-id".into(),
+            "lean436".into(),
+            "--lean".into(),
+            lean.to_str().unwrap().into(),
+            "--exporter".into(),
+            exporter.to_str().unwrap().into(),
+            "--replay".into(),
+            replay.to_str().unwrap().into(),
+            "--library".into(),
+            format!("{}={}", lib_lean.display(), tsv_lean.display()),
+            "--preload".into(),
+            "Init".into(),
+            "--out".into(),
+            out_official.to_str().unwrap().into(),
+        ])
+        .unwrap();
+        let raw_official = fs::read_to_string(&out_official).unwrap();
+        assert!(!raw_official.contains("\"sieve\""));
+        let official_cfg: CentralConfigDoc = serde_json::from_str(&raw_official).unwrap();
+        assert_eq!(official_cfg["lean436"].sieve, None);
+        assert_eq!(official_cfg["lean436"].replay.sha256, sha(b"replay-bin"));
 
         let expected_native = BTreeMap::from([
             ("bin/lean".to_owned(), sha(b"lean-binary")),
@@ -1191,7 +1226,7 @@ mod tests {
             "env1",
             &lean,
             &exporter,
-            &ok_bin,
+            Some(&ok_bin),
             &missing,
             &[(lib.clone(), tsv.clone())],
             &["Init".into()],
@@ -1204,7 +1239,7 @@ mod tests {
             "env1",
             &lean,
             &exporter,
-            &ok_bin,
+            Some(&ok_bin),
             &ok_bin,
             &[(lib.clone(), tsv.clone())],
             &["../Evil".into()],
@@ -1218,7 +1253,7 @@ mod tests {
             "env1",
             &lean,
             &exporter,
-            &ok_bin,
+            None,
             &ok_bin,
             &[(lib, tsv.clone())],
             &["Init".into()],
@@ -1234,7 +1269,7 @@ mod tests {
             "env1",
             &lean,
             &exporter,
-            &ok_bin,
+            None,
             &ok_bin,
             &[(other_lib, tsv)],
             &["Init".into()],
@@ -1265,7 +1300,7 @@ mod tests {
             "env1",
             &lean,
             &bin,
-            &bin,
+            Some(&bin),
             &bin,
             &[(lib, tsv)],
             &["Init".into()],

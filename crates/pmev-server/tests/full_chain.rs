@@ -26,7 +26,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use central_files::{install, setting, sha256};
+use central_files::{install, install_official_only, setting, sha256};
 use common::*;
 use ed25519_dalek::SigningKey;
 use pm_host_judge::{verify_signed_status, TrustedJobStatus, VerifierRequestEnvelope};
@@ -598,6 +598,19 @@ async fn until<T>(
 #[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN (a private copy of Lean 4.36.0), \
             PMEV_KPROOF_EXPORT, PMEV_SIEVE and PMEV_REPLAY"]
 async fn real_worker_real_lean_real_server() {
+    run_full_chain(true).await;
+}
+
+/// D46 (Route A): full real server + real worker + real Lean 4.36.0 + real `kproof-export` +
+/// real official `kproof-replay` WITHOUT `PMEV_SIEVE`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN (a private copy of Lean 4.36.0), \
+            PMEV_KPROOF_EXPORT and PMEV_REPLAY (no PMEV_SIEVE)"]
+async fn real_worker_real_lean_real_server_official_only() {
+    run_full_chain(false).await;
+}
+
+async fn run_full_chain(with_sieve: bool) {
     let published = publish().await;
     let dir = tempfile::tempdir().unwrap();
     let origin = identity_host().await;
@@ -605,13 +618,23 @@ async fn real_worker_real_lean_real_server() {
     let program = std::env::current_exe().unwrap();
     let central = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
     let modules = [("Chain.Base", &published.object[..])];
-    let review = install(
-        central.path(),
-        "env-v1",
-        TOOLCHAIN,
-        &modules,
-        &published.key,
-    );
+    let review = if with_sieve {
+        install(
+            central.path(),
+            "env-v1",
+            TOOLCHAIN,
+            &modules,
+            &published.key,
+        )
+    } else {
+        install_official_only(
+            central.path(),
+            "env-v1",
+            TOOLCHAIN,
+            &modules,
+            &published.key,
+        )
+    };
     let trust = dir.path().join("trust.json");
     std::fs::write(&trust, published.root.to_string()).unwrap();
     let pack = serde_json::to_value(&published.pack).unwrap();

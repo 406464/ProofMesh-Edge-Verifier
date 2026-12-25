@@ -1,6 +1,7 @@
-//! Loads and checks the programs of the central review: the trusted compiler and both
-//! kernels. Without all of them nothing can be signed as passed, and there is no option to
-//! leave one out.
+//! Loads and checks the programs of the central review: the trusted compiler, official
+//! Lean 4.36.0 `kproof-replay`, and optional secondary independent kernel (`sieve`, per
+//! decision D46). Without the trusted compiler and official replay, nothing can be signed
+//! as passed.
 
 use crate::canary_checker::{CanaryCheckerLimits, CenterCanaryChecker};
 use crate::central_review::{alert, CentralKernels, CentralReview};
@@ -99,7 +100,10 @@ pub struct CentralEnvironment {
     pub exporter: Program,
     /// In search order; `lib/lean` of the installation has to be one of them.
     pub library: Vec<LibraryDir>,
-    pub sieve: Program,
+    /// Optional independent secondary kernel (e.g., `sieve`). Omit for official-only mode (D46).
+    #[serde(default)]
+    pub sieve: Option<Program>,
+    /// Official Lean 4.36.0 `kproof-replay` binary (always required).
     pub replay: Program,
     /// Modules the kernels keep loaded, for example `Mathlib`.
     pub preload: Vec<String>,
@@ -123,9 +127,11 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 impl CentralEnvironment {
     fn check(&self) -> Result<(), &'static str> {
-        let programs = [&self.exporter, &self.sieve, &self.replay];
+        let programs = [&self.exporter, &self.replay]
+            .into_iter()
+            .chain(self.sieve.as_ref());
         let mut paths = programs
-            .iter()
+            .clone()
             .map(|program| &program.program)
             .chain([&self.lean])
             .chain(self.library.iter().map(|root| &root.dir))
@@ -138,7 +144,6 @@ impl CentralEnvironment {
             return Err("contains a path that is not absolute");
         }
         let mut digests = programs
-            .iter()
             .map(|program| &program.sha256)
             .chain(self.native.values());
         if !digests.all(|digest| is_valid_sha256_hex(digest)) {
@@ -154,6 +159,7 @@ impl CentralEnvironment {
             || !(256..=1 << 20).contains(&limits.compiler_memory_mb)
             || !(1..=86_400).contains(&limits.startup_secs)
             || !(1..=86_400).contains(&limits.check_secs)
+            || !(1..=10_000).contains(&limits.proofs_per_process.get())
         {
             return Err("has resources out of range");
         }
@@ -312,15 +318,29 @@ fn prepare(
         backoff_min: Duration::from_secs(1),
         backoff_max: Duration::from_secs(300),
     };
-    let sieve = KernelConfig {
-        program: environment.sieve.program.clone(),
-        program_sha256: environment.sieve.sha256.clone(),
-        preload: environment.preload.clone(),
-        threads: resources.kernel_threads,
-        limits: limits.clone(),
+    let sieve = match &environment.sieve {
+        Some(program) => {
+            let config = KernelConfig {
+                program: program.program.clone(),
+                program_sha256: program.sha256.clone(),
+                preload: environment.preload.clone(),
+                threads: resources.kernel_threads,
+                limits: limits.clone(),
+            };
+            let pool = KernelPool::start(config, base.clone(), staging.clone())
+                .map_err(|error| format!("sieve: {error}"))?;
+            Some(Arc::new(pool))
+        }
+        None => {
+            tracing::warn!(
+                environment = %id,
+                proofs_per_process = resources.proofs_per_process.get(),
+                "central review starting in official-only mode without secondary kernel (D46); \
+                 official kproof-replay, guard, and statement lock remain enforced"
+            );
+            None
+        }
     };
-    let sieve = KernelPool::start(sieve, base.clone(), staging.clone())
-        .map_err(|error| format!("sieve: {error}"))?;
     let official = ReplayConfig {
         program: environment.replay.program.clone(),
         program_sha256: environment.replay.sha256.clone(),
@@ -329,15 +349,19 @@ fn prepare(
         proofs_per_process: resources.proofs_per_process,
         limits,
     };
-    let official = ReplayPool::start(official, base, &staging)
-        .map_err(|error| format!("official replay: {error}"))?;
-    await_pool(
-        "sieve",
-        id,
-        |time| sieve.wait_ready(time),
-        || sieve.status(),
-        stop,
-    )?;
+    let official = Arc::new(
+        ReplayPool::start(official, base, &staging)
+            .map_err(|error| format!("official replay: {error}"))?,
+    );
+    if let Some(sieve_pool) = &sieve {
+        await_pool(
+            "sieve",
+            id,
+            |time| sieve_pool.wait_ready(time),
+            || sieve_pool.status(),
+            stop,
+        )?;
+    }
     await_pool(
         "official",
         id,
@@ -346,8 +370,7 @@ fn prepare(
         stop,
     )?;
 
-    let (sieve, official) = (Arc::new(sieve), Arc::new(official));
-    let reviewer = FinalReviewer::new(
+    let reviewer = FinalReviewer::with_optional_secondary(
         ReviewerConfig {
             environment_id: id.to_owned(),
             samples,
@@ -464,11 +487,18 @@ mod tests {
     }
 
     #[test]
-    fn no_component_can_be_left_out() {
+    fn mandatory_components_cannot_be_left_out_while_secondary_sieve_is_optional() {
         check(environment()).unwrap();
-        for name in [
-            "lean", "native", "exporter", "library", "sieve", "replay", "preload",
-        ] {
+        // D46: omitting `sieve` (or setting it to null) selects official-only mode.
+        let mut official_only = environment();
+        official_only.as_object_mut().unwrap().remove("sieve");
+        check(official_only).unwrap();
+        let mut null_sieve = environment();
+        null_sieve["sieve"] = serde_json::Value::Null;
+        check(null_sieve).unwrap();
+
+        // All core components including official `replay` remain strictly mandatory.
+        for name in ["lean", "native", "exporter", "library", "replay", "preload"] {
             let mut value = environment();
             value.as_object_mut().unwrap().remove(name);
             assert!(check(value).unwrap_err().contains(name), "{name}");
@@ -499,6 +529,7 @@ mod tests {
             serde_json::json!({ "workers": 0 }),
             serde_json::json!({ "check_secs": 0 }),
             serde_json::json!({ "proofs_per_process": 0 }),
+            serde_json::json!({ "proofs_per_process": 100_000 }),
             serde_json::json!({ "skip_replay": true }),
         ] {
             let mut value = environment();

@@ -317,7 +317,62 @@ impl Center {
         );
         let kernels = CentralKernels {
             reviewer: Arc::new(reviewer),
-            sieve,
+            sieve: Some(sieve),
+            official,
+            threads,
+        };
+        self.review.attach("env-v1", kernels).unwrap();
+    }
+
+    fn attach_official_only(&mut self, threads: usize) {
+        self.round += 1;
+        let dir = self.dir.path().join(format!("central-{}", self.round));
+        let toolchain = dir.join("toolchain");
+        let library = toolchain.join("lib").join("lean");
+        for name in ["staging", "samples"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let packs = vec![base(&library)];
+        let root = BaseRoot {
+            dir: library,
+            packs,
+        };
+        let base = Arc::new(BaseInventory::new(TOOLCHAIN, vec![root]).unwrap());
+        let staging = Staging::open(&dir.join("staging")).unwrap();
+        let limits = PoolLimits {
+            workers: threads,
+            max_waiting: 8,
+            queue_timeout: Duration::from_secs(60),
+            startup_timeout: Duration::from_secs(60),
+            check_timeout: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(60),
+            ping_timeout: Duration::from_secs(30),
+            memory_limit_bytes: 200 << 20,
+            backoff_min: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(200),
+        };
+        let official = ReplayConfig {
+            program: self.official.program.clone(),
+            program_sha256: self.official.sha256(),
+            toolchain,
+            preload: vec!["Init".into()],
+            proofs_per_process: std::num::NonZeroU32::new(100).unwrap(),
+            limits,
+        };
+        let official = Arc::new(ReplayPool::start(official, base, &staging).unwrap());
+        let reviewer = FinalReviewer::new_official_only(
+            ReviewerConfig {
+                environment_id: "env-v1".into(),
+                samples: dir.join("samples"),
+            },
+            self.compiler.clone(),
+            official.clone(),
+            staging,
+            alert(self.metrics.clone()),
+        );
+        let kernels = CentralKernels {
+            reviewer: Arc::new(reviewer),
+            sieve: None,
             official,
             threads,
         };
@@ -903,4 +958,40 @@ fn single_waiting_member_uses_all_threads_without_wasting_capacity() {
     center.until("both complete", |c| {
         ["a1", "a2"].iter().all(|id| c.state(id) == COMPLETED)
     });
+}
+
+#[test]
+fn official_only_central_review_passes_valid_and_requires_confirmation_on_rejection() {
+    let mut center = Center::new();
+    center.attach_official_only(1);
+    center.wait_ready();
+
+    // 1. Valid proof passes via official replay alone (zero sieve checks).
+    center.enqueue("ok-official");
+    assert!(center.deliver("a", "ok-official", PROOF));
+    center.until("official-only pass", |c| {
+        c.state("ok-official") == COMPLETED
+    });
+    let receipt = center.receipt("ok-official");
+    assert_eq!(receipt.outcome, Outcome::Passed);
+    assert!(receipt.trusted);
+    assert_eq!(center.sieve.checks(), 0);
+    assert!(center.official.checks() >= 1);
+
+    // 2. When official replay rejects a proof, member-a alone MUST NOT settle ProofRejected
+    //    (D33 / D41): job requeues for another member, and settles only after member-b confirms!
+    center.official.refuse();
+    center.enqueue("rej-official");
+    assert!(center.deliver("a", "rej-official", PROOF));
+    center.until("first rejection requeued", |c| {
+        c.state("rej-official") == InternalJobState::Queued
+    });
+    assert!(center.deliver("b", "rej-official", PROOF));
+    center.until("second member confirms rejection", |c| {
+        c.state("rej-official") == COMPLETED
+    });
+    let rej_receipt = center.receipt("rej-official");
+    assert_eq!(rej_receipt.outcome, Outcome::Failed);
+    assert_eq!(rej_receipt.failure_class, Some(FailureClass::ProofRejected));
+    assert_eq!(center.sieve.checks(), 0);
 }

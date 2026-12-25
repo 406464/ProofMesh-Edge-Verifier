@@ -1280,15 +1280,17 @@ struct OfficialVerdict {
     roots: Vec<String>,
 }
 
-/// Dual-kernel execution boundary, abstracting over [`KernelPool`] + [`ReplayPool`] so unit
-/// tests can exercise real synthesis + real statement locking with controllable kernels.
+/// Kernel execution boundary, abstracting over optional secondary `KernelPool` + mandatory
+/// official `ReplayPool` so unit tests can exercise real synthesis + real statement locking
+/// with controllable kernels (D39, D46).
 trait ClosureKernels: Send + Sync {
+    /// Optional independent secondary kernel (e.g., `sieve`). `None` means official-only mode (D46).
     fn check(
         &self,
         proof: &StagedProof,
         roots: &[String],
         imports: &[String],
-    ) -> Result<SieveVerdict, KernelFailure>;
+    ) -> Option<Result<SieveVerdict, KernelFailure>>;
 
     fn replay(
         &self,
@@ -1299,7 +1301,7 @@ trait ClosureKernels: Send + Sync {
 }
 
 struct PoolClosureKernels {
-    sieve: Arc<KernelPool>,
+    secondary: Option<Arc<KernelPool>>,
     official: Arc<ReplayPool>,
 }
 
@@ -1309,21 +1311,22 @@ impl ClosureKernels for PoolClosureKernels {
         proof: &StagedProof,
         roots: &[String],
         imports: &[String],
-    ) -> Result<SieveVerdict, KernelFailure> {
-        let accepted = match self.sieve.check(proof, roots) {
+    ) -> Option<Result<SieveVerdict, KernelFailure>> {
+        let secondary = self.secondary.as_ref()?;
+        let res = match secondary.check(proof, roots) {
             Err(failure)
                 if failure.kind == KernelFailureKind::MissingDependency
-                    && self.sieve.needs_oneshot(imports) =>
+                    && secondary.needs_oneshot(imports) =>
             {
-                self.sieve.check_oneshot(proof, roots, imports)?
+                secondary.check_oneshot(proof, roots, imports)
             }
-            other => other?,
+            other => other,
         };
-        Ok(SieveVerdict {
+        Some(res.map(|accepted| SieveVerdict {
             sha256: accepted.sha256().to_owned(),
             roots: accepted.roots().to_vec(),
             used_axioms: accepted.used_axioms().to_vec(),
-        })
+        }))
     }
 
     fn replay(
@@ -1369,10 +1372,36 @@ impl ArbiterDagClosureReviewer {
         staging: Arc<Staging>,
         metrics: Arc<Metrics>,
     ) -> Self {
+        Self::with_optional_secondary(config, compiler, Some(sieve), official, staging, metrics)
+    }
+
+    /// Official-only D39 closure reviewer (decision D46): runs full-closure synthesis,
+    /// `Frozen::from_kproofs` statement lock, and official Lean 4.36.0 `kproof-replay`.
+    pub fn new_official_only(
+        config: ArbiterDagClosureReviewerConfig,
+        compiler: Arc<dyn DagCompiler>,
+        official: Arc<ReplayPool>,
+        staging: Arc<Staging>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self::with_optional_secondary(config, compiler, None, official, staging, metrics)
+    }
+
+    pub fn with_optional_secondary(
+        config: ArbiterDagClosureReviewerConfig,
+        compiler: Arc<dyn DagCompiler>,
+        secondary: Option<Arc<KernelPool>>,
+        official: Arc<ReplayPool>,
+        staging: Arc<Staging>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self::with_kernels(
             config,
             compiler,
-            Box::new(PoolClosureKernels { sieve, official }),
+            Box::new(PoolClosureKernels {
+                secondary,
+                official,
+            }),
             staging,
             metrics,
         )
@@ -1679,6 +1708,52 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
         let sieve = self
             .kernels
             .check(&staged, &locked.roots, &external_imports);
+        let Some(sieve) = sieve else {
+            // Official-only mode (D46): `official_replay` enforces `ALLOWED_AXIOMS` on every
+            // accepted reply; verify exact staged bytes, roots, and target theorem digests.
+            return match self
+                .kernels
+                .replay(&staged, &locked.roots, &external_imports)
+            {
+                Ok(second) => {
+                    let bytes_sha = kernel_kproof.sha256();
+                    if second.sha256 != bytes_sha || second.roots != locked.roots {
+                        return ClosureVerdict::Inconclusive {
+                            detail: "official kernel confirmation does not match staged closure"
+                                .into(),
+                        };
+                    }
+                    match extract_theorem_digests(kernel_kproof.bytes(), &guarded.target_constants)
+                    {
+                        Ok(theorem_type_digests) => ClosureVerdict::Passed {
+                            closure_sha256: bytes_sha.to_owned(),
+                            theorem_type_digests,
+                            raw_module_kproof_sha256: req.submitted_kproof_sha256,
+                        },
+                        Err(detail) => ClosureVerdict::Inconclusive { detail },
+                    }
+                }
+                Err(ReplayFailure::NotChecked(failure)) => {
+                    classify_single_kernel_failure("official", &failure)
+                }
+                Err(ReplayFailure::Refused(failure)) if refutes(failure.kind) => {
+                    if !req.upstream_proofs.is_empty() {
+                        tracing::warn!(
+                            parent_request_id = %req.parent_request_id,
+                            module = %req.module_name,
+                            official = %failure,
+                            "DAG module rejected in official-only closure after upstream passed"
+                        );
+                    }
+                    let detail = sanitize_detail(&format!("official: {failure}"))
+                        .unwrap_or_else(|| "official kernel rejected closure".into());
+                    ClosureVerdict::Rejected { detail }
+                }
+                Err(ReplayFailure::Refused(failure)) => {
+                    classify_single_kernel_failure("official", &failure)
+                }
+            };
+        };
         if let Err(failure) = &sieve {
             if !refutes(failure.kind) {
                 return classify_single_kernel_failure("sieve", failure);
@@ -4282,7 +4357,7 @@ mod tests {
     }
 
     struct FakeClosureKernels {
-        sieve: FakeKernelOutcome,
+        sieve: Option<FakeKernelOutcome>,
         official: FakeKernelOutcome,
     }
 
@@ -4292,8 +4367,8 @@ mod tests {
             proof: &StagedProof,
             roots: &[String],
             _: &[String],
-        ) -> Result<SieveVerdict, KernelFailure> {
-            match &self.sieve {
+        ) -> Option<Result<SieveVerdict, KernelFailure>> {
+            Some(match self.sieve.as_ref()? {
                 FakeKernelOutcome::Accept(axioms) => Ok(SieveVerdict {
                     sha256: proof.sha256().to_owned(),
                     roots: roots.to_vec(),
@@ -4305,7 +4380,7 @@ mod tests {
                         detail: (*msg).into(),
                     })
                 }
-            }
+            })
         }
 
         fn replay(
@@ -4464,7 +4539,10 @@ mod tests {
             ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Accept(vec!["propext", "Classical.choice"]),
+                sieve: Some(FakeKernelOutcome::Accept(vec![
+                    "propext",
+                    "Classical.choice",
+                ])),
                 official: FakeKernelOutcome::Accept(vec![]),
             }),
             staging.clone(),
@@ -4488,12 +4566,59 @@ mod tests {
             other => panic!("expected Passed, got {other:?}"),
         }
 
+        // 0a. Official-only mode (D46, sieve = None): valid 4-module closure passes, refusal -> Rejected,
+        //     and sorry still fails statement lock as InvalidCertificate!
+        let official_only_pass = ArbiterDagClosureReviewer::with_kernels(
+            ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
+            compiler.clone(),
+            Box::new(FakeClosureKernels {
+                sieve: None,
+                official: FakeKernelOutcome::Accept(vec![]),
+            }),
+            staging.clone(),
+            metrics.clone(),
+        );
+        assert!(matches!(
+            official_only_pass.review_closure(root_closure_request(
+                dir.path(),
+                SAMPLE_A,
+                SAMPLE_ROOT
+            )),
+            ClosureVerdict::Passed { .. }
+        ));
+        assert!(matches!(
+            official_only_pass.review_closure(root_closure_request(
+                dir.path(),
+                SAMPLE_A_SORRY,
+                SAMPLE_ROOT
+            )),
+            ClosureVerdict::InvalidCertificate { .. }
+        ));
+        let official_only_refuse = ArbiterDagClosureReviewer::with_kernels(
+            ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
+            compiler.clone(),
+            Box::new(FakeClosureKernels {
+                sieve: None,
+                official: FakeKernelOutcome::Refuse(KernelFailureKind::ProofRejected, "invalid"),
+            }),
+            staging.clone(),
+            metrics.clone(),
+        );
+        assert!(matches!(
+            official_only_refuse.review_closure(root_closure_request(
+                dir.path(),
+                SAMPLE_A,
+                SAMPLE_ROOT
+            )),
+            ClosureVerdict::Rejected { .. }
+        ));
+
         // 0b. Disallowed axiom in sieve verdict MUST NOT pass!
         let bad_axiom = ArbiterDagClosureReviewer::with_kernels(
             ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Accept(vec!["Big.A.main"]),
+                sieve: Some(FakeKernelOutcome::Accept(vec!["Big.A.main"])),
                 official: FakeKernelOutcome::Accept(vec![]),
             }),
             staging.clone(),
@@ -4512,7 +4637,7 @@ mod tests {
             ArbiterDagClosureReviewerConfig::new("env-dag", samples_dir.clone()),
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Accept(vec!["propext"]),
+                sieve: Some(FakeKernelOutcome::Accept(vec!["propext"])),
                 official: FakeKernelOutcome::Refuse(
                     KernelFailureKind::ProofRejected,
                     "nested index gap",
@@ -4542,7 +4667,10 @@ mod tests {
             ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Refuse(KernelFailureKind::ProofRejected, "bad proof"),
+                sieve: Some(FakeKernelOutcome::Refuse(
+                    KernelFailureKind::ProofRejected,
+                    "bad proof",
+                )),
                 official: FakeKernelOutcome::Refuse(KernelFailureKind::ProofRejected, "invalid"),
             }),
             staging.clone(),
@@ -4560,7 +4688,10 @@ mod tests {
             ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Refuse(KernelFailureKind::ProofRejected, "bad proof"),
+                sieve: Some(FakeKernelOutcome::Refuse(
+                    KernelFailureKind::ProofRejected,
+                    "bad proof",
+                )),
                 official: FakeKernelOutcome::Refuse(KernelFailureKind::NotAllowed, "axiom"),
             }),
             staging.clone(),
@@ -4581,7 +4712,10 @@ mod tests {
             small_cfg,
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Refuse(KernelFailureKind::ProofRejected, "unused"),
+                sieve: Some(FakeKernelOutcome::Refuse(
+                    KernelFailureKind::ProofRejected,
+                    "unused",
+                )),
                 official: FakeKernelOutcome::Refuse(KernelFailureKind::ProofRejected, "unused"),
             }),
             staging.clone(),
@@ -4622,7 +4756,7 @@ mod tests {
             ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
             compiler.clone(),
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Accept(vec![]),
+                sieve: Some(FakeKernelOutcome::Accept(vec![])),
                 official: FakeKernelOutcome::NotChecked(KernelFailureKind::Memory, "oom"),
             }),
             staging.clone(),
@@ -4636,7 +4770,7 @@ mod tests {
             ArbiterDagClosureReviewerConfig::new("env-dag", dir.path().join("samples")),
             compiler,
             Box::new(FakeClosureKernels {
-                sieve: FakeKernelOutcome::Accept(vec![]),
+                sieve: Some(FakeKernelOutcome::Accept(vec![])),
                 official: FakeKernelOutcome::NotChecked(KernelFailureKind::Timeout, "timeout"),
             }),
             staging,
