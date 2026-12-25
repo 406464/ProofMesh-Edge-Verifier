@@ -29,10 +29,15 @@
     - `pmev-worker`（非 root + `Delegate=yes`）：`kproof_exporter`、`lean_engine`（17 项真实 Lean 任务含超时与 cgroup 1024 MiB 真实 OOM 击杀）、`preload` **3/3** 全过；`deploy/release/e2e.sh`（配真实 `kproof-export`）端到端通过（多签发布、内嵌根 release 构建、`release_tool_output_is_accepted`、Linux 安装脚本）；
     - `pmev-server`（非 root + `Delegate=yes`）：`statement_compiler`（非 Mathlib）**2/2** 全过；真实全链路 `full_chain`（`real_worker_real_lean_real_server`）**1/1** 通过（16.15 秒），日志实测确认 `pmev-worker: trust root ledger ready at v1` 与 `canary checker attached environment="env-v1"` 正常生效；
     - Windows PowerShell 5.1：`deploy/scripts/install_home_worker.ps1` 语法解析 0 错误，隔离 `$env:LOCALAPPDATA` 端到端安装/升级配置合并/门限校验/卸载清理全部通过。
-  - **此轮仍未复跑**：Mathlib 12 GiB 基座用例、Windows 原生 `rustc`/`cargo` 与 AppContainer 沙箱用例。
+  - **Wave 3 增量开发与完整 Mathlib 实机验证（2026-12-26，WSL2 `StrataUbuntu` 24.04 + 非 root `Ubuntu` 22.04）**：合入 D45（策略 B 离线索引器 `xtask index-modules` 与规划器接线、D37 可选 P2P 双端接线、DAG-L2 `SandboxDagCompiler` / `ArbiterDagClosureReviewer` / `DagDriver`）并完成独立红队审查全部 1 Critical / 5 High / 7 Medium / 5 Low 项修复后：
+    - **全仓门禁**：`cargo fmt --check`、`xtask check-layers`、三套 `clippy -D warnings`（`--workspace`、`pmev-cas --features p2p,publisher`、`pmev-worker --features p2p`）全部 0 警告通过；`cargo test --locked --offline --workspace`（`StrataUbuntu` 隔离 `unshare -Urn` 网络命名空间）**943 过，0 失败，50 忽略，3 跳过**，再于非 root `Ubuntu`（`Delegate=yes` + Landlock ABI 3）补跑全部 3 项权限/沙箱用例（`objects_are_read_only_and_named_by_hash`、`delegated_suite`、`hosts_without_user_namespaces_are_refused`）全过，合计 **946/946** 非忽略用例通过；`pmev-cas --features p2p,publisher` **115+1 过，0 失败**；`pmev-worker --features p2p` **144 过，0 失败**。
+    - **Linux 完整 Mathlib v4.36.0 实机验证（Mathlib commit `fc4f59e5`，9,117 个官方预编译 `.olean`，7.2 GB）**：
+      - `pmev-arbiter --release --lib mathlib`（`submissions_on_mathlib_are_signed`，Linux ext4）：**1/1 通过（162.21 秒）**——基座核验 7.17 秒；`p1.lean`（`dickson_char_sum_exact`，59 声明，208,658 B）：守卫 2.48 ms、边缘编译 8.51 s、中心题面编译 1.71 s、题面锁 5.11 ms、`sieve` 预热 34.22 s / 热态 p50 **76.2 ms**（p95 88.0 / max 106.7 ms）、`replay` 预热 24.93 s / 热态 p50 **285.1 ms**（p95 295.1 / max 296.3 ms）→ 签出 `Passed`；`p11.lean`（`companionMat_apply_ite`，6 声明，12,958 B）：守卫 0.23 ms、边缘编译 2.34 s、中心题面编译 1.26 s、题面锁 1.60 ms、`sieve` 预热 32.14 s / 热态 p50 **14.2 ms**（p95 14.6 / max 16.7 ms）、`replay` 预热 11.43 s / 热态 p50 **25.2 ms**（p95 30.0 / max 31.4 ms）→ 签出 `Passed`。
+      - `pmev-server --release --lib statement_compiler::tests::mathlib`（`statements_on_mathlib_fit_the_default_limits`，非 root `Ubuntu` cgroup v2 `Delegate=yes` + Landlock ABI 3 真实沙箱）：**1/1 通过（171.39 秒）**——基座核验 13.7 s（已缓存）；`p1` 冷态 `lean` **3.7 s**（峰值 **310 MiB** / 4096 MiB）、`kproof-export` **253.5 ms**（峰值 52 MiB），热态 `lean` **2.4–2.7 s**（峰值 **217–218 MiB**）、`kproof-export` **54.0–60.1 ms**（峰值 17–20 MiB）、缓存命中 **7.5–15.3 µs**；`p11` 冷态 `lean` **1.6 s**（峰值 **183 MiB**）、`kproof-export` **48.6 ms**（峰值 14 MiB），热态 `lean` **1.2–1.5 s**（峰值 **183–200 MiB**）、`kproof-export` **40.8–53.0 ms**（峰值 14 MiB）、缓存命中 **3.9–5.5 µs**。
+  - **此轮仍未复跑**：完整 Mathlib 真实 `server + worker` 跨进程全链路（`full_chain` 仍仅在 Init 小题实测）、Windows 原生 `rustc`/`cargo` 与 AppContainer 沙箱用例。
 - 在 WSL2 的共用网络里，`pmev-server` 的测试会失败，`a_vanished_poll_does_not_hold_a_job` 尤其频繁（6 轮中 5 轮）。独立网络里没有出现，推测是 WSL 的回环转发没有及时传递断开，根因没有证实。请按 [SERVER.md](SERVER.md) 的命令在独立网络里跑，并在原生 Linux 上复核这一项。
-- 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。除上面的全链路外，最终代码上没有逐项重跑，较早的结果见各专题文档。
-- 两道 Mathlib 题签出 passed、Linux 上的全链路和各项性能数据来自模块负责人的报告，lead 没有复跑。
+- 默认忽略的测试大多需要真实 Lean、内核或 Mathlib。上述 `dev` 迭代已于 Linux 实机复跑 `pmev-arbiter`（`real_kernels`、`statement_lock`、`dag_closure`、`mathlib`）、`pmev-sandbox`（`linux_sandbox` 含真实 Lean）、`pmev-worker`（`kproof_exporter`、`lean_engine`、`preload`、`release_e2e`）、`pmev-server`（`statement_compiler` 含完整 Mathlib、`full_chain` Init 小题）；较早的 Windows 侧与压测结果见各专题文档。
+- 中心编译与终审在 Linux 上针对 `p1`/`p11` 的两道完整 Mathlib 题已于本轮实机复跑通过（见上表实测数据）；带完整 Mathlib 的跨进程 `server + worker` 全链路尚未实跑。
 
 ## 3. 代码在哪里
 
@@ -101,11 +106,11 @@
 
 **缺的功能**
 
-- 金丝雀检查器 `CenterCanaryChecker` 已在 `dev` 接入 `app.rs` 与 `central_setup.rs`（`pmev_canary_checker_attached=1`），但尚未使用真实 Lean 进程做端到端复验，且草稿任务仍不做金丝雀。
-- 带 `required_modules` 的任务一律答 `dependency_unavailable`，因为中心没有社区模块的数据来源；`module-build` 不派给边缘。
+- 金丝雀检查器 `CenterCanaryChecker` 已在 `dev` 接入 `app.rs` 与 `central_setup.rs`（`pmev_canary_checker_attached=1`），但尚未使用真实 Lean 坏证明构造端到端隔离回调验证，且草稿任务仍不做金丝雀。
+- 策略 B 已在 `dev` 补齐离线索引器 `xtask index-modules`、`pmev-store` 模块索引及 `pmev-server` 依赖规划/扩展包下发接线（D45），但 `edge_api.rs` 生产路径默认维持 `allow_source_compile = false`（仅走预编译包下发），直至 worker 侧补齐 D20 编译前重定位注入及 D38 §2/§3 三件套完备性与单模块回落打包逻辑；`module-build` 仍不派给边缘。
 - ~~Windows 没有安装脚本~~（`dev` 已补齐 `deploy/scripts/install_home_worker.ps1`）。
-- P2P 已写完但没有接入 worker；策略 B 已在 `pmev-store` 补齐带签名清单校验的模块索引（D38），但尚未接入 server 的 `fetch_policy` 派发与离线采样工具。
-- DAG 通道的中心编译、产物下发、闭包终审接入和自动驱动没有做（`dev` 已补齐存储层 `conclude_dag_module`、`complete_dag_passed`、对 Host 隐藏 `lean4:dag-module` 及空 `assumed` 门禁，见 D39、D44）。
+- ~~P2P 已写完但没有接入 worker~~（`dev` 已完成 D37 可选 P2P 双端接线，默认关闭，含防 IP 抓取与客户端公网单播 SSRF 过滤，见 D45；尚未开展百台规模真实跨机实测）。
+- DAG-L2 通道已在 `dev` 补齐中心封口编译器 `SandboxDagCompiler`、D39 全闭包复核器 `ArbiterDagClosureReviewer` 与崩溃安全自动驱动 `DagDriver`（含 D33/D40/D41 防单节点伪造与游标分页，见 D45），通道仍默认关闭；剩余待收口项为 `app.rs` 可选启动接线、`edge_api/assign.rs` 读取并下发 `DispatchBundle`、真实 Lean 多模块端到端与大规模分块实测。
 
 ## 7. 建议的接手顺序
 

@@ -394,3 +394,21 @@ read-kernel 在 Mathlib 基座（11,125 个模块）上的实测，只跑一轮�
    - `Store::complete` 拒绝 `lean4:dag-module` 并拒绝普通路径对 `lean4:dag-l2` 签 `Passed`；新增幂等 `Store::conclude_dag_module` 与受控 `Store::complete_dag_passed`；`job_status` 与 `lane_stats` 向 Host 隐藏 `lean4:dag-module`（D30）；`dag_l2` 要求 `Certificate.assumed` 为空并支持根闭包直接结案。
    - `pmev-store/src/module_repo.rs` 补齐对照已签名 `.ltoc` 清单逐文件哈希校验的模块索引批量导入与查询接口（D38 存储层完成，server `fetch_policy` 接线留待后续）。
    - 运维工具补齐 `xtask gen-config`（生成/合并 `environments.json` 与 `central.json`）及 Windows PowerShell 5.1 家用节点安装脚本 `deploy/scripts/install_home_worker.ps1`。
+
+## D45 策略 B 离线索引与规划接线、D37 可选 P2P 双端接入与 DAG-L2 中心驱动（dev Wave 3 迭代）
+
+在 `dev` 分支继续推进三大剩余架构模块，并经独立红队安全审查（1 Critical / 5 High / 7 Medium / 5 Low）全项闭环修复，所有已冻结文件继续保持字节不变：
+
+1. **D38 策略 B 离线模块索引器与 `fetch_policy` 规划接线**：
+   - 新增离线工具 `xtask index-modules`（`xtask/src/index_modules.rs`，零内部 crate 依赖以维持 `check-layers`，Unix 文件读写加 `O_NOFOLLOW | O_NONBLOCK`）：对照 `--trust-root` 验证已签名 `.ltoc` 清单（Ed25519 多签门限、保留命名空间、D7 侧车布局与页对齐不重叠约束），解析 `.lean` 源码 `import` 边与离线编译画像 TSV，原子产出 `pmev-module-index-v1` JSON 索引。
+   - `pmev-server` 新增 `edge_api::strategy_b`（`ModuleIndexCatalog`、`plan_dependencies`、`import_index_into_store`）并接入 `EdgeEnvironment.extension_packs`、`PackIndex::refresh` 与 `edge_api/assign.rs` 派发链路；调度层 `scheduling::worker_has_key` 统一按 `module_key` 与整包 `bao_root` 识别命中。
+   - **D20 / D38 安全门控**：生产 `edge_api.rs` 默认置 `PlanRequest.allow_source_compile = false`，在 worker 侧 D20 编译前重定位注入与 D38 §2/§3 三件套完备性及单模块超阈值自动回落打包尚未接线前，社区扩展模块一律只走预编译包下发，不向边缘下发未验证完整性的 `SourceModule` 编译指令；若任一基座包清单尚未加载完成，返回 `StrategyBError::ManifestsPending` 并走临时延后而非永久弃单；工具链内建命名空间（`Init`、`Std`、`Lean`、`Lake`）跳过社区闭包解析。
+   - `PackIndex::refresh` 在观测到信任根版本号推进（`poll_trust_root() > 0`）时立即清空已验清单缓存 `known`，强制按新信任根重验（防止被吊销密钥签发的旧清单滞留内存）。
+2. **D37 可选 P2P 双端接线与反抓取/反 SSRF 加固**：
+   - `pmev-contract` 扩展 `P2pStatus.listen_port: Option<u16>` 与 `PackRef.p2p_peers: Vec<P2pPeer>`，共享 `is_public_unicast_ip(IpAddr)` 校验函数，并要求 `upload_limit_kbps > 0 || listen_port.is_none()`。
+   - `pmev-server` 新增 `edge_api::p2p_directory::P2pDirectory`：仅在内存维护已主动开启 P2P 节点的地址，禁止任何日志/`Debug` 输出打印 IP；按 D37 §4 仅在真实 `ClaimAssignment` 中下发 `p2p_peers`（移除心跳路径下发，消除免领单抓取全网节点 IP 的风险）；对端选择改为按 `SHA-256(requester, pack_bao_root, 5 分钟时间桶)` 确定性选 peer，防止短时间重复领单枚举全部节点；严格校验 `PublicV4`/`PublicV6` 与连接 IP 族匹配并拒绝 `Symmetric` NAT 做源；金丝雀 `FalsePass` 或节点进入 `Quarantined` 时立即移出目录，且由独立 60 秒后台任务定时清理过期内存 IP。
+   - `pmev-worker` 新增可选 Cargo feature `p2p`（默认关闭，零 `iroh` 依赖；开启 feature 后仍受本机 `p2p.enabled` 默认 `false` 约束，中心不可远程开启）：复用 `pmev-cas::p2p_swarm::Swarm`，下载仅连 `is_public_unicast_ip` 对端（防服务端下发内网/回环 IP 造成 SSRF），失败透明回落 HTTPS；`keep_packs` 仅在 `upload_limit_kbps > 0` 主动做种时保留 `.lcas`；`LeanEngine` 在取包后重新读取最新信任根快照，`p2p::RefreshState` 记录 `max_seen_version` 拒绝旧版本快照回覆盖（防止 O1 吊销竞态）。
+3. **D30 / D39 DAG-L2 中心封口编译、全闭包复核器与崩溃安全自动驱动**：
+   - `pmev-server` 新增 `dag_driver.rs`：`SandboxDagCompiler`（命名模块按 `-R <src> <src>/<rel_base>.lean` 编译并以真实模块名导出 `.kproof`，避免多定义模块在 `_private._stdin.0.*` 名称碰撞；`CompileError::Shutdown` 与可重试 `Inconclusive` 与决定性拒绝严格分流）、`ArbiterDagClosureReviewer`（接入 `dag_closure::{assemble, merge}`、`Frozen::from_kproofs` 仅读中心原始定义 `.kproof`、强制 256 MiB 闭包上限与双内核空 `assumed` 标准公理核验）、以及崩溃安全的 `DagDriver`（写盘顺序严格遵循 `artifacts -> seal -> save_dag -> conclude_dag_module`，支持 D29 首模块启动计时、基于 `Store::open_dags_after` 的游标分页防 64+ 在途 DAG 饿死，并由 `signer.persist` 落盘收据侧车文件）。
+   - **D33 / D40 / D41 防伪造与防单节点 DoS 加固**：`DagDriver` 对 `lean4:dag-module` 提交的 `.kproof` 先执行 `store.begin_verification` 计数；区分中心权威源码守卫拒绝（`SourceGuardRejected`，可直接判拒）与边缘证书双内核拒绝/非法证书/超 256 MiB/无结论（`Rejected`、`InvalidCertificate`、`ResourceLimit`、`Inconclusive`）——单名不可信成员提交伪造或膨胀 `.kproof` 绝不终结整棵 DAG，而是按 `reject_evidence` / `dispute_evidence` 排除或退避并重排给其他成员；须由中心成员或第二名不同成员独立确认（且配置中心可运行机器时经 `reject_evidence_for_center` 交中心节点终裁）。
+   - `edge_api/settle.rs` 的 `Settler` 明确跳过 `lean4:dag-module`，确保内部模块作业绝不由通用结算器签发收据。DAG 通道整体仍保持默认关闭（`app.rs` 启用入口与 `assign.rs` 的 `DispatchBundle` 下发接线留待真实多模块联调阶段收口）。

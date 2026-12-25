@@ -1,6 +1,6 @@
 # 当前状态
 
-更新于 2026-12-26 01:30（北京时间，`dev` 迭代）。**M0 到 M7 都还没有整体验收通过，不能用于生产，也不能切流。**
+更新于 2026-12-26 02:35（北京时间，`dev` Wave 3 迭代）。**M0 到 M7 都还没有整体验收通过，不能用于生产，也不能切流。**
 
 标记：“lead 复测”指 lead 自己跑过；其余结果来自各模块负责人的报告。合并后的整仓测试结果见 [HANDOVER.md](HANDOVER.md) 第 2 节。
 
@@ -10,16 +10,16 @@
 |---|---|---|
 | M0 契约 | 用上游验签函数作裁判的 13 项兼容测试通过；分层检查通过；心跳向后兼容扩展 O1 信任根版本与轮转 URL 字段（`dev`）；`dev` 合入后已重跑 `tools/host-e2e`（Linux 10/10 全过，见 [HANDOVER.md](HANDOVER.md)） | 不含 PostgreSQL、反向代理与 TLS；Windows 侧 `host-e2e` 未在此轮重跑 |
 | M1 存储与双端口 | 存储最高 9,119 次/秒；500 QPS 状态查询 P99 约 2.6 至 2.9 毫秒；`job_status` 与 `lane_stats` 已向 Host 隐藏内部 `lean4:dag-module`（D30） | 2,000 个长轮询加 500 QPS 已测：内存峰值 154 至 221 MB，达标；P99 低于 5 毫秒没有稳定达标（空闲时 4.87 与 5.60 毫秒，有其他负载时 94 至 184 毫秒，另有一轮过载返回 503） |
-| M2 中心终审 | 官方内核重放工具放行（lead 复测，仅 Init 基座）；题面锁写完，6 项测试由 lead 复测通过；重放工具与题面锁在 pmev-dev 的结论与 Windows 一致；守卫 26 项、中心可信编译 13 项测试通过（后者用真实 Lean，仅 Init）；中心复核已加入按成员轮询与多线程公平上限（Finding P，`dev`）；在 Windows 上，两道真实 Mathlib 题走完中心编译、守卫、题面锁与双内核并签出 passed（负责人报告）；题面锁的独立攻击没有找到绕过办法（`docs/REVIEW_FOUNDATION.md`）；真实 server、worker、Lean、可信编译与双内核的整条链路在 Windows 和 WSL2 各跑通一次，签出 passed（Init 小题，成员身份由模拟 Host 提供） | 用 Mathlib 题跑整条链路；20 种红队样本走完整链路 |
+| M2 中心终审 | 官方内核重放工具放行（Linux 实机复测）；题面锁与 `dag_closure`、`mutations.sh`（7/7）实机全过；中心复核已加入按成员轮询与多线程公平上限（Finding P，`dev`）；在 **Linux 实机完整 Mathlib `fc4f59e5`（9,117 `.olean`）** 上，`pmev-arbiter::mathlib` 走完守卫、题面编译、题面锁与 `sieve` + `kproof-replay` 双内核并签出两道真实题 `Passed`（`p1` 热态 p50 76.2 ms / 285.1 ms，`p11` 14.2 ms / 25.2 ms），且非 root cgroup v2 + Landlock 真实沙箱 `statement_compiler::tests::mathlib` 实机通过（`p1` 热态 2.4–2.7 s / 峰值 218 MiB，`p11` 1.2–1.5 s / 峰值 200 MiB，详见 [HANDOVER.md](HANDOVER.md)）；真实 server、worker、Lean、可信编译与双内核的整条链路在 Windows 和 WSL2 各跑通一次，签出 passed（Init 小题，成员身份由模拟 Host 提供） | 用完整 Mathlib 题跑跨进程 `server + worker` 整条链路；20 种红队样本走完整链路；sieve 健全性+Mathlib 版本与官方内核 C++ 全局缓存审计 |
 | M3 沙箱与客户端 | Linux 逃逸与资源测试在 WSL2 上通过；草稿档在 Windows 与 Linux 上用真实沙箱和 Lean 跑通；自升级器与签名工具完成，worker 与导出程序在同一份签名清单里一起升级和回滚；`dev` 补齐进程级并发内存预算（O3）、Linux `pmev-jobs` 父 cgroup（O4.4）与 Windows PowerShell 5.1 安装脚本 `deploy/scripts/install_home_worker.ps1`（PS 5.1 端到端通过） | 16 GB 机器投喂 50 GB 毒单；真实 zram；原生 Ubuntu 24.04（AppArmor） |
-| M4 分发 | 全量 Mathlib 11,710 个模块重定位往返一致，x86_64 Linux 上官方 Lean 加载无冲突；基座包离线多人签名完成（见 `deploy/release/BASE_PACKS.md`）；`dev` 已完成 O1 信任根自动轮转与防扣留双端接线（共享 `TrustRootLedger`、`HttpFetcher::rotate_ledger`、worker fail-closed），并补齐策略 B 存储层按签名 `.ltoc` 校验的模块索引（D38）及 `xtask gen-config` | 39-bit ARM64；GRH、BSD 等扩展包；R2 上传；P2P 未接入 worker，“100 台各拉 1 GB 且中心零出网”没有按该规模测；策略 B 尚未接入 server `fetch_policy` 下发 |
+| M4 分发 | 全量 Mathlib 11,710 个模块重定位往返一致，x86_64 Linux 上官方 Lean 加载无冲突；基座包离线多人签名完成（见 `deploy/release/BASE_PACKS.md`）；`dev` 已完成 O1 信任根自动轮转与防扣留双端接线（共享 `TrustRootLedger`、`HttpFetcher::rotate_ledger`、worker fail-closed）、`xtask gen-config`、D38 策略 B 离线索引器 `xtask index-modules` + 存储与 server 依赖规划接线（默认安全门控 `allow_source_compile = false`，仅下发预编译扩展包）及 D37 可选 P2P 双端接线（默认关闭，仅领单按确定性桶下发对端、防 IP 抓取与客户端公网单播 SSRF 过滤，见 D45） | 39-bit ARM64；GRH、BSD 等扩展包；R2 上传；worker 侧 D20 编译前重定位与 D38 §2/§3 三件套完备性及单模块回落打包后再放开策略 B 源码编译；P2P“100 台各拉 1 GB 且中心零出网”规模实测 |
 | M5 调度与金丝雀 | 调度算法、金丝雀、持有挑战写完，调度已接入 server（见 `docs/SCHEDULING.md`）；`dev` 已实现并动态挂载真实金丝雀检查器 `CenterCanaryChecker`（`pmev_canary_checker_attached=1`，防误杀策略见 D44），已在真实 Lean `full_chain` 确认正常挂载且零误杀；`edge_api` 在独立网络命名空间连跑 20/20 全过 | 空闲机器上重测派单耗时；真实多机的亲和命中率；用真实下发消息做黑盒区分测试；专门构造真实 Lean 坏证明触发金丝雀隔离回调的端到端测试 |
-| M6 超大证明 | 升档逻辑写完，模拟测试通过；`/v1/enqueue-dag` 的提交、校验、推进与恢复写完，通道默认关闭；`dev` 已补齐 D39 存储与调度安全门禁（`conclude_dag_module`、`complete_dag_passed`、空 `assumed` 校验与根闭包直结） | DAG 的中心编译与封口产物下发、闭包终审接入、自动驱动（见 `docs/DAG_L2.md`）；分块上传与中心复核；79.2 GiB 证明实测；20 台 16 GB 节点实测 |
+| M6 超大证明 | 升档逻辑写完，模拟测试通过；`/v1/enqueue-dag` 的提交、校验、推进与恢复写完，通道默认关闭；`dev` 已补齐 D39 存储与调度安全门禁（`conclude_dag_module`、`complete_dag_passed`、空 `assumed` 校验与根闭包直结），并完成中心封口编译器 `SandboxDagCompiler`、D39 全闭包复核器 `ArbiterDagClosureReviewer` 与崩溃安全自动驱动 `DagDriver`（含 D33/D40/D41 防单节点伪造/DoS 确认与游标分页，12 项端到端集成测试通过，见 D45） | `app.rs` 通道可选启停接线与 `assign.rs` 读取下发 `DispatchBundle`；真实 Lean 多模块 DAG 端到端复验；分块上传与中心复核；79.2 GiB 证明实测；20 台 16 GB 节点实测 |
 | M7 切流 | 影子双跑工具写完，对假上游测试通过 | 接真实旧 verifier 与线上流量；三个切流阶段 |
 
 ## 明确没有达到的指标
 
-- **单题终审低于 80 毫秒**：内核预热后，题面锁加两个内核的中位数，两道真实题合计约 844 毫秒和 328 毫秒，另需 7 至 18 秒在中心编译题面。双内核与中心编译都是安全要求（D16、D18），这个目标应当改写。
+- **单题终审低于 80 毫秒**：Linux 完整 Mathlib 实测内核预热后，题面锁加两个内核的中位数 `p1` 为 ~366 毫秒（`sieve` 76.2 ms + `replay` 285.1 ms + 锁 5.1 ms，另需 1.7–2.7 秒在中心沙箱编译题面），`p11` 为 ~41 毫秒（`sieve` 14.2 ms + `replay` 25.2 ms + 锁 1.6 ms，另需 1.3–1.6 秒编译题面；此前 Windows 侧两道题双内核分别约 844 毫秒和 328 毫秒、编译 7 至 18 秒）。双内核与中心编译都是安全要求（D16、D18），这个目标应当改写。
 - **派单低于 0.5 毫秒**：没有完全达标。负责人重测的中位数为 22 至 375 微秒；P99 在高优先级下为 58 至 662 微秒，普通优先级且 CPU 占满时为 125 至 6,615 微秒，依赖模块越多越慢。测量时机器不空闲。
 - **存储 15,000 次/秒**：早期一次测得最高 9,119；最终代码在 64 线程下领单与开始约 8,700、续租 8,480、入队约 310（测量时机器不空闲）。写负载下状态查询 P99 也不稳定，最后两轮为 1.9 与 7.5 毫秒。
 - **地址池容纳 20 万模块**：估算约 13 万（D31）。
