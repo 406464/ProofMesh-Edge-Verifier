@@ -285,3 +285,68 @@ fn lean_reads_code_that_the_old_comment_mask_hid() {
     assert!(!mask_comments(probe).unwrap().contains("export"));
     assert!(mask_comments_like_lean(probe).unwrap().contains("export"));
 }
+
+/// `PMEV_MATHLIB_PATH` is the search path of a built Mathlib v4.36.0 (`fc4f59e5`).
+fn compile_with_mathlib(source: &str) -> (bool, String) {
+    let path = std::env::var_os("PMEV_MATHLIB_PATH").expect("PMEV_MATHLIB_PATH");
+    compile(source, Path::new(&path))
+}
+
+/// An upgrade that adds a token able to hide code from the text rules fails here.
+#[test]
+#[ignore = "needs Lean 4.36.0 in PMEV_LEAN_BIN and Mathlib in PMEV_MATHLIB_PATH"]
+fn every_token_that_swallows_a_comment_delimiter_is_listed() {
+    let probe = r#"import Mathlib
+open Lean Parser
+run_cmd
+  let env ← getEnv
+  let mut all : Array String := (getTokenTable env).values
+  for idx in [0:env.header.moduleNames.size] do
+    for entry in parserExtension.ext.getModuleEntries env idx do
+      match entry with
+      | .global (.token t) => all := all.push t
+      | .scoped _ (.token t) => all := all.push t
+      | _ => pure ()
+  for t in all do
+    let inside := ["--", "/-", "-/"].any fun d => (t.splitOn d).length > 1
+    if t.length > 1 && (inside || t.endsWith "-" || t.endsWith "/") then
+      IO.println s!"TOKEN {t}"
+  IO.println s!"MODULES {env.header.moduleNames.size}"
+"#;
+    let (ok, output) = compile_with_mathlib(probe);
+    assert!(ok, "{output}");
+    // The whole library was read, not a part of it.
+    let modules = output.lines().find_map(|line| line.split_once("MODULES "));
+    assert!(modules.unwrap().1.parse::<usize>().unwrap() > 8_000);
+    let found: BTreeSet<&str> = output
+        .lines()
+        .filter_map(|line| line.split_once("TOKEN "))
+        .map(|(_, token)| token)
+        // These two open a comment themselves.
+        .filter(|token| !["/--", "/-!"].contains(token))
+        .collect();
+    assert_eq!(found, BTreeSet::from(ABSORBING_TOKENS));
+}
+
+#[test]
+#[ignore = "needs Lean 4.36.0 in PMEV_LEAN_BIN and Mathlib in PMEV_MATHLIB_PATH"]
+fn code_behind_a_scoped_token_is_refused() {
+    let source = "import Mathlib.NumberTheory.Dioph\nsection\nopen scoped Dioph Int\n\
+                  theorem aux : True := by first | exact (trivial D--[0+1]) | trivial theorem hiddenFact : True := trivial\nend\n\
+                  theorem goal : True := by trivial\n";
+    let (ok, diagnostic) = compile_with_mathlib(&format!("{source}#check @hiddenFact\n"));
+    assert!(
+        ok && diagnostic.contains("hiddenFact : True"),
+        "{diagnostic}"
+    );
+    assert!(!mask_comments(source).unwrap().contains("hiddenFact"));
+    let error = guard(&GuardInput {
+        source,
+        signatures: &["theorem goal : True".to_string()],
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+    })
+    .unwrap_err();
+    assert!(error.detail.contains("ambiguous"), "{error}");
+}

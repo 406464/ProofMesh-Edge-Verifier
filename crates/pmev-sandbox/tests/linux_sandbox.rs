@@ -294,8 +294,6 @@ fn privileges_cannot_be_regained() {
 #[ignore = "run by delegated_suite"]
 fn memory_bomb_is_killed_quickly() {
     let mut job = Job::new("memory");
-    // Leave the hard limit as the only thing that can stop it.
-    job.limits.watchdog.max_growth_bytes_per_sec = u64::MAX;
     let report = job.run().unwrap();
     assert_eq!(killed(&report), Some(KillReason::MemoryLimit));
     assert!(
@@ -318,13 +316,13 @@ fn memory_bomb_is_killed_quickly() {
 #[ignore = "run by delegated_suite"]
 fn growth_watchdog_fires_below_the_hard_limit() {
     let mut job = Job::new("slow memory");
-    job.limits.watchdog.max_growth_bytes_per_sec = 20 * MIB;
+    job.limits.watchdog.max_growth_bytes_per_sec = Some(20 * MIB);
     job.limits.watchdog.interval = Duration::from_millis(100);
     let report = job.run().unwrap();
     assert_eq!(killed(&report), Some(KillReason::MemoryGrowth));
     assert!(report.peak_memory_bytes < 200 * MIB);
     // The same program is left alone when it stays under the threshold.
-    job.limits.watchdog.max_growth_bytes_per_sec = 2_000_000_000;
+    job.limits.watchdog.max_growth_bytes_per_sec = Some(2_000_000_000);
     assert!(job.run().unwrap().success());
 }
 

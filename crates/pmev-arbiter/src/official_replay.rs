@@ -20,9 +20,9 @@ use serde_json::{json, Value};
 
 use crate::guard_v2::ALLOWED_AXIOMS;
 use crate::kernel_pool::{
-    check_roots, clean_command, extra_modules, verify_program, BaseError, BaseInventory, Engine,
-    Fault, Health, KProof, KernelFailure, KernelFailureKind, LineProcess, PoolLimits, PoolStatus,
-    StagedProof, Staging, Watch, WorkerPool, MAX_REQUEST_LINE,
+    before_the_proof, check_roots, clean_command, extra_modules, verify_program, BaseError,
+    BaseInventory, Engine, Fault, Health, KProof, KernelFailure, KernelFailureKind, LineProcess,
+    PoolLimits, PoolStatus, StagedProof, Staging, Watch, WorkerPool, MAX_REQUEST_LINE,
 };
 
 pub const LEAN_VERSION: &str = "4.36.0";
@@ -345,11 +345,14 @@ impl ReplayPool {
         };
         let engine = self.pool.engine();
         let watch = self.pool.watch();
-        engine.prepare(watch.stop)?;
+        engine.prepare(watch.stop).map_err(before_the_proof)?;
         let mut modules = engine.config.preload.clone();
         modules.extend(engine.extra_modules(imports));
-        let mut process = LineProcess::spawn(engine.command_for(&modules))?;
-        engine.await_ready(&mut process, self.pool.limits().startup_timeout, watch)?;
+        let mut process =
+            LineProcess::spawn(engine.command_for(&modules)).map_err(before_the_proof)?;
+        engine
+            .await_ready(&mut process, self.pool.limits().startup_timeout, watch)
+            .map_err(before_the_proof)?;
         let reply = engine.replay(&mut process, proof, roots, watch)?;
         conclude(reply, proof, roots)
     }
@@ -370,7 +373,8 @@ fn conclude(
     roots: &[String],
 ) -> Result<ReplayAccepted, ReplayFailure> {
     if !proof.is_unchanged() {
-        return Err(not_checked("the staged proof changed during the replay"));
+        let why = "the staged proof changed during the replay";
+        return Err(KernelFailure::new(KernelFailureKind::Unavailable, why).into());
     }
     match reply {
         Reply::Accepted => Ok(ReplayAccepted {

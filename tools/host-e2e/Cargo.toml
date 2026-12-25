@@ -1,5 +1,5 @@
-# Runs the real Host client against pmev-server. Not a workspace member: it needs a
-# checkout of ProofMesh next to this repository, see docs/HOST_E2E.md.
+# Runs the real Host client against pmev-server. Not a workspace member: it
+# downloads ProofMesh at a fixed commit, see docs/HOST_E2E.md.
 [package]
 name = "pmev-host-e2e"
 version = "0.0.0"
@@ -12,17 +12,19 @@ publish = false
 pmev-contract = { path = "../../crates/pmev-contract" }
 pmev-server = { path = "../../crates/pmev-server" }
 pmev-store = { path = "../../crates/pmev-store" }
-pm-data = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-data" }
-pm-domain = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-domain" }
-pm-router = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-router" }
-pm-service = { path = "../../../proofmesh-refs/ProofMesh/rust/crates/pm-service" }
+pm-service = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
+hex = "0.4"
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+pm-data = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
+pm-domain = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
+pm-router = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
 async-trait = "0.1"
 axum = "0.8"
-hex = "0.4"
 serde_json = "1"
-sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [patch.crates-io]
 sqlx-sqlite = { path = "no-sqlite" }

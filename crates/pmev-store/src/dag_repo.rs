@@ -14,6 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 
 pub(crate) const DAG_CAPABILITY: &str = "lean4:dag-l2";
+pub(crate) const DAG_MODULE_CAPABILITY: &str = "lean4:dag-module";
 
 const MAX_SOURCES: usize = 1_024;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 家用机安装脚本（Linux 与 WSL2）。只写当前用户的目录，不需要 root，不使用 Docker。
 # 下载内容在 SHA-256 核对通过之前没有执行权限，也不会被运行。
+#
+# 节点互传（P2P）默认关闭，本脚本不会替你打开。在配置中主动开启后，其他成员的节点会看到本机的公网 IP。
 set -euo pipefail
 umask 077
 
@@ -8,10 +10,18 @@ umask 077
 RELEASE_VERSION=""
 RELEASE_URL_X86_64=""
 RELEASE_SHA256_X86_64=""
+# 一起安装的附件，以空格分隔，每个是“角色,Lean 版本,SHA-256,下载地址”。
+RELEASE_COMPONENTS_X86_64=""
+# 全部文件的总字节数，用来提前检查磁盘空间。
+RELEASE_BYTES_X86_64=""
 RELEASE_URL_AARCH64=""
 RELEASE_SHA256_AARCH64=""
+RELEASE_COMPONENTS_AARCH64=""
+RELEASE_BYTES_AARCH64=""
 
 readonly MAX_BYTES=$((128 * 1024 * 1024))
+readonly MAX_COMPONENT_BYTES=$((512 * 1024 * 1024))
+readonly DISK_MARGIN=$((256 * 1024 * 1024))
 readonly SERVICE="pmev-worker.service"
 staging=""
 
@@ -23,12 +33,18 @@ usage() {
   --file PATH        安装本地文件，不下载
   --sha256 HEX       制品的 SHA-256；用 --url 或 --file 时必填
   --version VERSION  核对程序自报的版本
+  --component 角色,LEAN版本,SHA256,来源
+                     一起安装的附件，来源是本地文件或 https:// 地址；与 --url 或 --file 同用，可重复。
+                     正式档任务需要 kproof-export，没有它只接草稿任务
   --no-service       不安装 systemd 用户服务
   --skip-capability-check
                      缺少沙箱所需的系统能力时仍安装；worker 在补齐之前不会执行任务
   --uninstall        停止服务并删除程序，保留凭据、状态和缓存
   --purge            与 --uninstall 同用，连同凭据、状态和缓存一起删除
   --help             显示本说明
+
+下载中断后重新运行会接着下载。
+节点互传（P2P）默认关闭；在配置中主动开启后，其他成员的节点会看到本机的公网 IP。
 EOF
 }
 
@@ -153,6 +169,83 @@ lock_idle() {
   flock --exclusive --nonblock 9 || die "worker 正在执行任务或升级，请稍后再试"
 }
 
+matches() {
+  [[ -f $2 ]] && printf '%s  %s\n' "$1" "$2" | sha256sum --check --status
+}
+
+fetch() {
+  local url=$1 output=$2 limit=$3
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error \
+    --location --max-redirs 5 --connect-timeout 15 --speed-limit 1024 --speed-time 60 \
+    --max-time 21600 --max-filesize "$limit" --continue-at - --output "$output" -- "$url"
+}
+
+# 取得一个文件并核对。下载位置与自升级器相同，中断后可以续传。
+obtain() {
+  local source=$1 hash=$2 limit=$3 target=$4 part=$components/downloads/$2.part status=0
+  if [[ $source != https://* ]]; then
+    [[ $source != *://* ]] || die "下载地址必须是 https://"
+    [[ -f $source ]] || die "找不到文件：$source"
+    cp -- "$source" "$target"
+  else
+    if ! matches "$hash" "$part"; then
+      command -v curl >/dev/null 2>&1 || die "需要 curl"
+      mkdir -p -- "${part%/*}"
+      fetch "$source" "$part" "$limit" || status=$?
+      # 33：服务器不支持续传；22：断点已超出文件末尾等 HTTP 错误。从头再试一次。
+      if [[ -s $part ]] && ((status == 33 || status == 22)); then
+        rm -f -- "$part"
+        status=0
+        fetch "$source" "$part" "$limit" || status=$?
+      fi
+      ((status == 0)) || die "下载失败（curl $status）。已下载的部分会保留，重新运行可接着下载"
+    fi
+    if ! matches "$hash" "$part"; then
+      rm -f -- "$part"
+      die "SHA-256 不匹配，已丢弃"
+    fi
+    mv -- "$part" "$target"
+  fi
+  chmod 600 -- "$target"
+  (($(stat -c %s -- "$target") <= limit)) || die "制品超过大小上限"
+  matches "$hash" "$target" || die "SHA-256 不匹配，已丢弃"
+}
+
+# 把附件放进 $staging/set，格式与自升级器写的相同。
+stage_components() {
+  local entry role lean hash source files="" set=$staging/set
+  mkdir -- "$set"
+  for entry in "$@"; do
+    IFS=, read -r role lean hash source <<<"$entry"
+    hash=${hash,,}
+    [[ $role =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ && $lean =~ ^[0-9A-Za-z.+-]*$ &&
+      $hash =~ ^[0-9a-f]{64}$ && -n $source ]] || die "附件写法不正确：$entry"
+    mkdir -- "$set/$role" 2>/dev/null || die "附件重复：$role"
+    obtain "$source" "$hash" "$MAX_COMPONENT_BYTES" "$set/$role/$role"
+    chmod 755 -- "$set/$role/$role"
+    sync -- "$set/$role/$role"
+    files+="${files:+,}{\"role\":\"$role\",\"sha256\":\"$hash\"${lean:+,\"lean_version\":\"$lean\"}}"
+  done
+  printf '{"files":[%s]}\n' "$files" >"$set/bundle.json"
+  sync -- "$set/bundle.json"
+}
+
+check_disk() {
+  local free
+  free=$(df --output=avail -B1 -- "$app_dir" | tail -n 1)
+  ((free >= $1 + DISK_MARGIN)) ||
+    die "磁盘空间不足：需要 $((($1 + DISK_MARGIN) / 1048576)) MiB，剩余 $((free / 1048576)) MiB"
+}
+
+# 与自升级器共用，避免两边同时写同一个下载文件。
+lock_downloads() {
+  mkdir -p -- "$state_dir"
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>>"$state_dir/download.lock"
+    flock --exclusive --nonblock 8 || die "worker 正在下载更新，请稍后再试"
+  fi
+}
+
 uninstall() {
   if have_user_systemd; then
     systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || true
@@ -175,15 +268,17 @@ uninstall() {
 
 main() {
   local url="" file="" sha256="" version="" service=yes action=install purge=no check=yes
+  local bytes="" entries=()
   while (($#)); do
     case $1 in
-      --url | --file | --sha256 | --version)
+      --url | --file | --sha256 | --version | --component)
         (($# >= 2)) || die "$1 缺少参数"
         case $1 in
           --url) url=$2 ;;
           --file) file=$2 ;;
           --sha256) sha256=$2 ;;
           --version) version=$2 ;;
+          --component) entries+=("$2") ;;
         esac
         shift
         ;;
@@ -205,6 +300,8 @@ main() {
   [[ ${HOME:-} == /?* && -d $HOME ]] || die "HOME 未设置或不是目录"
   app_dir=$HOME/.local/share/pmev-worker
   program=$app_dir/bin/pmev-worker
+  # worker 按自己的 SHA-256 在这里查找附件，所以换掉 worker 就换掉了整套文件。
+  components=$program.components
   state_dir=$HOME/.local/state/pmev-worker
   link=$HOME/.local/bin/pmev-worker
   unit_path=$HOME/.config/systemd/user/$SERVICE
@@ -217,11 +314,18 @@ main() {
   [[ -z $url || -z $file ]] || die "--url 与 --file 只能选一个"
 
   if [[ -z $url && -z $file ]]; then
-    [[ -z $sha256 && -z $version ]] || die "--sha256 和 --version 要与 --url 或 --file 同用"
+    [[ -z $sha256 && -z $version && ${#entries[@]} -eq 0 ]] ||
+      die "--sha256、--version 和 --component 要与 --url 或 --file 同用"
     version=$RELEASE_VERSION
     case $(uname -m) in
-      x86_64) url=$RELEASE_URL_X86_64 sha256=$RELEASE_SHA256_X86_64 ;;
-      aarch64) url=$RELEASE_URL_AARCH64 sha256=$RELEASE_SHA256_AARCH64 ;;
+      x86_64)
+        url=$RELEASE_URL_X86_64 sha256=$RELEASE_SHA256_X86_64 bytes=$RELEASE_BYTES_X86_64
+        read -ra entries <<<"$RELEASE_COMPONENTS_X86_64"
+        ;;
+      aarch64)
+        url=$RELEASE_URL_AARCH64 sha256=$RELEASE_SHA256_AARCH64 bytes=$RELEASE_BYTES_AARCH64
+        read -ra entries <<<"$RELEASE_COMPONENTS_AARCH64"
+        ;;
       *) die "没有适用于 $(uname -m) 的发布包" ;;
     esac
     [[ -n $url ]] || die "此脚本没有写入发布信息，请用 --url 或 --file 加 --sha256 指定制品"
@@ -238,19 +342,12 @@ main() {
   staging=$(mktemp -d -- "$app_dir/.staging.XXXXXXXX")
   trap cleanup EXIT
   local candidate=$staging/pmev-worker
-  if [[ -n $file ]]; then
-    [[ -f $file ]] || die "找不到文件：$file"
-    cp -- "$file" "$candidate"
-  else
-    [[ $url == https://* ]] || die "下载地址必须是 https://"
-    command -v curl >/dev/null 2>&1 || die "需要 curl"
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error \
-      --location --max-redirs 5 --connect-timeout 15 --max-time 1800 \
-      --max-filesize "$MAX_BYTES" --output "$candidate" -- "$url" || die "下载失败"
+  [[ -z $url || $url == https://* ]] || die "下载地址必须是 https://"
+  if [[ -n $bytes ]]; then
+    check_disk "$bytes"
   fi
-  chmod 600 -- "$candidate"
-  (($(stat -c %s -- "$candidate") <= MAX_BYTES)) || die "制品超过大小上限"
-  printf '%s  %s\n' "$sha256" "$candidate" | sha256sum --check --status || die "SHA-256 不匹配，已丢弃"
+  lock_downloads
+  obtain "${url:-$file}" "$sha256" "$MAX_BYTES" "$candidate"
 
   chmod 755 -- "$candidate"
   local report
@@ -259,11 +356,33 @@ main() {
   [[ -z $version || ${BASH_REMATCH[1]} == "$version" ]] || die "程序版本是 ${BASH_REMATCH[1]}，预期 $version"
   version=${BASH_REMATCH[1]}
 
+  if ((${#entries[@]})); then
+    stage_components "${entries[@]}"
+  fi
   lock_idle
   sync -- "$candidate"
+  local old set
+  old=$(sha256sum 2>/dev/null <"$program" || true)
+  # 先放好附件再换程序：换程序是一次改名，之前的一套始终完整。
+  if ((${#entries[@]})); then
+    mkdir -p -- "$components"
+    rm -rf -- "${components:?}/$sha256"
+    mv -T -- "$staging/set" "$components/$sha256"
+  else
+    echo "提示：没有附带 kproof-export，worker 只接草稿任务。" >&2
+  fi
   mv -fT -- "$candidate" "$program"
+  # 重装同一版本时可能还有一次升级在试运行，旧的附件要留给回滚用。
+  if [[ ${old%% *} != "$sha256" ]]; then
+    for set in "$components"/*/; do
+      case $set in
+        "$components/$sha256/" | "$components/downloads/") ;;
+        *) rm -rf -- "$set" ;;
+      esac
+    done
+  fi
   # 先放开任务锁，重启后的 worker 才能领取任务。
-  exec 9>&-
+  exec 8>&- 9>&-
   mkdir -p -- "${link%/*}"
   if [[ -L $link || ! -e $link ]]; then
     ln -sfn -- "$program" "$link"
@@ -271,6 +390,7 @@ main() {
     echo "提示：$link 已存在且不是链接，未改动。"
   fi
   echo "已安装 pmev-worker $version：$program"
+  echo "节点互传（P2P）默认关闭；在配置中主动开启后，其他成员的节点会看到本机的公网 IP。"
 
   if [[ $service == no ]]; then
     echo "未安装服务。登记后手动运行：systemd-run --user --scope -p Delegate=yes $program start"

@@ -15,7 +15,7 @@ pub(crate) mod dispatch;
 mod handle;
 mod limits;
 mod packs;
-mod settle;
+pub(crate) mod settle;
 mod upload;
 mod vault;
 
@@ -40,7 +40,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use canary::CanaryDesk;
-use chunks::Chunks;
+use chunks::{Chunks, Sender};
 use dispatch::{Demand, Dispatcher, Offer};
 use handle::Handles;
 use hyper::body::Body as _;
@@ -61,13 +61,14 @@ use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES, MAX
 use pmev_contract::pm_v1::{
     is_valid_lean_toolchain, sanitize_detail, FailureClass, LeanPayload, DRAFT_CAPABILITY,
 };
+use pmev_contract::tier::MemoryTier;
 use pmev_store::{
     ClaimFilter, LeaseLookup, LeaseState, ResourceDecision, Store, StoreError, Submission,
     SubmitOutcome, SubmitReply, WorkerProfile, WorkerReport,
 };
 use settle::Settler;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -101,8 +102,12 @@ const BODY_WAIT: Duration = Duration::from_secs(15);
 const BODY_BUDGET_KIB: usize = 64 * 1024;
 const SLOT_WAIT: Duration = Duration::from_secs(2);
 const MAX_UPLOADS: usize = 16;
+/// A member with many nodes must not take all of them.
+const MAX_MEMBER_UPLOADS: usize = 4;
 /// Announced sizes of all unfinished uploads in chunks together.
 const CHUNKED_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Slowest uplink that is given the time for a certificate, see decision D36.
+const UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
 /// Before a job is offered again after the store failed on it.
 const TROUBLE_PAUSE_MS: u64 = 5_000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -128,6 +133,11 @@ pub struct EdgeConfig {
     pub worker_per_minute: u32,
     pub max_connections: usize,
     pub upload_timeouts: UploadTimeouts,
+    /// A lease whose upload in chunks gets no new chunk for this long is lost.
+    pub upload_stall: Duration,
+    /// Largest certificate taken, unpacked. The final review needs about 1 GB of memory
+    /// for one of 58 MB, see decision D42.
+    pub max_kproof_bytes: u64,
     /// Keys that sign pack manifests. Without them the sizes in packs are unknown.
     pub pack_trust: Option<TrustStore>,
 }
@@ -176,6 +186,16 @@ impl EdgeConfig {
                 idle: Duration::from_secs(20),
                 total: Duration::from_secs(300),
             },
+            upload_stall: Duration::from_secs(number(
+                "PM_VERIFY_EDGE_UPLOAD_STALL_SECS",
+                10..=3_600,
+                300,
+            )?),
+            max_kproof_bytes: number(
+                "PM_VERIFY_EDGE_MAX_KPROOF_MIB",
+                1..=MAX_KPROOF_BYTES >> 20,
+                64,
+            )? << 20,
             pack_trust,
         }))
     }
@@ -230,6 +250,19 @@ fn read_environments(path: &Path) -> Result<BTreeMap<String, EdgeEnvironment>, &
 pub trait FinalReview: Send + Sync {
     /// Something new is waiting. Must return at once.
     fn notify(&self);
+
+    /// Called once, before any work arrives.
+    fn know_center(&self, _center: Center) {}
+}
+
+type CanRun = dyn Fn(&str, MemoryTier) -> bool + Send + Sync;
+
+/// The machines of the center among the nodes, see decision D41.
+pub struct Center {
+    /// Ids of their members, in lower case.
+    pub members: BTreeSet<String>,
+    /// Whether one of them is there now that can run a job of this environment.
+    pub can_run: Box<CanRun>,
 }
 
 #[derive(Default)]
@@ -313,10 +346,7 @@ impl From<ApiError> for EdgeError {
 fn is_trouble(error: &StoreError) -> bool {
     matches!(
         error,
-        StoreError::Io(_)
-            | StoreError::Sqlite(_)
-            | StoreError::BadRecord(_)
-            | StoreError::Panicked
+        StoreError::Io(_) | StoreError::Sqlite(_) | StoreError::BadRecord(_) | StoreError::Panicked
     )
 }
 
@@ -437,7 +467,8 @@ struct Edge {
     joins: BlockingGate,
     bodies: Semaphore,
     uploads: Semaphore,
-    uploading: Mutex<HashSet<String>>,
+    /// Workers that send a large part, with their members.
+    uploading: Mutex<HashMap<String, String>>,
     dispatcher: Arc<Dispatcher>,
     scheduler: Arc<Scheduler>,
     vault: Vault,
@@ -517,11 +548,11 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     } = setup;
     let staging = state_dir.join("edge").join("incoming");
     upload::clean_directory(&staging).map_err(EdgeSetupError::Io)?;
-    let chunks = Chunks::open(state_dir.join("edge").join("chunks"), CHUNKED_UPLOAD_BYTES)
+    let chunks = state_dir.join("edge").join("chunks");
+    let chunks = Chunks::open(chunks, CHUNKED_UPLOAD_BYTES, config.upload_stall, now_ms())
         .map(Arc::new)
         .map_err(EdgeSetupError::Io)?;
-    let vault =
-        Vault::open(state_dir.join("edge").join("attachments")).map_err(EdgeSetupError::Io)?;
+    let vault = Vault::open(certificate_dir(state_dir)).map_err(EdgeSetupError::Io)?;
     let handles =
         Handles::open(&state_dir.join("edge").join("handle.key")).map_err(EdgeSetupError::Io)?;
     let settler = Settler::new(store.clone(), state_dir, lanes)
@@ -551,7 +582,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     }
     let central = config.central_members.len();
     metrics.central_members.add(central as u64);
-    tracing::info!(central, "members whose nodes count as machines of the center");
+    tracing::info!(
+        central,
+        "members whose nodes count as machines of the center"
+    );
     let mut prewarm: Vec<PackRef> = Vec::new();
     for pack in config.environments.values().flat_map(|e| &e.base_packs) {
         if prewarm.len() < MAX_PREWARM_PACKS && !prewarm.iter().any(|p| p.pack_id == pack.pack_id) {
@@ -576,6 +610,13 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         .is_some()
         .then(|| state_dir.join("edge").join("custody"));
     let scheduler = Arc::new(new_scheduler(&store, &environments, references));
+    if let Some(review) = &hooks.review {
+        let scheduler = scheduler.clone();
+        review.know_center(Center {
+            members: config.central_members.clone(),
+            can_run: Box::new(move |environment, tier| scheduler.center_can_run(environment, tier)),
+        });
+    }
     let writes = BlockingGate::new(16, Duration::from_secs(5));
     let dispatcher = Arc::new(Dispatcher::new(
         store.clone(),
@@ -647,6 +688,11 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         packs,
         scheduler,
     })
+}
+
+/// Delivered certificates, each named by its SHA-256.
+pub(crate) fn certificate_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("edge").join("attachments")
 }
 
 /// `references` is the directory for files that custody answers are checked against.
@@ -1157,9 +1203,9 @@ impl Edge {
         let (edge, claimed) = (self.clone(), offer.claimed.clone());
         blocking(&self.reads, move || {
             let lease = &claimed.lease;
-            let payload =
-                edge.store
-                    .leased_payload(&lease.lease_ref(), &lease.worker_id, now_ms());
+            let payload = edge
+                .store
+                .leased_payload(&lease.lease_ref(), &lease.worker_id, now_ms());
             let payload = match payload {
                 // Gone or altered. No other node would fare better.
                 Err(StoreError::Corrupt(_)) => {
@@ -1279,20 +1325,15 @@ async fn renew(
         .receive(&caller, body, |m: &RenewRequest| &m.worker_id)
         .await?;
     let shared = edge.clone();
-    let (expires_at_ms, now) = blocking(&edge.writes, move || {
+    let (expires_at_ms, cancel) = blocking(&edge.writes, move || {
         let lease = shared.resolve(&request.lease)?;
-        let now = now_ms();
-        let expires = shared
-            .store
-            .renew(&lease, &request.worker_id, RUN_TTL_MS, now)?;
-        Ok((expires, now))
+        shared.extend(&lease, &request.worker_id, now_ms())
     })
     .await?;
     message(&RenewResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
         expires_at_ms,
-        // The store caps the total time. Close to the cap, another renewal is no use.
-        cancel: expires_at_ms <= now + u64::from(RENEW_INTERVAL_SECS) * 1000,
+        cancel,
     })
 }
 
@@ -1366,19 +1407,26 @@ fn worker_report(
     })
 }
 
-/// One upload per node at a time.
+/// One upload per node at a time, and a few per member.
 struct UploadSlot<'a> {
     edge: &'a Edge,
     worker_id: &'a str,
 }
 
 impl<'a> UploadSlot<'a> {
-    fn take(edge: &'a Edge, worker_id: &'a str) -> Option<Self> {
-        edge.uploading
+    fn take(edge: &'a Edge, identity: &'a Identity) -> Option<Self> {
+        let worker_id = &identity.worker_id;
+        let member = identity.member_id.to_ascii_lowercase();
+        let mut uploading = edge
+            .uploading
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(worker_id.to_owned())
-            .then_some(Self { edge, worker_id })
+            .unwrap_or_else(PoisonError::into_inner);
+        let others = uploading.values().filter(|of| **of == member).count();
+        if uploading.contains_key(worker_id) || others >= MAX_MEMBER_UPLOADS {
+            return None;
+        }
+        uploading.insert(worker_id.clone(), member);
+        Some(Self { edge, worker_id })
     }
 }
 
@@ -1402,7 +1450,7 @@ async fn kproof_chunk(
     // The identity is confirmed afresh when the result is submitted.
     let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
     let (meta, upload) = Upload::open(&headers, body, edge.config.upload_timeouts).await?;
-    let (request, mut missing) = match edge.check_chunk(&caller, &meta).await {
+    let (request, lease, mut missing) = match edge.check_chunk(&caller, &meta).await {
         Ok(checked) => checked,
         Err(error) => {
             upload.discard().await;
@@ -1419,11 +1467,17 @@ async fn kproof_chunk(
                 return Err(EdgeError::INVALID);
             };
             let spec = PartSpec::chunk(&chunk.sha256, size);
-            let part = edge.receive_part(&request.worker_id, upload, spec).await?;
-            let chunks = edge.chunks.clone();
+            let part = edge
+                .receive_part(&caller, &request.lease, upload, spec)
+                .await?;
+            let shared = edge.clone();
             missing = blocking(&edge.writes, move || {
-                let lease_id = &request.lease.lease_id;
-                chunks.put(lease_id, &request.kproof, chunk.index, part)
+                let (kproof, now) = (&request.kproof, now_ms());
+                let missing = shared
+                    .chunks
+                    .put(&lease.lease_id, kproof, chunk.index, part, now)?;
+                shared.extend(&lease, &request.worker_id, now)?;
+                Ok(missing)
             })
             .await?;
         }
@@ -1455,7 +1509,7 @@ async fn submit_result(
             reply
         }
         Checked::New(submission) => {
-            edge.receive_attachments(&request, upload).await?;
+            edge.receive_attachments(&caller, &request, upload).await?;
             let shared = edge.clone();
             let reply = blocking(&edge.writes, move || {
                 let lease_id = submission.lease.lease_id.clone();
@@ -1486,16 +1540,36 @@ enum Checked {
 }
 
 impl Edge {
+    /// Renew a started or unstarted lease and tell whether it is about to end anyway.
+    /// During an upload in chunks only new chunks keep it, see decision D36.
+    fn extend(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        now: u64,
+    ) -> Result<(u64, bool), EdgeError> {
+        let left = self.chunks.time_left_ms(&lease.lease_id, now);
+        let ttl = left.map_or(RUN_TTL_MS, |left| left.min(RUN_TTL_MS));
+        if ttl == 0 {
+            return Err(EdgeError::STALE);
+        }
+        let expires = self.store.renew(lease, worker_id, ttl, now)?;
+        // The store caps the total time. Close to the cap, another renewal is no use.
+        let cancel = expires < now + ttl.min(u64::from(RENEW_INTERVAL_SECS) * 1000);
+        Ok((expires, cancel))
+    }
+
     /// Check the sender of a chunk and make room for the upload.
     async fn check_chunk(
         self: &Arc<Self>,
         caller: &Caller,
         meta: &[u8],
-    ) -> Result<(KproofChunkRequest, Vec<u32>), EdgeError> {
+    ) -> Result<(KproofChunkRequest, LeaseRef, Vec<u32>), EdgeError> {
         let request = KproofChunkRequest::decode(meta)?;
         if request.worker_id != caller.identity.worker_id || !caller.identity.trusted {
             return Err(EdgeError::UNAUTHORIZED);
         }
+        let member = caller.identity.member_id.to_ascii_lowercase();
         let edge = self.clone();
         blocking(&self.writes, move || {
             let lease = edge.resolve(&request.lease)?;
@@ -1506,15 +1580,30 @@ impl Edge {
             if !result.fits_capability(&payload.request.capability) {
                 return Err(EdgeError::INVALID);
             }
+            edge.check_size(&result)?;
             if !may_upload(&edge.store, &lease.lease_id)? {
+                // It may also have ended since the check above.
+                edge.store
+                    .leased_payload(&lease, &request.worker_id, now_ms())?;
                 return Err(StoreError::NotStarted.into());
             }
+            let (worker_id, now) = (&request.worker_id, now_ms());
+            let sender = Sender {
+                worker_id: worker_id.clone(),
+                member_id: member,
+            };
             let missing =
                 edge.chunks
-                    .begin(&lease.lease_id, &request.worker_id, &request.kproof, |id| {
+                    .begin(&lease.lease_id, sender, &request.kproof, now, |id| {
                         may_upload(&edge.store, id).unwrap_or(true)
                     })?;
-            Ok((request, missing))
+            // Only the first size announced for a lease counts.
+            let size = request.kproof.encoded_size_bytes;
+            let more_ms = size.saturating_mul(1000).div_ceil(UPLOAD_BYTES_PER_SEC);
+            edge.store
+                .extend_for_upload(&lease, worker_id, more_ms, now)?;
+            edge.extend(&lease, worker_id, now)?;
+            Ok((request, lease, missing))
         })
         .await
     }
@@ -1554,6 +1643,7 @@ impl Edge {
                     if capability != DRAFT_CAPABILITY && !trusted {
                         return Err(EdgeError::UNAUTHORIZED);
                     }
+                    edge.check_size(&message.result)?;
                     let report = worker_report(&message.result, Some(&payload), |oom| {
                         let held = edge.store.find_lease(&lease.lease_id)?;
                         let held = held.ok_or(EdgeError::STALE)?;
@@ -1562,6 +1652,9 @@ impl Edge {
                             .scheduler
                             .resource_report(&held, worker_id, central, oom)?)
                     })?;
+                    if matches!(report, WorkerReport::Failed { .. }) && !central {
+                        edge.ask_center(&lease)?;
+                    }
                     Ok(Checked::New(Box::new(submission(report)?)))
                 }
                 Err(StoreError::StaleLease(_)) => {
@@ -1583,10 +1676,43 @@ impl Edge {
         Ok((request, checked))
     }
 
+    fn check_size(&self, result: &EdgeResult) -> Result<(), EdgeError> {
+        match result {
+            EdgeResult::KproofUploaded(report)
+                if report.kproof_size_bytes > self.config.max_kproof_bytes =>
+            {
+                Err(EdgeError::TOO_LARGE)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Two members may agree on the failure of a good proof. While a machine of the center
+    /// can try it, only that one decides, see decision D41.
+    fn ask_center(&self, lease: &LeaseRef) -> Result<(), EdgeError> {
+        let held = self.store.find_lease(&lease.lease_id)?;
+        let Some(held) = held.filter(|held| !held.canary) else {
+            return Ok(());
+        };
+        let Some(job) = self.store.job(&held.lane_id, &lease.request_id)? else {
+            return Ok(());
+        };
+        let environment = &job.request.environment_id;
+        if self
+            .scheduler
+            .center_can_run(environment, job.schedule.min_memory_tier)
+        {
+            self.store
+                .let_center_confirm_failure(&held.lane_id, &lease.request_id)?;
+        }
+        Ok(())
+    }
+
     /// Receive what the result announces and keep it. The files are in place before the
     /// result is recorded, so a waiting job always has its certificate.
     async fn receive_attachments(
         self: &Arc<Self>,
+        caller: &Caller,
         request: &SubmitResultRequest,
         upload: Upload,
     ) -> Result<(), EdgeError> {
@@ -1603,13 +1729,14 @@ impl Edge {
             })
             .await?
         } else {
-            self.receive_part(&request.worker_id, upload, PartSpec::kproof(report))
+            self.receive_part(caller, &request.lease, upload, PartSpec::kproof(report))
                 .await?
         };
+        let limit = self.config.max_kproof_bytes;
         let (vault, report) = (self.vault.clone(), report.clone());
         blocking(&self.writes, move || {
             let head = &part.head[..part.head.len().min(KPROOF_HEADER_BYTES)];
-            inspect_kproof_header(head, report.kproof_size_bytes, MAX_KPROOF_BYTES)
+            inspect_kproof_header(head, report.kproof_size_bytes, limit)
                 .map_err(|_| EdgeError::INVALID)?;
             vault.keep(part, &report.kproof_sha256).map_err(|error| {
                 tracing::error!(kind = ?error.kind(), "cannot keep an attachment");
@@ -1622,17 +1749,22 @@ impl Edge {
     /// Receive one large part. A node sends one at a time.
     async fn receive_part(
         &self,
-        worker_id: &str,
+        caller: &Caller,
+        lease: &LeaseRef,
         upload: Upload,
         spec: PartSpec,
     ) -> Result<StoredPart, EdgeError> {
-        let slot = UploadSlot::take(self, worker_id);
+        let slot = UploadSlot::take(self, &caller.identity);
         let permit = match &slot {
             Some(_) => timeout(SLOT_WAIT, self.uploads.acquire()).await.ok(),
             None => None,
         };
         if permit.is_none() {
             upload.discard().await;
+            if slot.is_some() {
+                // The node could not help it, so it is no stall.
+                self.chunks.excuse(&lease.lease_id, now_ms());
+            }
             return Err(EdgeError::busy(5));
         }
         let mut parts = upload.receive(vec![spec], &self.staging).await?;

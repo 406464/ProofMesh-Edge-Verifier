@@ -1,0 +1,16 @@
+[package]
+name = "lk"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+pmev-contract = { path = "../../../crates/pmev-contract" }
+pmev-arbiter = { path = "../../../crates/pmev-arbiter" }
+flk-ir = { path = "sieve/crates/flk-ir" }
+flk-frontend = { path = "sieve/crates/flk-frontend" }
+sha2 = "0.10"
+num-bigint = "0.4"
+[profile.release]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

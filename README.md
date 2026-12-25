@@ -1,0 +1,19 @@
+# ProofMesh-Edge-Verifier（pm-aegis）
+
+ProofMesh 的下一代证明验证服务：边缘节点编译证明，中心用两个内核复核并核对题面，再签发回执。对上游保持旧 verifier 的接口。
+
+**目前不能用于生产，也不能切流。** 接手请先读 [docs/HANDOVER.md](docs/HANDOVER.md)，再看 [docs/STATUS.md](docs/STATUS.md)。
+
+- 需求来源：[DESIGN_BLUEPRINT.md](DESIGN_BLUEPRINT.md)（计划书原文，不改写）
+- 开发守则：[AGENTS.md](AGENTS.md)
+- 与计划书的偏差及依据：[docs/DECISIONS.md](docs/DECISIONS.md)
+
+```
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo run -p xtask -- check-layers
+```
+
+需要 Rust 1.88 以上；启用 P2P feature 需要 1.91。涉及真实 Lean 与内核的测试默认忽略，所需环境变量见各专题文档。
+
+移植自旧 verifier 的代码沿用其 MIT 许可，见 `LICENSE-ProofMesh-Verifier`。

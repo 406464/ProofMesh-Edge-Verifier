@@ -71,6 +71,8 @@ pub enum PackError {
     NotCovered,
     #[error("decompressed content does not match the signed manifest")]
     ContentMismatch,
+    #[error("cannot sign or release: {0}")]
+    Signing(&'static str),
     #[error("zstd: {0}")]
     Zstd(#[source] io::Error),
     #[error(transparent)]
@@ -78,6 +80,9 @@ pub enum PackError {
 }
 
 use PackError::Malformed;
+
+#[cfg(any(test, feature = "publisher"))]
+pub mod signing;
 
 // ---------------------------------------------------------------- 有界读取
 
@@ -161,6 +166,29 @@ fn open_envelope(
 }
 
 #[cfg(any(test, feature = "publisher"))]
+fn write_envelope(
+    magic: [u8; 8],
+    body: &[u8],
+    max_len: usize,
+    signatures: &[SignatureRecord],
+) -> Result<Vec<u8>, PackError> {
+    let total = 14 + signatures.len() * (32 + 64) + body.len();
+    if signatures.len() > MAX_KEYS || total > max_len {
+        return Err(Malformed("document too large"));
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&(signatures.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    for (public, signature) in signatures {
+        out.extend_from_slice(public);
+        out.extend_from_slice(signature);
+    }
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+#[cfg(any(test, feature = "publisher"))]
 fn seal_envelope(
     magic: [u8; 8],
     domain: &[u8],
@@ -169,21 +197,15 @@ fn seal_envelope(
     keys: &[ed25519_dalek::SigningKey],
 ) -> Result<Vec<u8>, PackError> {
     use ed25519_dalek::Signer;
-    let total = 14 + keys.len() * (32 + 64) + body.len();
-    if keys.len() > MAX_KEYS || total > max_len {
-        return Err(Malformed("document too large"));
-    }
     let message = [domain, body].concat();
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&magic);
-    out.extend_from_slice(&(keys.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    for key in keys {
-        out.extend_from_slice(key.verifying_key().as_bytes());
-        out.extend_from_slice(&key.sign(&message).to_bytes());
-    }
-    out.extend_from_slice(body);
-    Ok(out)
+    let sign = |key: &ed25519_dalek::SigningKey| {
+        (
+            key.verifying_key().to_bytes(),
+            key.sign(&message).to_bytes(),
+        )
+    };
+    let signatures: Vec<_> = keys.iter().map(sign).collect();
+    write_envelope(magic, body, max_len, &signatures)
 }
 
 // ---------------------------------------------------------------- 信任根

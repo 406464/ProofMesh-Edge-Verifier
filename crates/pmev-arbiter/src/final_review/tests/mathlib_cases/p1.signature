@@ -1,0 +1,6 @@
+theorem dickson_char_sum_exact {V : Type*} [AddCommGroup V] [Module (ZMod 2) V]
+    [Fintype V] [DecidableEq V] (q : ProofMesh.Shared.F2Quadratic V) :
+    ∃ ρ : ℕ,
+      2 * ρ = Module.finrank (ZMod 2) V - Module.finrank (ZMod 2) q.radical ∧
+      ((∑ x : V, ProofMesh.Shared.signZ2 (q.toFun x)) = 0 ∨
+       |∑ x : V, ProofMesh.Shared.signZ2 (q.toFun x)| = (2 : ℤ) ^ (Module.finrank (ZMod 2) V - ρ))

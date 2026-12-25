@@ -373,6 +373,28 @@ fn jobs_without_a_node_for_their_toolchain_hold_up_nobody() {
 }
 
 #[test]
+fn only_a_large_enough_machine_of_the_center_counts_as_the_center() {
+    let rig = Rig::new();
+    let member = node(1, T4);
+    let center = Node {
+        trusted: true,
+        ..node(2, T2).only("env-a")
+    };
+    rig.join(&member);
+    rig.join(&center);
+    rig.plan(&[&member]);
+    assert!(!rig.scheduler.center_can_run("env-a", T1));
+    rig.plan(&[&center]);
+    assert!(rig.scheduler.center_can_run("env-a", T2));
+    assert!(!rig.scheduler.center_can_run("env-a", T4));
+    assert!(!rig.scheduler.center_can_run("env-b", T1));
+    // Gone for a while.
+    rig.wait(HOUR);
+    rig.plan(&[&member]);
+    assert!(!rig.scheduler.center_can_run("env-a", T1));
+}
+
+#[test]
 fn nobody_gets_a_job_of_their_own() {
     let rig = Rig::new();
     let own = node(1, T1);
@@ -442,6 +464,94 @@ fn waiting_an_hour_costs_nothing_and_an_escalation_moves_the_job_up() {
         .unwrap();
     let job = rig.store.job(LANE, "r1").unwrap().unwrap();
     assert_eq!(job.attempts, 1, "moving up is not a new attempt");
+}
+
+/// Finding L of the control plane review, decision D35.
+#[test]
+fn one_report_of_too_little_memory_does_not_keep_a_job_from_equal_nodes() {
+    let rig = Rig::new();
+    let nodes: Vec<Node> = (1..=5).map(|n| node(n, T1)).collect();
+    nodes.iter().for_each(|n| rig.join(n));
+    for id in ["r1", "r2"] {
+        rig.leaf(id, "env-a");
+        let outcome = rig.run_out_of_memory(&nodes[0], id);
+        assert_eq!(outcome, SubmitOutcome::Escalated { tier: T2 });
+    }
+    let rig = rig.restart();
+    let saved = rig.store.escalation(LANE, "r1").unwrap().unwrap();
+    assert_eq!((saved.min_tier, saved.preferred_tier), (T1, T2));
+
+    // Nobody larger is there, so the others get both jobs at once.
+    assert_eq!(rig.plan(&[&nodes[0]]), []);
+    let others: Vec<&Node> = nodes[1..].iter().collect();
+    assert_eq!(rig.plan(&others).len(), 2);
+    // A larger node comes first, although an equal one has the data.
+    let large = node(9, T2);
+    rig.join(&large);
+    rig.holds(&nodes[1], &[digest_key(&[1; 32])]);
+    let mut everyone = others.clone();
+    everyone.push(&large);
+    let picks = rig.plan(&everyone);
+    assert_eq!(picks.len(), 2);
+    assert_eq!(picks[0].0, large.worker_id);
+
+    // The second member that runs out of memory settles it.
+    rig.leaf("r3", "env-b");
+    for id in ["r1", "r2"] {
+        assert!(rig.claim(&large, id).is_some());
+    }
+    rig.run_out_of_memory(&nodes[0], "r3");
+    // The larger node is online, so the job is kept for it, but not for long.
+    assert_eq!(rig.plan(&[&nodes[1]]), []);
+    rig.wait(HOLD_MS);
+    rig.run_out_of_memory(&nodes[1], "r3");
+    let saved = rig.store.escalation(LANE, "r3").unwrap().unwrap();
+    assert_eq!((saved.min_tier, saved.preferred_tier), (T2, T2));
+    assert_eq!(saved.escalations, 1);
+    assert_eq!(rig.plan(&others), []);
+}
+
+/// Finding K: two machines of one member claim a job over and over and never start it.
+#[test]
+fn a_member_that_never_starts_does_not_hold_a_job_for_long() {
+    for (attacker_has_data, honest_has_data) in [(true, true), (true, false), (false, true)] {
+        let rig = Rig::new();
+        let (first, honest) = (node(1, T1), node(9, T1));
+        let second = Node {
+            member_id: first.member_id.clone(),
+            ..node(2, T1)
+        };
+        let nodes = [&first, &second, &honest];
+        nodes.iter().for_each(|n| rig.join(n));
+        let key = [digest_key(&[1; 32])];
+        let begin = rig.now();
+        rig.leaf("r1", "env-a");
+        let mut hoarded = 0;
+        loop {
+            for n in nodes {
+                let is_honest = n.worker_id == honest.worker_id;
+                let has_data = if is_honest {
+                    honest_has_data
+                } else {
+                    attacker_has_data
+                };
+                rig.holds(n, if has_data { &key } else { &[7] });
+            }
+            let picks = rig.plan(&nodes);
+            if let Some((worker, _)) = picks.first() {
+                let n = nodes.iter().find(|n| n.worker_id == *worker).unwrap();
+                assert!(rig.claim(n, "r1").is_some());
+                if n.worker_id == honest.worker_id {
+                    break;
+                }
+                hoarded += 1;
+            }
+            assert!(rig.now() < begin + HOUR, "hoarded {hoarded} times");
+            rig.wait(61_000);
+            rig.store.reap_expired(rig.now(), 256).unwrap();
+        }
+        assert!(hoarded <= 2, "hoarded {hoarded} times");
+    }
 }
 
 #[test]

@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 13e7e92..291405c 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2741,7 +2741,7 @@ impl Store {
+                 "UPDATE job_leases SET evidence_rejected_at_ms = ?2 WHERE lease_id = ?1",
+             )?
+             .execute(params![held.lease.lease_id, now])?;
+-            if for_center {
++            if false && for_center {
+                 conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
+                     .execute([held.job_id])?;
+             }

@@ -431,6 +431,11 @@ fn comments_that_two_readers_delimit_differently_are_refused() {
         "def f := a <-- b\n",
         "def f := a //- b -/\n",
         "def f := a \\/- b -/\n",
+        "def f := a </- b -/\n",
+        "def f := a D--[0+1]\n",
+        "def f := a D/- b -/\n",
+        "def f := (a).D--b\n",
+        "def f := 1D--b\n",
     ] {
         let source = format!("{hiding}{GOAL} := trivial\n");
         refused(goal(&source), ProofRejected, AMBIGUOUS_COMMENT, hiding);
@@ -441,6 +446,9 @@ fn comments_that_two_readers_delimit_differently_are_refused() {
         "/-! module /- nested -/ doc -/\n",
         "-- line with /- and -/\n",
         "-----\n",
+        "def aD := 1\ndef f := aD-- comment\n",
+        "def Nat.D := 1\ndef f := Nat.D/- comment -/\n",
+        "def x1D' := 1\ndef f := x1D'-- comment\n",
     ] {
         let source = format!("{clear}{GOAL} := trivial\n");
         assert!(goal(&source).is_ok(), "{clear}: {:?}", goal(&source));

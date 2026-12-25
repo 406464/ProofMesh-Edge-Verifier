@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index ba4aae3..8e31f79 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -1709,7 +1709,7 @@ fn candidate_sql(named: bool) -> String {
+            AND (j.submitter_member_id IS NULL
+                 OR j.submitter_member_id <> :member COLLATE NOCASE)
+            AND j.isolated = 0 AND j.hold_until_ms <= :now
+-           AND (:trusted OR NOT j.trusted_only AND NOT j.center_only
++           AND (:trusted OR NOT j.trusted_only
+                 AND j.authoritative_attempts < j.max_attempts)
+            AND j.environment_id IN (SELECT value FROM json_each(:environments))
+            AND NOT EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = j.job_id AND (

@@ -1,7 +1,7 @@
 # 发布 pmev-worker
 
 worker 只安装满足以下条件的新版本：清单由足够多的发布密钥签名、未过期、序号递增、版本不降级，
-制品的大小和 SHA-256 与清单一致。签名工具是 `cargo run -p xtask -- release`，与 worker 共用同一份
+全部文件的大小和 SHA-256 与清单一致。签名工具是 `cargo run -p xtask -- release`，与 worker 共用同一份
 格式和验签代码（`crates/pmev-worker/src/self_updater/signed.rs`），自身不会进入 worker。
 
 下文把 `cargo run -q -p xtask -- release` 简写为 `rel`。所有输出文件必须事先不存在。
@@ -49,8 +49,12 @@ rel merge --in root.a --in root.b --out root1.json
 
    ```sh
    rel manifest --embedded root1.json --previous feed.json --version 0.2.0 \
-       --artifact x86_64-unknown-linux-musl=本地文件=https://…/v0.2.0/pmev-worker --out m.draft
+       --artifact x86_64-unknown-linux-musl=本地文件=https://…/v0.2.0/pmev-worker \
+       --component x86_64-unknown-linux-musl=kproof-export=4.36.0=本地文件=https://…/v0.2.0/kproof-export \
+       --out m.draft
    ```
+
+   `--component` 是随 worker 一起安装的附件，见下节。没有 `kproof-export` 的平台只能接草稿任务。
 
 3. 发布密钥持有人各自 `sign`，再 `merge`。签名前应自行构建，或用其他途径核对制品的 SHA-256。
 
@@ -71,6 +75,29 @@ rel merge --in root.a --in root.b --out root1.json
    ```
 
    脚本没有签名，用户对它的信任来自下载它的 HTTPS 站点。
+
+## 随附的 kproof-export
+
+正式档任务需要 `tools/kproof-export` 构建出的导出程序（约 120 MB）。它与 worker 写在同一份签名清单里，
+任何一个文件的哈希不符，整次升级都放弃。
+
+- 每个目标平台要用对应平台构建的程序。Linux 上它依赖 glibc，即使 worker 是 musl 静态链接的。
+- 清单里的 Lean 版本必须是构建它的版本。工具只核对文件是不是该平台的程序，核对不了 Lean 版本。
+- worker 把它装在 `<程序目录>/pmev-worker.components/<worker 的 SHA-256>/kproof-export/`，启动时按自己的
+  哈希查找，所以换掉或换回 worker 时附件同步切换。用户不需要填写 `kproof_export` 配置；填了则以配置为准，
+  只用于开发。
+- 同一版本不能只换附件，请发布新版本号。已经带附件的平台，后续版本不能去掉它。
+- 换用新的 Lean 版本时，还没装好对应工具链的节点会暂时只接草稿任务，不会退回旧版。请提前通知。
+- 附件丢失或损坏时，worker 在下次检查更新时自动补装。
+- 预加载钩子已编译进 worker，不需要单独打包。若以后有新的附件，在 `xtask/src/release.rs` 的
+  `COMPONENT_ROLES` 中登记角色名即可，清单格式和自升级器不用改。
+
+下载可以续传，服务器应支持 `Range`；不支持时每次都要从头下载。磁盘空间不足时不会开始下载。
+
+清单格式是 v2。只含单个文件的 v1 从未正式发布过，worker 读到时会明确拒绝。
+
+`bash deploy/release/e2e.sh` 用临时密钥走一遍全部流程，改动签名工具、清单格式或安装脚本后应运行。
+
 
 ## 到期与续签
 
@@ -94,12 +121,12 @@ rel root --previous root1.json --root-key … --release-key … … --out root2.
 版本号自动加一。新根要同时达到旧根和新根各自的根密钥门限，所以新旧持有人都要签。之后用
 `rel manifest` 或 `rel renew` 重新生成清单，并在该命令和 `assemble` 中加 `--root root2.json`。
 
-- 更新源要一直带着首版之后的全部信任根，旧 worker 才能逐版跟上。最多 64 个。
+- 更新源要一直带着首版之后的全部信任根，旧 worker 才能逐版跟上。最多 32 个。
 - 发布密钥泄露：立即轮换，去掉该公钥。已跟上新根的 worker 不再接受旧密钥。
 - 一把根密钥泄露：用另外两把轮换掉它。
 - 不要让信任根过期。安装包内置的首版根可以过期，但更新源里的最新根必须有效。
 
 ## 出错的版本
 
-worker 在新版自检失败或没有确认正常时会自动退回，并且不再尝试该版本。已经发出的坏版本不能用旧版本号覆盖，
+worker 在新版自检失败、没有确认正常，或做不了旧版能做的事时会自动退回，并且不再尝试该版本。已经发出的坏版本不能用旧版本号覆盖，
 也不能降级；请修复后发布更高的版本号。

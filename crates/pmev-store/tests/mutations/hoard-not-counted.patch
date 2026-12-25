@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..e199821 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2224,7 +2224,7 @@ impl Store {
+                 .query_row(params![member_id, since], |r| r.get(0))?;
+             Ok(MemberFaults {
+                 runs: small(runs).saturating_add(small(hoarded)),
+-                faults: small(faults).saturating_add(small(hoarded)),
++                faults: small(faults),
+             })
+         })
+     }

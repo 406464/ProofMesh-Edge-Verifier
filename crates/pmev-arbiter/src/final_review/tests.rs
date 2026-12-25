@@ -1,3 +1,4 @@
+mod mathlib;
 mod real_kernels;
 
 use std::collections::BTreeSet;
@@ -298,31 +299,31 @@ fn failures_are_filed_by_what_both_kernels_say() {
         (
             sieve_fails(Kind::ProofRejected),
             official_refuses(Kind::NotChecked),
-            Basis::Kernels,
+            Basis::Inconclusive,
             Environment,
         ),
         (
             sieve_fails(Kind::ProofRejected),
             official_refuses(Kind::NotAllowed),
-            Basis::Kernels,
+            Basis::Inconclusive,
             Environment,
         ),
         (
             sieve_fails(Kind::ProofRejected),
             official_refuses(Kind::MissingDependency),
-            Basis::Kernels,
+            Basis::Inconclusive,
             Environment,
         ),
         (
             sieve_fails(Kind::ProofRejected),
             official_fails(Kind::Timeout),
-            Basis::Infrastructure,
+            Basis::Inconclusive,
             Timeout,
         ),
         (
             sieve_accepts(),
             official_fails(Kind::Memory),
-            Basis::Infrastructure,
+            Basis::Inconclusive,
             ResourceLimit,
         ),
         (
@@ -332,21 +333,27 @@ fn failures_are_filed_by_what_both_kernels_say() {
             Environment,
         ),
         (
-            sieve_fails(Kind::Timeout),
-            official_accepts(),
-            Basis::Infrastructure,
-            Timeout,
-        ),
-        (
-            sieve_fails(Kind::NotChecked),
+            sieve_fails(Kind::Unavailable),
             official_accepts(),
             Basis::Infrastructure,
             Environment,
         ),
         (
+            sieve_fails(Kind::Timeout),
+            official_accepts(),
+            Basis::Inconclusive,
+            Timeout,
+        ),
+        (
+            sieve_fails(Kind::NotChecked),
+            official_accepts(),
+            Basis::Inconclusive,
+            Environment,
+        ),
+        (
             sieve_fails(Kind::MissingDependency),
             official_accepts(),
-            Basis::Infrastructure,
+            Basis::Inconclusive,
             Environment,
         ),
     ] {
@@ -362,6 +369,7 @@ fn failures_are_filed_by_what_both_kernels_say() {
         assert_eq!(review.needs_confirmation(), class == ProofRejected);
         assert_eq!(review.certificate_is_invalid(), class == ProofRejected);
         assert!(!review.kernels_disagree());
+        assert_eq!(review.is_inconclusive(), basis == Basis::Inconclusive);
     }
     assert!(center.alerts.lock().unwrap().is_empty());
 }
@@ -376,6 +384,7 @@ fn no_receipt_says_not_run() {
         Basis::Statement,
         Basis::Kernels,
         Basis::Disagreement,
+        Basis::Inconclusive,
         Basis::Infrastructure,
     ] {
         for (class, outcome) in [
@@ -689,6 +698,7 @@ fn the_service_reports_every_job_and_survives_a_panic() {
     let (worker, review) = next();
     assert_eq!(worker, "edge-1");
     assert_eq!(review.refusal().unwrap().detail, "the review panicked");
+    assert!(review.is_inconclusive());
     assert_eq!(review.refusal().unwrap().class, FailureClass::Environment);
     let (worker, review) = next();
     assert_eq!(worker, "edge-2");

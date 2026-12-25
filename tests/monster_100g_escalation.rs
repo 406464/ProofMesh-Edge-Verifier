@@ -273,8 +273,10 @@ fn a_monster_reaches_the_mothership_in_one_attempt() {
     rig.enqueue("monster");
 
     for (step, tier) in MemoryTier::ALL.into_iter().enumerate() {
-        // Smaller machines, also ones that never tried, do not get it any more.
-        for small in nodes.iter().filter(|n| n.tier < tier) {
+        // One report only makes the scheduler prefer the next tier, see decision D35. The
+        // tiers below, where a second member's report agrees, do not get the job any more.
+        let too_small = |n: &&Node| n.tier.next().is_some_and(|t| t < tier);
+        for small in nodes.iter().filter(too_small) {
             assert_eq!(rig.claim(small), None, "{}", small.worker_id);
         }
         let runner = nodes.iter().find(|n| n.tier == tier).unwrap();
@@ -375,7 +377,7 @@ fn all_shards_of_a_monster_find_a_machine() {
                     passed += 1;
                 }
                 SubmitOutcome::Escalated { tier } => {
-                    assert_eq!(Some(tier), node.tier.next());
+                    assert!(Some(tier) >= node.tier.next());
                     ooms.entry(shard).or_default().push(node.tier);
                 }
                 other => panic!("shard {shard}: {other:?}"),
@@ -394,8 +396,15 @@ fn all_shards_of_a_monster_find_a_machine() {
         let job = rig.job(&format!("shard-{shard}"));
         let tiers = ooms.remove(&shard).unwrap_or_default();
         assert_eq!(job.state, InternalJobState::Completed);
-        assert_eq!((job.attempts, job.oom_escalations), (1, tiers.len() as u32));
-        // It never failed twice on the same size of machine.
-        assert!(tiers.is_sorted_by(|a, b| a < b), "shard {shard}: {tiers:?}");
+        // Failing on a larger size of machine than before counts, a second opinion does not.
+        let (mut largest, mut raised) = (None, 0);
+        for tier in &tiers {
+            if Some(tier) > largest {
+                (largest, raised) = (Some(tier), raised + 1);
+            }
+            let same = tiers.iter().filter(|t| *t == tier).count();
+            assert!(same <= 2, "shard {shard}: {tiers:?}");
+        }
+        assert_eq!((job.attempts, job.oom_escalations), (1, raised));
     }
 }

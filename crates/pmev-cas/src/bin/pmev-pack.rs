@@ -1,22 +1,38 @@
 //! Builds, signs and checks base packs. Driven by `deploy/scripts/cook_base_pack.py`.
 //!
 //! ```text
-//! pmev-pack build OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS KEY_FILE... < modules
+//! pmev-pack build OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS [KEY_FILE...] < modules
+//! pmev-pack root OUT.draft VERSION BASE_THRESHOLD EXTENSION_THRESHOLD base=KEY... [extension=KEY...] [reserve=NAME...]
+//! pmev-pack show PATH
+//! pmev-pack sign [--yes] KEY_FILE OUT_DIR PATH
+//! pmev-pack message OUT DRAFT
+//! pmev-pack attach OUT_DIR DRAFT PUBLIC_KEY SIGNATURE
+//! pmev-pack merge OUT_DIR TRUST_ROOT PART_DIR...
 //! pmev-pack unpack PACKS OUT THRESHOLD PUBLIC_KEY...
 //! pmev-pack public KEY_FILE
 //! ```
 //!
+//! Releases are signed in steps, so that no machine ever holds two private keys. `build` without
+//! keys writes `NAME.draft` files, which no worker accepts. Each holder runs `sign`, which shows
+//! what is about to be signed and writes `NAME.part`. `merge` combines the parts and writes `NAME`
+//! only if every signature belongs to TRUST_ROOT and the threshold is met. Trust roots go through
+//! the same steps; for the first one, TRUST_ROOT is `-`. PATH is one file, or a directory of drafts.
+//! `message` and `attach` serve signers that keep the key in hardware (plain Ed25519).
+//!
+//! `build` with keys signs at once. That is for local tests only.
+//!
 //! Each input line of `build` is tab separated: a module name, then the paths of all its relocated
 //! files. Modules are packed in import order, up to RAW_LIMIT uncompressed bytes per pack. Every
-//! pack becomes `ID.lcas`, `ID.obao` and `ID.ltoc`; `packs.tsv` lists them.
+//! pack becomes `ID.lcas`, `ID.obao` and `ID.ltoc` (or `ID.ltoc.draft`); `packs.tsv` lists them.
 //!
 //! `unpack` repeats offline what a worker does after downloading: it checks signatures, the bao
 //! tree and every content hash. PACKS/packs.tsv stands in for the values sent by the server.
 //!
-//! A key file holds the 32-byte Ed25519 seed as 64 hex digits.
+//! A key file holds the 32-byte Ed25519 seed as 64 hex digits, alone or in the format written by
+//! `xtask release keygen`.
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,16 +42,21 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use blake3::Hash;
 use ed25519_dalek::SigningKey;
 use pmev_cas::bao_verify::Outboard;
+use pmev_cas::packfile::signing::{Content, Document};
 use pmev_cas::packfile::{
-    build_pack, plan_packs, sign_manifest, ExpectedPack, FileInput, FileKind, ModuleInput,
-    ModuleLayout, PackSpec, TrustRoot, TrustRootSpec, TrustStore, Unpacker, BASE_NAMESPACES,
-    MAX_FILE_LEN, MAX_LCAS_LEN, MAX_TOC_LEN,
+    build_pack, plan_packs, ExpectedPack, FileInput, FileKind, ModuleInput, ModuleLayout, PackSpec,
+    TrustRoot, TrustRootSpec, TrustStore, Unpacker, BASE_NAMESPACES, MAX_FILE_LEN, MAX_LCAS_LEN,
+    MAX_TOC_LEN,
 };
 use pmev_cas::relocator::{check_module_parts, module_imports, verify_group};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const INDEX: &str = "packs.tsv";
+const DRAFT: &str = ".draft";
+const PART: &str = ".part";
+/// First line of the key files written by `xtask release keygen`.
+const KEY_HEADER: &str = "pmev-release-key-v1";
 
 struct Module {
     name: String,
@@ -76,7 +97,9 @@ fn key_bytes(hex: &str) -> Result<[u8; 32]> {
 fn signing_key(path: &str) -> Result<SigningKey> {
     let text = String::from_utf8(read_bounded(Path::new(path), 256)?);
     let text = text.map_err(|_| "a key must be 64 hex digits")?;
-    Ok(SigningKey::from_bytes(&key_bytes(&text)?))
+    let text = text.trim();
+    let seed = text.strip_prefix(KEY_HEADER).unwrap_or(text);
+    Ok(SigningKey::from_bytes(&key_bytes(seed)?))
 }
 
 /// Runs `work` for every index on up to `jobs` threads and returns the results in order.
@@ -219,9 +242,6 @@ fn build(args: &[String]) -> Result<()> {
         .iter()
         .map(|k| signing_key(k))
         .collect::<Result<Vec<_>>>()?;
-    if keys.is_empty() {
-        return Err(USAGE.into());
-    }
     let input = io::read_to_string(io::stdin())?;
     let lines: Vec<&str> = input.lines().collect();
     let modules = import_order(parallel(lines.len(), jobs, |i| load(lines[i]))?)?;
@@ -257,13 +277,17 @@ fn build(args: &[String]) -> Result<()> {
             zstd_level,
         };
         let pack = build_pack(&spec, &inputs, None).map_err(|e| format!("{pack_id}: {e}"))?;
-        let toc = sign_manifest(&pack.manifest, &keys)?;
+        let mut toc = Document::draft(Content::Manifest(pack.manifest.clone()))?;
+        for key in &keys {
+            toc.sign(key)?;
+        }
         write_new(&out.join(format!("{pack_id}.lcas")), &pack.lcas)?;
         write_new(
             &out.join(format!("{pack_id}.obao")),
             &pack.outboard.encode(),
         )?;
-        write_new(&out.join(format!("{pack_id}.ltoc")), &toc)?;
+        let suffix = if keys.is_empty() { DRAFT } else { "" };
+        write_new(&out.join(format!("{pack_id}.ltoc{suffix}")), &toc.encode()?)?;
         let raw: u64 = modules.iter().map(|module| module.raw_len).sum();
         Ok(format!(
             "{pack_id}\t{}\t{}\t{toolchain}\t{}\t{raw}\n",
@@ -274,6 +298,9 @@ fn build(args: &[String]) -> Result<()> {
     })?;
     write_new(&out.join(INDEX), rows.concat().as_bytes())?;
     println!("{} modules in {} packs", modules.len(), rows.len());
+    if keys.is_empty() {
+        println!("NOT SIGNED: the {DRAFT} files still need `sign` and `merge`");
+    }
     Ok(())
 }
 
@@ -336,21 +363,455 @@ fn unpack(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `NAME`, `NAME.draft` and `NAME.part` are stages of the same document.
+fn stem(path: &Path) -> Result<String> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.ok_or_else(|| format!("{}: bad file name", path.display()))?;
+    let stem = [DRAFT, PART].iter().find_map(|end| name.strip_suffix(end));
+    Ok(stem.unwrap_or(name).to_owned())
+}
+
+fn load_document(path: &Path) -> Result<(String, Document)> {
+    let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let document =
+        Document::decode(&read_bounded(path, MAX_TOC_LEN as u64)?).map_err(|e| context(&e))?;
+    let name = stem(path)?;
+    if let Content::Manifest(manifest) = document.content() {
+        if name != format!("{}.ltoc", manifest.pack_id) {
+            return Err(context(&format!("contains pack {}", manifest.pack_id)).into());
+        }
+    }
+    Ok((name, document))
+}
+
+/// One document, or all documents with this suffix in a directory, sorted by name.
+fn load_documents(path: &Path, suffix: &str) -> Result<BTreeMap<String, Document>> {
+    if !path.is_dir() {
+        return Ok(BTreeMap::from([load_document(path)?]));
+    }
+    let mut documents = BTreeMap::new();
+    for entry in fs::read_dir(path)? {
+        let path = entry?.path();
+        if path.to_string_lossy().ends_with(suffix) {
+            let (name, document) = load_document(&path)?;
+            documents.insert(name, document);
+        }
+    }
+    if documents.is_empty() {
+        return Err(format!("{}: no {suffix} files", path.display()).into());
+    }
+    Ok(documents)
+}
+
+/// What a key holder has to check. The last line covers all documents and is the value to compare
+/// with the other holders; it does not depend on signatures.
+fn describe(documents: &BTreeMap<String, Document>) -> String {
+    let mut out = String::new();
+    let mut all = blake3::Hasher::new();
+    let list = |keys: &[[u8; 32]]| {
+        let keys = keys.iter().map(|key| format!("\"{}\"", Hash::from(*key)));
+        keys.collect::<Vec<_>>().join(", ")
+    };
+    for (name, document) in documents {
+        let hash = document.content_hash();
+        all.update(format!("{hash}  {name}\n").as_bytes());
+        out += &format!("{}\n", name.escape_default());
+        match document.content() {
+            Content::Manifest(manifest) => {
+                let mut names: BTreeMap<&str, usize> = BTreeMap::new();
+                for module in &manifest.modules {
+                    *names
+                        .entry(module.name.split('.').next().unwrap_or_default())
+                        .or_default() += 1;
+                }
+                // Module names may hold any Unicode text; do not let it disturb the terminal.
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|(name, count)| format!("{} {count}", name.escape_default()))
+                    .collect();
+                out += &format!(
+                    "  toolchain  {}\n  epoch      {}\n  modules    {} ({})\n  lcas       {} bytes, bao root {}\n",
+                    manifest.toolchain,
+                    manifest.epoch,
+                    manifest.modules.len(),
+                    names.join(", "),
+                    manifest.lcas_len,
+                    manifest.lcas_root,
+                );
+            }
+            Content::TrustRoot(root) => {
+                let spec = root.spec();
+                // The shape of `pack_trust_root` in the worker and server configuration.
+                out += &format!(
+                    "  {{\"version\": {}, \"base_keys\": [{}], \"base_threshold\": {}, \
+                     \"extension_keys\": [{}], \"extension_threshold\": {}, \
+                     \"reserved_namespaces\": [\"{}\"]}}\n",
+                    spec.version,
+                    list(&spec.base_keys),
+                    spec.base_threshold,
+                    list(&spec.extension_keys),
+                    spec.extension_threshold,
+                    spec.reserved_namespaces.join("\", \""),
+                );
+            }
+        }
+        out += &format!("  content    {hash}\n  signed by  ");
+        let signers: Vec<String> = document
+            .signers()
+            .map(|key| Hash::from(*key).to_string())
+            .collect();
+        out += &if signers.is_empty() {
+            "nobody\n".to_owned()
+        } else {
+            signers.join(", ") + "\n"
+        };
+    }
+    out + &format!(
+        "{} documents, combined BLAKE3 {}\n",
+        documents.len(),
+        all.finalize()
+    )
+}
+
+fn write_all(out: &Path, suffix: &str, documents: &BTreeMap<String, Document>) -> Result<()> {
+    fs::create_dir_all(out)?;
+    for (name, document) in documents {
+        write_new(&out.join(format!("{name}{suffix}")), &document.encode()?)?;
+    }
+    Ok(())
+}
+
+fn draft_root(args: &[String]) -> Result<()> {
+    let [out, version, base_threshold, extension_threshold, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    if !out.ends_with(DRAFT) {
+        return Err(format!("the output name must end in {DRAFT}").into());
+    }
+    let mut spec = TrustRootSpec {
+        version: version.parse()?,
+        base_threshold: base_threshold.parse()?,
+        extension_threshold: extension_threshold.parse()?,
+        reserved_namespaces: BASE_NAMESPACES.map(str::to_owned).to_vec(),
+        ..TrustRootSpec::default()
+    };
+    if spec.base_threshold < 2 {
+        return Err("the base threshold must be at least 2: one lost key must not matter".into());
+    }
+    for item in rest {
+        match item.split_once('=') {
+            Some(("base", key)) => spec.base_keys.push(key_bytes(key)?),
+            Some(("extension", key)) => spec.extension_keys.push(key_bytes(key)?),
+            Some(("reserve", name)) => spec.reserved_namespaces.push(name.to_owned()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    // Base keys count towards the extension threshold too.
+    if spec.extension_keys.is_empty() && spec.extension_threshold < spec.base_threshold {
+        return Err("without extension keys both thresholds must be equal: \
+                    otherwise fewer base keys could sign extension packs"
+            .into());
+    }
+    let document = Document::draft(Content::TrustRoot(TrustRoot::new(spec)?))?;
+    let out = Path::new(out);
+    write_new(out, &document.encode()?)?;
+    print!("{}", describe(&BTreeMap::from([(stem(out)?, document)])));
+    Ok(())
+}
+
+fn sign(args: &[String]) -> Result<()> {
+    let (confirmed, args) = match args {
+        [flag, rest @ ..] if flag == "--yes" => (true, rest),
+        _ => (false, args),
+    };
+    let [key, out, path] = args else {
+        return Err(USAGE.into());
+    };
+    let key = signing_key(key)?;
+    let public = key.verifying_key().to_bytes();
+    let mut documents = load_documents(Path::new(path), DRAFT)?;
+    print!("{}", describe(&documents));
+    if !confirmed {
+        println!(
+            "Compare the combined hash with the other key holders over another channel.\n\
+             Sign all of the above with key {}? Type yes:",
+            Hash::from(public)
+        );
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            return Err("nothing was signed".into());
+        }
+    }
+    for (name, document) in &mut documents {
+        document.sign(&key).map_err(|e| format!("{name}: {e}"))?;
+    }
+    write_all(Path::new(out), PART, &documents)
+}
+
+fn attach(args: &[String]) -> Result<()> {
+    let [out, draft, public, signature] = args else {
+        return Err(USAGE.into());
+    };
+    let (name, mut document) = load_document(Path::new(draft))?;
+    let half = |range| {
+        signature
+            .get(range)
+            .ok_or("a signature must be 128 hex digits")
+    };
+    let (r, s) = (
+        key_bytes(half(0..64)?)?,
+        key_bytes(half(64..signature.len())?)?,
+    );
+    let mut bytes = [0; 64];
+    bytes[..32].copy_from_slice(&r);
+    bytes[32..].copy_from_slice(&s);
+    document.attach(key_bytes(public)?, bytes)?;
+    write_all(Path::new(out), PART, &BTreeMap::from([(name, document)]))
+}
+
+/// Nothing is written unless every document is releasable.
+fn merge(args: &[String]) -> Result<()> {
+    let [out, trust, first, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let trust = match trust.as_str() {
+        "-" => None,
+        path => {
+            let (_, document) = load_document(Path::new(path))?;
+            let root = document.open_current_root();
+            Some(root.map_err(|e| format!("{path}: {e}"))?)
+        }
+    };
+    let mut merged = load_documents(Path::new(first), PART)?;
+    for dir in rest {
+        let part = load_documents(Path::new(dir), PART)?;
+        if !part.keys().eq(merged.keys()) {
+            return Err(format!("{dir} and {first} hold different files").into());
+        }
+        for (name, document) in &mut merged {
+            let merged = document.merge(&part[name]);
+            merged.map_err(|e| format!("{dir}: {name}: {e}"))?;
+        }
+    }
+    let mut origin = None;
+    for (name, document) in &merged {
+        let context = |e| format!("{name}: {e}");
+        match (document.content(), &trust) {
+            (Content::TrustRoot(_), trust) => {
+                document.approve_rotation(trust.as_ref()).map_err(context)?;
+            }
+            (Content::Manifest(_), None) => return Err("packs need a TRUST_ROOT file".into()),
+            (Content::Manifest(manifest), Some(trust)) => {
+                document.approve_manifest(trust).map_err(context)?;
+                let this = (&manifest.toolchain, manifest.epoch);
+                if *origin.get_or_insert(this) != this {
+                    return Err("the packs differ in toolchain or epoch".into());
+                }
+            }
+        }
+    }
+    write_all(Path::new(out), "", &merged)?;
+    print!("{}", describe(&merged));
+    Ok(())
+}
+
 const USAGE: &str = "usage:
-  pmev-pack build OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS KEY_FILE... < modules
+  pmev-pack build OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS [KEY_FILE...] < modules
+  pmev-pack root OUT.draft VERSION BASE_THRESHOLD EXTENSION_THRESHOLD base=KEY...
+            [extension=KEY...] [reserve=NAME...]
+  pmev-pack show PATH
+  pmev-pack sign [--yes] KEY_FILE OUT_DIR PATH
+  pmev-pack message OUT DRAFT
+  pmev-pack attach OUT_DIR DRAFT PUBLIC_KEY SIGNATURE
+  pmev-pack merge OUT_DIR TRUST_ROOT|- PART_DIR...
   pmev-pack unpack PACKS OUT THRESHOLD PUBLIC_KEY...
   pmev-pack public KEY_FILE";
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    run(&std::env::args().skip(1).collect::<Vec<_>>())
+}
+
+fn run(args: &[String]) -> Result<()> {
     match args.split_first() {
         Some((command, rest)) if command == "build" => build(rest),
         Some((command, rest)) if command == "unpack" => unpack(rest),
+        Some((command, rest)) if command == "root" => draft_root(rest),
+        Some((command, rest)) if command == "sign" => sign(rest),
+        Some((command, rest)) if command == "attach" => attach(rest),
+        Some((command, rest)) if command == "merge" => merge(rest),
+        Some((command, [path])) if command == "show" => {
+            print!("{}", describe(&load_documents(Path::new(path), DRAFT)?));
+            Ok(())
+        }
+        Some((command, [out, draft])) if command == "message" => {
+            let (_, document) = load_document(Path::new(draft))?;
+            write_new(Path::new(out), &document.signing_bytes())
+        }
         Some((command, [key])) if command == "public" => {
             let public = signing_key(key)?.verifying_key().to_bytes();
             println!("{}", Hash::from_bytes(public));
             Ok(())
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasher, RandomState};
+
+    struct Dir(tempfile::TempDir);
+
+    impl Dir {
+        fn path(&self, name: &str) -> String {
+            self.0.path().join(name).to_str().unwrap().to_owned()
+        }
+
+        /// A fresh random key, returned as (key file, public key).
+        fn key(&self, name: &str) -> (String, String) {
+            let seed = blake3::hash(&RandomState::new().hash_one(name).to_le_bytes());
+            fs::write(self.path(name), format!("{KEY_HEADER}\n{seed}\n")).unwrap();
+            let public = signing_key(&self.path(name)).unwrap().verifying_key();
+            (self.path(name), Hash::from(public.to_bytes()).to_string())
+        }
+
+        fn draft_pack(&self, dir: &str, pack_id: &str, epoch: u64) {
+            let mut data = b"olean\x02\x01".to_vec();
+            data.resize(80, 0);
+            data.extend_from_slice(&0x10_0000_0000u64.to_le_bytes());
+            data.resize(5000, 7);
+            let module = ModuleInput {
+                name: "Init.Test",
+                layout: ModuleLayout::Plain,
+                files: vec![FileInput {
+                    kind: FileKind::Olean,
+                    data: &data,
+                }],
+            };
+            let spec = PackSpec {
+                pack_id,
+                toolchain: "leanprover/lean4:v4.36.0",
+                epoch,
+                zstd_level: 1,
+            };
+            let pack = build_pack(&spec, &[module], None).unwrap();
+            let draft = Document::draft(Content::Manifest(pack.manifest)).unwrap();
+            let name = format!("{pack_id}.ltoc");
+            write_all(
+                Path::new(&self.path(dir)),
+                DRAFT,
+                &BTreeMap::from([(name, draft)]),
+            )
+            .unwrap();
+        }
+    }
+
+    fn call(args: &[&str]) -> Result<()> {
+        run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    fn refused(args: &[&str], reason: &str) {
+        let error = call(args).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn holders_sign_separately_and_merge_writes_only_releasable_files() {
+        let dir = Dir(tempfile::tempdir().unwrap());
+        let p = |name: &str| dir.path(name);
+        let keys = ["a", "b", "c", "stranger"].map(|name| dir.key(name));
+        let [a, b, c, _] = keys.each_ref().map(|(_, public)| format!("base={public}"));
+        let draft = p("root1.draft");
+        refused(&["root", &draft, "1", "1", "1", &a, &b], "at least 2");
+        refused(
+            &["root", &draft, "1", "2", "1", &a, &b, &c],
+            "thresholds must be equal",
+        );
+        call(&["root", &draft, "1", "2", "2", &a, &b, &c]).unwrap();
+        for (key, out) in [(0, "ra"), (1, "rb")] {
+            call(&["sign", "--yes", &keys[key].0, &p(out), &draft]).unwrap();
+        }
+        refused(&["merge", &p("roots"), "-", &p("ra")], "valid");
+        call(&["merge", &p("roots"), "-", &p("ra"), &p("rb")]).unwrap();
+        let root = p("roots/root1");
+
+        dir.draft_pack("drafts", "base-0000", 7);
+        dir.draft_pack("drafts", "base-0001", 7);
+        for (key, out) in [(0, "pa"), (3, "ps")] {
+            call(&["sign", "--yes", &keys[key].0, &p(out), &p("drafts")]).unwrap();
+        }
+        // The third holder signs in hardware: only the message leaves the machine.
+        for id in ["base-0000", "base-0001"] {
+            let (draft, message) = (p(&format!("drafts/{id}.ltoc.draft")), p(id));
+            call(&["message", &message, &draft]).unwrap();
+            let key = signing_key(&keys[2].0).unwrap();
+            let signature = ed25519_dalek::Signer::sign(&key, &fs::read(&message).unwrap());
+            let hex: String = signature
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            refused(
+                &["attach", &p("pc"), &draft, &keys[2].1, &hex[2..]],
+                "hex digits",
+            );
+            refused(
+                &["attach", &p("pc"), &draft, &keys[1].1, &hex],
+                "does not match",
+            );
+            call(&["attach", &p("pc"), &draft, &keys[2].1, &hex]).unwrap();
+        }
+        let out = p("release");
+        refused(
+            &["merge", &out, "-", &p("pa"), &p("pc")],
+            "need a TRUST_ROOT",
+        );
+        refused(&["merge", &out, &draft, &p("pa"), &p("pc")], "valid");
+        refused(&["merge", &out, &root, &p("pa")], "valid");
+        refused(&["merge", &out, &root, &p("pa"), &p("pa")], "signed twice");
+        refused(
+            &["merge", &out, &root, &p("pa"), &p("ps")],
+            "outside the trust root",
+        );
+        refused(
+            &["merge", &out, &root, &p("pa"), &p("rb")],
+            "different files",
+        );
+        assert!(!Path::new(&out).exists());
+        call(&["merge", &out, &root, &p("pa"), &p("pc")]).unwrap();
+
+        let before = load_documents(Path::new(&p("drafts")), DRAFT).unwrap();
+        let after = load_documents(Path::new(&out), ".ltoc").unwrap();
+        assert_eq!(after.len(), 2);
+        for (name, document) in &after {
+            assert_eq!(document.signing_bytes(), before[name].signing_bytes());
+            assert_eq!(document.signers().len(), 2);
+        }
+        let last = |text: String| text.lines().last().unwrap().to_owned();
+        assert_eq!(last(describe(&after)), last(describe(&before)));
+    }
+
+    #[test]
+    fn renamed_packs_and_mixed_epochs_are_refused() {
+        let dir = Dir(tempfile::tempdir().unwrap());
+        let p = |name: &str| dir.path(name);
+        let [a, b] = ["a", "b"].map(|name| dir.key(name));
+        let [base_a, base_b] = [&a, &b].map(|(_, public)| format!("base={public}"));
+        call(&["root", &p("root.draft"), "1", "2", "2", &base_a, &base_b]).unwrap();
+        dir.draft_pack("drafts", "base-0000", 7);
+        dir.draft_pack("drafts", "base-0001", 8);
+        for (key, root, packs) in [(&a, "ra", "pa"), (&b, "rb", "pb")] {
+            call(&["sign", "--yes", &key.0, &p(root), &p("root.draft")]).unwrap();
+            call(&["sign", "--yes", &key.0, &p(packs), &p("drafts")]).unwrap();
+        }
+        call(&["merge", &p(""), "-", &p("ra"), &p("rb")]).unwrap();
+        let merge = ["merge", &p("out"), &p("root"), &p("pa"), &p("pb")];
+        refused(&merge, "differ in toolchain or epoch");
+        assert!(!Path::new(&p("out")).exists());
+        let renamed = p("base-0009.ltoc.draft");
+        fs::copy(p("drafts/base-0000.ltoc.draft"), &renamed).unwrap();
+        refused(&["show", &renamed], "contains pack base-0000");
     }
 }

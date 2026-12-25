@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..13a5ac2 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2820,7 +2820,7 @@ fn expire(conn: &Connection, ctx: &mut WriterCtx, held: Held, now: i64) -> Resul
+         failure_class: Some(FailureClass::Timeout),
+         detail: Some(detail),
+     };
+-    let bar = if started || held.mark_hoarded(conn)? {
++    let bar = if started || held.mark_hoarded(conn)? && false {
+         Bar::after_fault(&held, ctx, now)?
+     } else {
+         Bar::Worker(after(uint(now), ctx.retry_backoff_ms)?)

@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..6134e96 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -733,7 +733,7 @@ impl Held {
+             .prepare_cached(
+                 "SELECT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1
+                     AND lease_state = 'oom_escalated' AND worker_tier + 1 >= ?2
+-                    AND member_id <> ?3 COLLATE NOCASE)",
++                    AND ?3 = ?3)",
+             )?
+             .query_row(params![self.job_id, tier.as_u8(), self.member_id], |r| {
+                 r.get(0)

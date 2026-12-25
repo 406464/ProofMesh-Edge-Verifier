@@ -11,6 +11,13 @@ lake test         # builds forge, writes the forged samples and checks every ans
 in one process, and requires the same answers. `forge --isolated-pairs` also starts a process for
 each pair; `forge <dir>` only writes the samples.
 
+`lake env lean Issue446.lean` checks that this Lean refuses the nested inductive type of sieve commit
+726f487. Lean 4.36.0 does, with `(kernel) unknown constant 'T'`. That covers this one example, not
+other faults of the same kind.
+
+The files `*.kproof.bin` in `crates/pmev-arbiter/src/{statement_lock,dag_closure}/samples` are copies of
+what `lake test` writes to `.lake/build/forged/{lock,closure}`; their sources are in `Forge.lean`.
+
 ## kproof-export
 
 `kproof-export <module> <file.olean> <file.kproof>` writes the declarations of one compiled module.
@@ -53,6 +60,23 @@ checking can recurse much deeper than the terms in the file. The base itself is 
 Measured once on Windows with the base `Mathlib` (11,125 modules): 53 s to load, 8.0 GB of private
 memory. Two real proofs of about 0.6 MB took 4.2 s and 8.3 s in their first request, 2.7 s and 1.4 s
 in the second.
+
+## Tests with both kernels
+
+Tests marked `ignored` in `pmev-arbiter` and `pmev-worker` run the real programs. These variables
+name them, with absolute paths:
+
+| variable | program |
+| --- | --- |
+| `PMEV_TOOLCHAIN`, `PMEV_TEST_LEAN` | directory of Lean 4.36.0, from <https://github.com/leanprover/lean4/releases/tag/v4.36.0> |
+| `PMEV_REPLAY` | `kproof-replay` from `lake build` |
+| `PMEV_EXPORT`, `PMEV_TEST_EXPORT` | `kproof-export` from `lake build`, alone in its directory |
+| `PMEV_SIEVE` | `fast-lean-kernel` from `cargo build --release --locked` in <https://github.com/goldbach-proofs-resources/sieve> at commit `07954486ef74b383fd9a522983a9822d0af9f8cd`; its child `be176ad` added a check that refuses Mathlib |
+
+```
+cargo test -p pmev-arbiter --lib -- dag_closure statement_lock --include-ignored --nocapture
+cargo test -p pmev-worker kproof_exporter -- --include-ignored
+```
 
 ## Origin
 

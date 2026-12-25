@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 13e7e92..5ccb6a7 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2999,7 +2999,7 @@ fn overdue(conn: &Connection, now: i64, limit: u32) -> Result<Vec<Overdue>> {
+     })?;
+     collect(
+         "AND j.deadline_ms <= ?1 AND j.give_up_at_ms > ?1
+-         AND (j.capability = 'lean4:l1-draft' OR NOT j.trusted_only AND NOT j.center_only AND 2 <= (
++         AND (j.capability = 'lean4:l1-draft' OR NOT j.trusted_only AND NOT j.center_only AND 1 <= (
+             SELECT COUNT(DISTINCT o.member_id COLLATE NOCASE) FROM job_leases o
+             WHERE o.job_id = j.job_id AND o.member_excluded
+               AND o.worker_tier >= j.preferred_tier))

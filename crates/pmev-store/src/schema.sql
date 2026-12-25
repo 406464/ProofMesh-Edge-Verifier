@@ -39,6 +39,7 @@ CREATE TABLE jobs (
     minhash_a3          INTEGER NOT NULL,
     priority            INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 255),  -- higher first
     min_memory_tier     INTEGER NOT NULL DEFAULT 1 CHECK (min_memory_tier BETWEEN 1 AND 4),
+    preferred_tier      INTEGER NOT NULL CHECK (preferred_tier BETWEEN min_memory_tier AND 4),  -- advice for the scheduler, see decision D35
     est_peak_ram_mb     INTEGER NOT NULL DEFAULT 4096,
     timeout_secs        INTEGER NOT NULL DEFAULT 180 CHECK (timeout_secs > 0),
     verification_mode   TEXT NOT NULL DEFAULT 'kproof_central'
@@ -50,6 +51,8 @@ CREATE TABLE jobs (
     infra_oom_escalations  INTEGER NOT NULL DEFAULT 0,
     escalation_allowed  INTEGER NOT NULL DEFAULT 1 CHECK (escalation_allowed IN (0, 1)),
     trusted_only        INTEGER NOT NULL DEFAULT 0 CHECK (trusted_only IN (0, 1)),  -- resource reports need a trusted node now
+    center_confirms     INTEGER NOT NULL DEFAULT 0 CHECK (center_confirms IN (0, 1)),  -- a machine of the center has to confirm a failure, see decision D41
+    center_only         INTEGER NOT NULL DEFAULT 0 CHECK (center_only IN (0, 1)),  -- waits for that confirmation
     escalation_state    TEXT,                 -- written and read by the scheduler only
     run_budget_ms       INTEGER,              -- total time across retries and escalations
     first_started_at_ms INTEGER,
@@ -131,6 +134,9 @@ CREATE TABLE job_leases (
     attempt_no          INTEGER NOT NULL CHECK (attempt_no >= 1),
     trusted             INTEGER NOT NULL DEFAULT 0 CHECK (trusted IN (0, 1)),  -- claimed by a machine of the center
     fault               INTEGER NOT NULL DEFAULT 0 CHECK (fault IN (0, 1)),  -- the node reported a fault or went silent
+    hoarded             INTEGER NOT NULL DEFAULT 0 CHECK (hoarded IN (0, 1)),  -- let go unstarted, and not for the first time for this member and job
+    disputed            INTEGER NOT NULL DEFAULT 0 CHECK (disputed IN (0, 1)),  -- the center could not decide about the certificate
+    given_back          INTEGER NOT NULL DEFAULT 0 CHECK (given_back IN (0, 1)),  -- unstarted, ended by the center
     charged             INTEGER NOT NULL DEFAULT 0 CHECK (charged IN (0, 1)),  -- did starting it raise authoritative_attempts
     lease_state         TEXT NOT NULL DEFAULT 'claimed'
                         CHECK (lease_state IN ('claimed', 'started', 'submitted', 'expired', 'declined', 'oom_escalated', 'faulted', 'revoked')),
@@ -147,6 +153,7 @@ CREATE TABLE job_leases (
     evidence_rejected_at_ms INTEGER,          -- the certificate was worthless
     acquired_at_ms      INTEGER NOT NULL,
     started_at_ms       INTEGER,
+    upload_extension_ms INTEGER,              -- more time for one large certificate, set once
     expires_at_ms       INTEGER NOT NULL,
     released_at_ms      INTEGER,
     UNIQUE (job_id, epoch)
@@ -159,6 +166,9 @@ CREATE INDEX idx_leases_worker_active ON job_leases (worker_id) WHERE released_a
 CREATE INDEX idx_leases_member_runs
     ON job_leases (member_id COLLATE NOCASE, started_at_ms)
     WHERE started_at_ms IS NOT NULL;
+CREATE INDEX idx_leases_hoarded
+    ON job_leases (member_id COLLATE NOCASE, released_at_ms)
+    WHERE hoarded;
 CREATE INDEX idx_leases_bad_evidence
     ON job_leases (member_id COLLATE NOCASE, evidence_rejected_at_ms)
     WHERE evidence_rejected_at_ms IS NOT NULL;

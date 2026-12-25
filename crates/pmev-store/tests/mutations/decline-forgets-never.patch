@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..e183d6b 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2013,7 +2013,7 @@ impl Store {
+                 Bar::Worker(retry_at)
+             } else if held.mark_hoarded(conn)? {
+                 Bar::Both {
+-                    worker: retry_at,
++                    worker: 0,
+                     member: after(now_ms, ctx.member_backoff_ms)?,
+                 }
+             } else {

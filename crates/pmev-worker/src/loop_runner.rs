@@ -25,7 +25,7 @@ use pmev_contract::cache_digest::{
 };
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::{sanitize_detail, FailureClass};
-use pmev_contract::tier::home_sandbox_cap_mb;
+use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
 use pmev_sandbox::limits::{HostMemory, MIB};
 
 use crate::client::{system_now_ms, Assigned, Backoff, CallError, EdgeClient, EncodedSubmission};
@@ -189,6 +189,8 @@ pub fn infra_fault(class: FailureClass, detail: &str) -> Submission {
     })
     .into()
 }
+
+const CERTIFICATE_TOO_LARGE: &str = "the center refused the certificate as too large";
 
 /// 要分块发送的凭证。
 struct ChunkedUpload {
@@ -513,6 +515,26 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             .map_or(0, |memory| to_mb(memory.available_bytes))
     }
 
+    /// 领单时上报的空闲内存。中心按它定任务的内存上限，而 [`Self::reserve`] 会在领到后按当时的
+    /// 空闲内存复核；长轮询期间空闲内存常会少一些，所以先留出余量，否则领到的任务都得拒掉。
+    fn claimable_memory_mb(&self) -> u32 {
+        let Some(host) = self.host.memory() else {
+            return 0;
+        };
+        let reserved = lock(&self.running).memory_mb;
+        let total = to_mb(host.total_bytes);
+        // 商不超过原值，转换不会失败。
+        let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
+        let steady = steady.saturating_sub(reserved);
+        let limit = (total / 2).min(self.settings.max_memory_mb.unwrap_or(u32::MAX));
+        let room = home_sandbox_cap_mb(total, steady).min(limit.saturating_sub(reserved));
+        if self.profile.memory_tier == MemoryTier::T4_128G {
+            // 中心对这一档直接用上报值作上限，不再乘 60%。
+            return room;
+        }
+        u32::try_from(u64::from(room) * 100 / 60).unwrap_or(u32::MAX)
+    }
+
     fn free_slots(&self) -> u16 {
         if self.engine.capabilities().is_empty() || self.paused.load(Ordering::SeqCst) {
             return 0;
@@ -582,7 +604,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 worker_id: self.client.worker_id().to_owned(),
                 wait_secs: self.settings.claim_wait_secs,
                 memory_tier: self.profile.memory_tier,
-                free_ram_mb: self.free_memory_mb(),
+                free_ram_mb: self.claimable_memory_mb(),
                 capabilities,
                 toolchains: self.engine.toolchains(),
             };
@@ -866,22 +888,31 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             };
             let refused = self.submit_encoded(lease, control, &encoded);
             // 被拒说明这次提交没有记录，可以换成别的内容。
-            let (Some(code), Some(upload)) = (refused, &mut chunks) else {
-                return;
-            };
-            let detail = match code {
-                EdgeErrorCode::IncompleteUpload if upload.rounds < ChunkedUpload::MAX_STRIKES => {
+            let Some(code) = refused else { return };
+            let certificate = matches!(*submission.result, EdgeResult::KproofUploaded(_));
+            let (class, detail) = match (code, &mut chunks) {
+                // 直传的凭证也可能解压后超过上限。
+                (EdgeErrorCode::PayloadTooLarge, _) if certificate => {
+                    (FailureClass::ResourceLimit, CERTIFICATE_TOO_LARGE)
+                }
+                (EdgeErrorCode::IncompleteUpload, Some(upload))
+                    if upload.rounds < ChunkedUpload::MAX_STRIKES =>
+                {
                     upload.rounds += 1;
                     continue;
                 }
-                EdgeErrorCode::IncompleteUpload => {
-                    "the center keeps losing chunks of the certificate"
-                }
+                (EdgeErrorCode::IncompleteUpload, Some(_)) => (
+                    FailureClass::Environment,
+                    "the center keeps losing chunks of the certificate",
+                ),
                 // 每一块都对而整体对不上，重发同样的内容没有用。
-                EdgeErrorCode::InvalidRequest => "the center could not reassemble the certificate",
+                (EdgeErrorCode::InvalidRequest, Some(_)) => (
+                    FailureClass::Environment,
+                    "the center could not reassemble the certificate",
+                ),
                 _ => return,
             };
-            submission = infra_fault(FailureClass::Environment, detail);
+            submission = infra_fault(class, detail);
             chunks = None;
         }
     }
@@ -999,7 +1030,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 Err(CallError::Edge(EdgeErrorCode::PayloadTooLarge)) => {
                     return Err(NotSent::Fault(
                         FailureClass::ResourceLimit,
-                        "the center refused the certificate as too large".into(),
+                        CERTIFICATE_TOO_LARGE.into(),
                     ));
                 }
                 // 块在途中损坏时，服务端核对摘要会得到这个答复。

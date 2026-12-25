@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..525ae02 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -703,7 +703,7 @@ impl Held {
+     fn is_final(&self, now: i64) -> bool {
+         let out_of_attempts = self.attempts >= self.max_attempts;
+         if self.is_formal() {
+-            out_of_attempts && self.trusted
++            out_of_attempts
+         } else {
+             out_of_attempts || self.deadline_ms.is_some_and(|at| at <= now)
+         }

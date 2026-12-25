@@ -15,12 +15,17 @@
 //! - Host side: [`Store::enqueue`], [`Store::job_status`], [`Store::lane_stats`].
 //! - Workers: [`Store::register_worker`], [`Store::touch_worker`],
 //!   [`Store::active_leases`], [`Store::candidates`], [`Store::claim`],
-//!   [`Store::leased_payload`], [`Store::decline`], [`Store::start`], [`Store::renew`],
+//!   [`Store::leased_payload`], [`Store::decline`], [`Store::give_back`], [`Store::start`], [`Store::renew`],
+//!   [`Store::extend_for_upload`],
 //!   [`Store::submit`].
 //! - Scheduler: [`Store::waiting_jobs`], [`Store::escalation`], [`Store::find_lease`].
 //! - Center: [`Store::load_payload`], [`Store::abandon`], [`Store::reject`],
 //!   [`Store::pending_verifications`], [`Store::begin_verification`],
-//!   [`Store::complete`], [`Store::reject_evidence`], [`Store::invalid_certificates`],
+//!   [`Store::postpone_verification`],
+//!   [`Store::complete`], [`Store::reject_evidence`],
+//!   [`Store::reject_evidence_for_center`], [`Store::dispute_evidence`],
+//!   [`Store::let_center_confirm_failure`],
+//!   [`Store::invalid_certificates`],
 //!   [`Store::job`], [`Store::lease_history`], [`Store::member_faults`],
 //!   [`Store::quarantine_worker`] and the outbox calls next to it.
 //! - Quorums, only for certificates beyond the center's measured limits:

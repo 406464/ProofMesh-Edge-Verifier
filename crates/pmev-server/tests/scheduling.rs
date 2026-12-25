@@ -242,6 +242,8 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
             idle: Duration::from_secs(2),
             total: Duration::from_secs(20),
         },
+        max_kproof_bytes: 64 << 20,
+        upload_stall: Duration::from_secs(120),
         pack_trust: Some(pack.trust.clone()),
     };
     // A server that was just stopped may take a moment to let go of the store.
@@ -700,7 +702,7 @@ async fn every_forged_digest_is_caught() {
             nonce: asked.nonce,
             digest: Some(hex::encode(Sha256::digest(worker_id))),
         };
-        send(worker_id, false, Some(guess).filter(|_| i % 2 == 0));
+        send(worker_id, false, (i % 2 == 0).then_some(guess));
     }
     now.fetch_add(60_000, Ordering::SeqCst);
     send(&nodes[0], false, None);

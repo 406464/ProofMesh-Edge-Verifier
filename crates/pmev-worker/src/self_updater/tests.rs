@@ -95,6 +95,10 @@ struct Reply {
     body: Vec<u8>,
     /// 为真时不发 Content-Length，只靠断开连接结束。
     unsized_body: bool,
+    /// 支持断点续传。
+    ranges: bool,
+    /// 每次最多发这么多字节就断开。
+    cut: usize,
 }
 
 #[derive(Clone)]
@@ -102,15 +106,34 @@ struct Server {
     base: String,
     routes: Arc<Mutex<HashMap<String, Reply>>>,
     hits: Arc<Mutex<Vec<String>>>,
+    /// 每次请求的起点。
+    offsets: Arc<Mutex<Vec<(String, usize)>>>,
 }
 
 impl Server {
+    /// WSL 镜像网络下，系统分配的端口偶尔已被 Windows 程序占用：绑定照样成功，连接却交给那个程序。
     fn start() -> Self {
+        let mut servers = (0..20).map(|_| Self::listen());
+        servers.find(Self::is_reachable).expect("no usable port")
+    }
+
+    /// 发一个请求，看是不是由自己收到。
+    fn is_reachable(&self) -> bool {
+        let mut stream = TcpStream::connect(self.base.trim_start_matches("http://")).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout).unwrap();
+        let _ = stream.write_all(b"GET /ready HTTP/1.1\r\n\r\n");
+        let _ = stream.read_to_end(&mut Vec::new());
+        self.hits("/ready") == 1
+    }
+
+    fn listen() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = Self {
             base: format!("http://{}", listener.local_addr().unwrap()),
             routes: Arc::default(),
             hits: Arc::default(),
+            offsets: Arc::default(),
         };
         let handle = server.clone();
         std::thread::spawn(move || {
@@ -127,7 +150,17 @@ impl Server {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-        while reader.read_line(&mut line).unwrap_or(0) > 2 {}
+        let mut offset = None;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(range) = lower.trim().strip_prefix("range: bytes=") {
+                offset = Some(range.trim_end_matches('-').parse::<usize>().unwrap());
+            }
+        }
         self.hits.lock().unwrap().push(path.clone());
         let reply = self.routes.lock().unwrap().get(&path).cloned();
         let reply = reply.unwrap_or(Reply {
@@ -135,7 +168,19 @@ impl Server {
             headers: String::new(),
             body: Vec::new(),
             unsized_body: false,
+            ranges: false,
+            cut: usize::MAX,
         });
+        let mut reply = reply;
+        if let Some(offset) = offset {
+            self.offsets.lock().unwrap().push((path.clone(), offset));
+            if reply.ranges {
+                let total = reply.body.len();
+                reply.status = 206;
+                reply.headers = format!("Content-Range: bytes {offset}-{}/{total}\r\n", total - 1);
+                reply.body = reply.body.split_off(offset.min(total));
+            }
+        }
         let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
         head += &reply.headers;
         if !reply.unsized_body {
@@ -143,11 +188,22 @@ impl Server {
         }
         // 客户端可能因超限提前断开，写失败是预期情况。
         let _ = stream.write_all(format!("{head}\r\n").as_bytes());
-        let _ = stream.write_all(&reply.body);
+        let _ = stream.write_all(&reply.body[..reply.body.len().min(reply.cut)]);
     }
 
     fn put(&self, path: &str, body: Vec<u8>) {
         self.reply(path, 200, "", body, false);
+        self.edit(path, |reply| reply.ranges = true);
+    }
+
+    fn edit(&self, path: &str, change: impl FnOnce(&mut Reply)) {
+        change(self.routes.lock().unwrap().get_mut(path).unwrap());
+    }
+
+    fn offsets(&self, path: &str) -> Vec<usize> {
+        let offsets = self.offsets.lock().unwrap();
+        let matching = offsets.iter().filter(|(hit, _)| hit == path);
+        matching.map(|(_, offset)| *offset).collect()
     }
 
     fn reply(&self, path: &str, status: u16, headers: &str, body: Vec<u8>, unsized_body: bool) {
@@ -158,6 +214,8 @@ impl Server {
                 headers: headers.into(),
                 body,
                 unsized_body,
+                ranges: false,
+                cut: usize::MAX,
             },
         );
     }
@@ -263,6 +321,8 @@ impl Lab {
         };
         let mut updater = Updater::new(config, &self.root).unwrap();
         updater.self_check_args = fixture_args();
+        updater.retry_delay = Duration::from_millis(1);
+        updater.disk_margin = 0;
         updater
     }
 
@@ -276,15 +336,52 @@ impl Lab {
             "issued_at_ms": now - 1000,
             "expires_at_ms": now + 7 * DAY,
             "artifacts": [
-                {"target": "other-target", "url": "https://example.invalid/other", "size": 1, "sha256": "00".repeat(32)},
-                {
-                    "target": TARGET,
-                    "url": format!("{}/artifact", self.server.base),
-                    "size": artifact.len(),
-                    "sha256": hex::encode(Sha256::digest(artifact)),
-                },
+                {"target": "other-target", "files": [{"role": "worker", "url": "https://example.invalid/other", "size": 1, "sha256": "00".repeat(32)}]},
+                {"target": TARGET, "files": [self.file("worker", "/artifact", artifact)]},
             ],
         })
+    }
+
+    fn file(&self, role: &str, path: &str, content: &[u8]) -> serde_json::Value {
+        json!({
+            "role": role,
+            "url": format!("{}{path}", self.server.base),
+            "size": content.len(),
+            "sha256": hex::encode(Sha256::digest(content)),
+        })
+    }
+
+    /// 发布 worker 和配套的 `kproof-export`。
+    fn publish_bundle(&self, sequence: u64, version: &str, worker: Vec<u8>, export: &[u8]) {
+        let mut payload = self.manifest(sequence, version, &worker);
+        let mut file = self.file("kproof-export", "/export", export);
+        file["lean_version"] = json!("4.36.0");
+        payload["artifacts"][1]["files"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, file);
+        self.serve(payload);
+        self.server.put("/artifact", worker);
+        self.server.put("/export", export.to_vec());
+    }
+
+    /// 当前程序配套的导出程序的内容。
+    fn export(&self) -> Option<Vec<u8>> {
+        let component = installed_component(&self.exe(), "kproof-export").unwrap()?;
+        assert_eq!(component.lean_version.as_deref(), Some("4.36.0"));
+        let bytes = fs::read(&component.program).unwrap();
+        assert_eq!(component.sha256, hex::encode(Sha256::digest(&bytes)));
+        // 目录要整个开放给沙箱，不能有别的文件。
+        let dir = component.program.parent().unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        Some(bytes)
+    }
+
+    /// 附件目录下的条目数，不含下载目录。
+    fn component_sets(&self) -> usize {
+        let entries = fs::read_dir(components_dir(&self.exe()));
+        let entries = entries.into_iter().flatten().flatten();
+        entries.filter(|e| e.file_name() != "downloads").count()
     }
 
     fn serve_signed(&self, roots: Vec<Envelope>, payload: serde_json::Value, keys: &[&SigningKey]) {
@@ -312,7 +409,9 @@ impl Lab {
     fn siblings(&self) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(self.dir.path().join("bin"))
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| entry.file_name().into_string().unwrap())
             .collect();
         names.sort();
         names
@@ -332,7 +431,17 @@ fn available(check: Result<Check>) -> Release {
 
 fn install(updater: &Updater) -> Result<Activated> {
     let release = available(updater.check());
-    updater.activate(&updater.download(&release)?)
+    updater.activate(&fetched(updater, &release)?)
+}
+
+fn fetched(updater: &Updater, release: &Release) -> Result<VerifiedBundle> {
+    updater.download(release, &|| false)
+}
+
+/// 已下载、尚未安装的 worker。
+fn downloaded(updater: &Updater, release: &Release) -> Vec<u8> {
+    fetched(updater, release).unwrap();
+    fs::read(updater.partial(&release.worker)).unwrap()
 }
 
 macro_rules! assert_err {
@@ -354,13 +463,13 @@ fn accepts_signed_release_for_this_target() {
     let release = available(updater.check());
     assert_eq!(release.version(), &Version::new(1, 1, 0));
     assert_eq!(release.size(), 8);
-    assert_eq!(updater.download(&release).unwrap().bytes, b"artifact");
+    assert_eq!(downloaded(&updater, &release), b"artifact");
     // 同一清单可以重复读取。
     available(updater.check());
 }
 
-/// 核对 `xtask release` 的真实产物。`PMEV_RELEASE_E2E` 目录里要有 `root.json`（embed 的输出）、
-/// `feed.json` 和各目标的制品（文件名为目标名）。
+/// 核对 `xtask release` 的真实产物，由 `deploy/release/e2e.sh` 调用。`PMEV_RELEASE_E2E` 目录里要有 `root.json`（embed 的输出）、
+/// `feed.json`、本平台的 worker（文件名为目标名）和导出程序（目标名加 `.export`）。
 #[test]
 #[ignore = "needs PMEV_RELEASE_E2E with files made by the release tool"]
 fn release_tool_output_is_accepted() {
@@ -370,14 +479,20 @@ fn release_tool_output_is_accepted() {
     lab.running = "0.0.1";
     lab.server
         .put("/feed", fs::read(dir.join("feed.json")).unwrap());
-    for target in ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"] {
-        let mut updater = lab.updater();
-        updater.config.target = target.into();
-        let release = available(updater.check());
-        let artifact = fs::read(dir.join(target)).unwrap();
-        assert_eq!(release.size, artifact.len() as u64);
-        assert_eq!(release.sha256, Sha256::digest(&artifact)[..]);
-    }
+    let target = current_target().unwrap();
+    let mut updater = lab.updater();
+    updater.config.target = target.into();
+    let release = available(updater.check());
+    let artifact = fs::read(dir.join(target)).unwrap();
+    assert_eq!(release.worker.size, artifact.len() as u64);
+    assert_eq!(
+        release.worker.sha256,
+        hex::encode(Sha256::digest(&artifact))
+    );
+    let export = &release.components[0];
+    assert_eq!(export.role, "kproof-export");
+    let content = fs::read(dir.join(format!("{target}.export"))).unwrap();
+    assert_eq!(export.sha256, hex::encode(Sha256::digest(&content)));
 }
 
 #[test]
@@ -516,16 +631,55 @@ fn rejects_replay_equivocation_and_downgrade() {
     assert_eq!(lab.updater().check().unwrap(), Check::UpToDate);
 }
 
+fn add_file(manifest: &mut serde_json::Value, role: &str, byte: &str) {
+    let files = manifest["artifacts"][1]["files"].as_array_mut().unwrap();
+    let mut file = files[0].clone();
+    file["role"] = json!(role);
+    file["sha256"] = json!(byte.repeat(32));
+    files.push(file);
+}
+
+#[test]
+fn the_retired_single_file_format_is_named_in_the_error() {
+    let lab = Lab::new();
+    let mut payload = lab.manifest(1, "1.1.0", b"artifact");
+    payload["schema"] = json!("pmev-update-manifest-v1");
+    let old = seal(
+        b"pmev-update-manifest-v1\n",
+        payload.to_string(),
+        &[&lab.release_key],
+    );
+    let feed = json!({"manifest": old}).to_string();
+    lab.server.put("/feed", feed.into_bytes());
+    assert_err!(lab.updater().check(), UpdateError::RetiredFormat);
+}
+
 #[test]
 fn rejects_malformed_manifests() {
     let lab = Lab::new();
     let edits: &[fn(&mut serde_json::Value)] = &[
-        |m| m["schema"] = json!("pmev-update-manifest-v2"),
+        |m| m["schema"] = json!("pmev-update-manifest-v3"),
         |m| m["product"] = json!("pmev-server"),
         |m| m["version"] = json!("latest"),
         |m| m["sequence"] = json!(-1),
-        |m| m["artifacts"][1]["size"] = json!(0),
-        |m| m["artifacts"][1]["sha256"] = json!("abc"),
+        |m| m["artifacts"][1]["files"][0]["size"] = json!(0),
+        |m| m["artifacts"][1]["files"][0]["sha256"] = json!("abc"),
+        |m| m["artifacts"][1]["files"] = json!([]),
+        |m| m["artifacts"][1]["files"][0]["role"] = json!("kproof-export"),
+        |m| m["artifacts"][1]["files"][0]["lean_version"] = json!("latest"),
+        // 同一角色两次、同一内容两次、文件过多、能逃出目录的角色名。
+        |m| add_file(m, "worker", "11"),
+        |m| {
+            let copy = m["artifacts"][1]["files"][0]["sha256"].clone();
+            add_file(m, "extra", "11");
+            m["artifacts"][1]["files"][1]["sha256"] = copy;
+        },
+        |m| (0..MAX_FILES).for_each(|n| add_file(m, &format!("x{n}"), &format!("{n:02}"))),
+        |m| add_file(m, "../x", "11"),
+        |m| add_file(m, "a/b", "11"),
+        |m| add_file(m, "", "11"),
+        |m| add_file(m, "-x", "11"),
+        |m| add_file(m, "C:", "11"),
         |m| m["artifacts"] = json!(vec![m["artifacts"][1].clone(); 2]),
         |m| m["artifacts"] = json!(vec![m["artifacts"][0].clone(); MAX_ARTIFACTS + 1]),
     ];
@@ -549,9 +703,17 @@ fn rejects_malformed_manifests() {
     assert_err!(
         lab.check_payload(|m| {
             m["sequence"] = json!(101);
-            m["artifacts"][1]["size"] = json!(MAX_ARTIFACT_BYTES + 1);
+            m["artifacts"][1]["files"][0]["size"] = json!(MAX_WORKER_BYTES + 1);
         }),
-        UpdateError::TooLarge(_)
+        UpdateError::TooLarge(MAX_WORKER_BYTES)
+    );
+    assert_err!(
+        lab.check_payload(|m| {
+            m["sequence"] = json!(102);
+            add_file(m, "kproof-export", "11");
+            m["artifacts"][1]["files"][1]["size"] = json!(MAX_COMPONENT_BYTES + 1);
+        }),
+        UpdateError::TooLarge(MAX_COMPONENT_BYTES)
     );
     for body in [&b""[..], b"[]", b"{", b"\xff\xfe", b"{\"manifest\":null}"] {
         lab.server.put("/feed", body.to_vec());
@@ -733,7 +895,7 @@ fn only_https_or_opted_in_loopback_urls_are_allowed() {
 fn signed_manifest_cannot_point_at_plain_http() {
     let lab = Lab::new();
     assert_err!(
-        lab.check_payload(|m| m["artifacts"][1]["url"] = json!("http://example.com/a")),
+        lab.check_payload(|m| m["artifacts"][1]["files"][0]["url"] = json!("http://example.com/a")),
         UpdateError::InsecureUrl(_)
     );
 }
@@ -747,10 +909,13 @@ fn redirects_are_checked_and_bounded() {
     let redirect = |to: &str| {
         let header = format!("Location: {to}\r\n");
         lab.server.reply("/artifact", 302, &header, vec![], false);
-        updater.download(&release)
+        fetched(&updater, &release)
     };
     lab.server.put("/real", b"artifact".to_vec());
-    assert_eq!(redirect("/real").unwrap().bytes, b"artifact");
+    redirect("/real").unwrap();
+    let partial = updater.partial(&release.worker);
+    assert_eq!(fs::read(&partial).unwrap(), b"artifact");
+    fs::remove_file(partial).unwrap();
     assert_err!(
         redirect("http://example.com/real"),
         UpdateError::InsecureUrl(_)
@@ -758,9 +923,9 @@ fn redirects_are_checked_and_bounded() {
     assert_err!(redirect("file:///etc/passwd"), UpdateError::InsecureUrl(_));
     assert_err!(redirect("/artifact"), UpdateError::TooManyRedirects);
     lab.server.reply("/artifact", 302, "", vec![], false);
-    assert_err!(updater.download(&release), UpdateError::InsecureUrl(_));
+    assert_err!(fetched(&updater, &release), UpdateError::InsecureUrl(_));
     lab.server.reply("/artifact", 500, "", vec![], false);
-    assert_err!(updater.download(&release), UpdateError::HttpStatus(500));
+    assert_err!(fetched(&updater, &release), UpdateError::HttpStatus(500));
 }
 
 #[test]
@@ -777,20 +942,22 @@ fn oversized_responses_are_cut_off() {
     for unsized_body in [false, true] {
         lab.server
             .reply("/artifact", 200, "", vec![0; 1 << 20], unsized_body);
-        assert_err!(updater.download(&release), UpdateError::TooLarge(8));
+        assert_err!(fetched(&updater, &release), UpdateError::TooLarge(8));
     }
 }
 
 #[test]
-fn wrong_artifacts_never_reach_disk() {
+fn wrong_downloads_are_discarded() {
     let lab = Lab::new();
     lab.publish(1, "1.1.0", b"artifact".to_vec());
     let updater = lab.updater();
     let release = available(updater.check());
     lab.server.put("/artifact", b"artifacT".to_vec());
-    assert_err!(updater.download(&release), UpdateError::HashMismatch);
+    assert_err!(fetched(&updater, &release), UpdateError::HashMismatch);
+    assert!(!updater.partial(&release.worker).exists());
     lab.server.put("/artifact", b"arti".to_vec());
-    assert_err!(updater.download(&release), UpdateError::SizeMismatch);
+    assert_err!(fetched(&updater, &release), UpdateError::SizeMismatch);
+    assert!(!updater.partial(&release.worker).exists());
     assert_eq!(lab.siblings(), lab.only_exe());
 }
 
@@ -863,7 +1030,7 @@ fn release_that_expired_while_waiting_is_not_activated() {
     let lab = Lab::new();
     lab.publish(1, "1.1.0", fixture("1.1.0", "ok"));
     let updater = lab.updater();
-    let mut artifact = updater.download(&available(updater.check())).unwrap();
+    let mut artifact = fetched(&updater, &available(updater.check())).unwrap();
     artifact.release.expires_at_ms = now_ms().unwrap();
     assert_err!(updater.activate(&artifact), UpdateError::Expired);
     assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
@@ -874,7 +1041,7 @@ fn running_task_blocks_activation() {
     let lab = Lab::new();
     lab.publish(1, "1.1.0", fixture("1.1.0", "ok"));
     let updater = lab.updater();
-    let artifact = updater.download(&available(updater.check())).unwrap();
+    let artifact = fetched(&updater, &available(updater.check())).unwrap();
     let gate = ActivityGate::new(&updater.config.state_dir).unwrap();
     let first = gate.begin_task().unwrap().unwrap();
     let second = gate.begin_task().unwrap().unwrap();
@@ -993,7 +1160,7 @@ fn newer_manifest_or_other_updater_blocks_stale_activation() {
     let lab = Lab::new();
     lab.publish(1, "1.1.0", fixture("1.1.0", "ok"));
     let updater = lab.updater();
-    let artifact = updater.download(&available(updater.check())).unwrap();
+    let artifact = fetched(&updater, &available(updater.check())).unwrap();
     let lock = updater.lock_operation().unwrap();
     assert_err!(updater.activate(&artifact), UpdateError::UpdateInProgress);
     assert_err!(updater.check(), UpdateError::UpdateInProgress);
@@ -1011,7 +1178,13 @@ fn replaces_and_rolls_back_a_running_executable() {
     let (old, new) = (self_copy("1.0.0", "hang"), fixture("1.1.0", "ok"));
     let updater = lab.updater();
     fs::remove_file(lab.exe()).unwrap();
-    write_new_executable(&lab.exe(), &old).unwrap();
+    fs::write(lab.exe(), &old).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(
+        lab.exe(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     let mut running = hold(&lab.exe());
 
     lab.publish(1, "1.1.0", new.clone());
@@ -1063,6 +1236,238 @@ fn corrupt_state_is_reported_not_ignored() {
     )
     .unwrap();
     assert_err!(updater.on_startup(), UpdateError::TooLarge(_));
+}
+
+// ---------------------------------------------------------------- 多文件
+
+/// 从装有 1.0.0 及其导出程序的状态开始。
+fn lab_with_export() -> Lab {
+    let lab = Lab::new();
+    lab.publish_bundle(1, "1.0.0", b"old".to_vec(), b"old export");
+    // 当前程序没有附件，按同版本补装。
+    drop(install(&lab.updater()).unwrap());
+    assert_eq!(lab.export().unwrap(), b"old export");
+    lab
+}
+
+#[test]
+fn worker_and_export_switch_and_roll_back_together() {
+    let mut lab = lab_with_export();
+    lab.publish_bundle(2, "1.1.0", fixture("1.1.0", "ok"), b"new export");
+    let activated = install(&lab.updater()).unwrap();
+    assert_eq!(lab.export().unwrap(), b"new export");
+    drop(activated);
+
+    lab.running = "1.1.0";
+    lab.updater().on_startup().unwrap();
+    lab.updater().rollback().unwrap();
+    assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+    assert_eq!(lab.export().unwrap(), b"old export");
+    lab.running = "1.0.0";
+    assert_eq!(lab.updater().on_startup().unwrap(), Startup::Normal);
+    assert_eq!(lab.component_sets(), 1);
+    assert_eq!(lab.export().unwrap(), b"old export");
+
+    // 确认之后才丢掉旧的一套。
+    lab.publish_bundle(3, "1.2.0", fixture("1.2.0", "ok"), b"newer export");
+    drop(install(&lab.updater()).unwrap());
+    lab.running = "1.2.0";
+    lab.updater().on_startup().unwrap();
+    assert_eq!(lab.component_sets(), 2);
+    lab.updater().confirm_startup().unwrap();
+    assert_eq!(lab.component_sets(), 1);
+    assert_eq!(lab.export().unwrap(), b"newer export");
+    assert_eq!(lab.updater().check().unwrap(), Check::UpToDate);
+}
+
+#[test]
+fn one_bad_file_aborts_the_whole_update() {
+    let lab = lab_with_export();
+    let unchanged = || {
+        assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+        assert_eq!(lab.export().unwrap(), b"old export");
+        assert_eq!(lab.component_sets(), 1);
+        assert_eq!(lab.siblings(), lab.only_exe());
+    };
+    lab.publish_bundle(2, "1.1.0", fixture("1.1.0", "ok"), b"new export");
+    lab.server.put("/export", b"bad export".to_vec());
+    assert_err!(install(&lab.updater()), UpdateError::HashMismatch);
+    unchanged();
+
+    // 下载之后、安装之前被改动。
+    lab.server.put("/export", b"new export".to_vec());
+    let updater = lab.updater();
+    let release = available(updater.check());
+    for file in [&release.components[0], &release.worker] {
+        let bundle = fetched(&updater, &release).unwrap();
+        let path = updater.partial(file);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert_err!(updater.activate(&bundle), UpdateError::HashMismatch);
+        unchanged();
+    }
+    drop(install(&updater).unwrap());
+    assert_eq!(lab.export().unwrap(), b"new export");
+}
+
+#[test]
+fn damaged_components_are_reinstalled_without_touching_the_worker() {
+    let lab = lab_with_export();
+    assert_eq!(lab.updater().check().unwrap(), Check::UpToDate);
+    let component = installed_component(&lab.exe(), "kproof-export")
+        .unwrap()
+        .unwrap();
+    let record = component.program.ancestors().nth(2).unwrap();
+    let record = record.join(RECORD_FILE);
+    let damage: [&dyn Fn(); 4] = [
+        &|| fs::write(&component.program, b"old exporT").unwrap(),
+        &|| fs::remove_file(&component.program).unwrap(),
+        &|| fs::write(&record, b"{").unwrap(),
+        &|| fs::remove_file(&record).unwrap(),
+    ];
+    for damage in damage {
+        damage();
+        let release = available(lab.updater().check());
+        assert_eq!(release.size(), 10);
+        drop(install(&lab.updater()).unwrap());
+        assert_eq!(lab.export().unwrap(), b"old export");
+        assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+        assert_eq!(lab.updater().on_startup().unwrap(), Startup::Normal);
+    }
+    assert_eq!(lab.server.hits("/artifact"), 0);
+
+    // 自行编译的同版本程序不套用发布的附件；中途换掉程序也不行。
+    fs::remove_file(&record).unwrap();
+    let updater = lab.updater();
+    let bundle = fetched(&updater, &available(updater.check())).unwrap();
+    fs::write(lab.exe(), b"own build").unwrap();
+    assert_err!(updater.activate(&bundle), UpdateError::Replayed);
+    assert_eq!(updater.check().unwrap(), Check::UpToDate);
+    assert!(lab.export().is_none());
+}
+
+#[test]
+fn component_records_cannot_point_elsewhere() {
+    let lab = lab_with_export();
+    let dir = components_dir(&lab.exe()).join(hash_file(&lab.exe()).unwrap());
+    let record = json!({"files": [{"role": "../../x", "sha256": "00".repeat(32)}]});
+    fs::write(dir.join(RECORD_FILE), record.to_string()).unwrap();
+    assert!(installed_component(&lab.exe(), "../../x").is_err());
+    fs::write(
+        dir.join(RECORD_FILE),
+        vec![b' '; MAX_RECORD_BYTES as usize + 1],
+    )
+    .unwrap();
+    assert!(installed_component(&lab.exe(), "kproof-export").is_err());
+}
+
+#[test]
+fn failed_self_check_keeps_the_download() {
+    let lab = lab_with_export();
+    lab.publish_bundle(2, "1.1.0", fixture("1.1.0", "fail"), b"new export");
+    let updater = lab.updater();
+    for _ in 0..2 {
+        assert_err!(install(&updater), UpdateError::SelfCheckFailed(_));
+        assert_eq!(lab.export().unwrap(), b"old export");
+        assert_eq!(lab.component_sets(), 1);
+    }
+    assert_eq!(lab.server.hits("/artifact"), 1);
+}
+
+// ---------------------------------------------------------------- 续传与磁盘
+
+#[test]
+fn interrupted_downloads_resume_where_they_stopped() {
+    let lab = Lab::new();
+    let content: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+    lab.publish(1, "1.1.0", content.clone());
+    lab.server.edit("/artifact", |reply| reply.cut = 100_000);
+    let updater = lab.updater();
+    let release = available(updater.check());
+    assert!(downloaded(&updater, &release) == content);
+    assert_eq!(lab.server.offsets("/artifact"), [0, 100_000, 200_000]);
+
+    // 换一个进程接着下；已经下完的不再请求。
+    let partial = updater.partial(&release.worker);
+    fs::write(&partial, &content[..250_000]).unwrap();
+    assert!(downloaded(&lab.updater(), &release) == content);
+    assert_eq!(lab.server.offsets("/artifact").last(), Some(&250_000));
+    let hits = lab.server.hits("/artifact");
+    assert!(downloaded(&updater, &release) == content);
+    assert_eq!(lab.server.hits("/artifact"), hits);
+
+    // 残留的内容不对时，下一次从头来。
+    fs::write(&partial, vec![9; 250_000]).unwrap();
+    assert_err!(fetched(&updater, &release), UpdateError::HashMismatch);
+    fs::write(&partial, vec![9; 300_001]).unwrap();
+    assert!(downloaded(&updater, &release) == content);
+}
+
+#[test]
+fn servers_without_ranges_are_restarted_a_bounded_number_of_times() {
+    let lab = Lab::new();
+    let content = vec![7; 300_000];
+    lab.publish(1, "1.1.0", content.clone());
+    lab.server.edit("/artifact", |reply| reply.ranges = false);
+    let updater = lab.updater();
+    let release = available(updater.check());
+    let partial = updater.partial(&release.worker);
+    create_private_dir(&updater.downloads()).unwrap();
+    fs::write(&partial, vec![1; 1000]).unwrap();
+    assert!(downloaded(&updater, &release) == content);
+
+    fs::remove_file(&partial).unwrap();
+    lab.server.edit("/artifact", |reply| reply.cut = 200_000);
+    let before = lab.server.hits("/artifact");
+    assert_err!(fetched(&updater, &release), UpdateError::Http(_));
+    let tries = lab.server.hits("/artifact") - before;
+    assert_eq!(tries, MAX_STALLS as usize);
+}
+
+#[test]
+fn a_wrong_range_is_never_appended() {
+    let lab = Lab::new();
+    lab.publish(1, "1.1.0", b"artifact".to_vec());
+    let updater = lab.updater();
+    let release = available(updater.check());
+    for range in [
+        "bytes 1-7/8",
+        "bytes 0-7/9",
+        "bytes 0-8/8",
+        "bytes 5-2/8",
+        "x",
+    ] {
+        let header = format!("Content-Range: {range}\r\n");
+        let body = b"artifact".to_vec();
+        lab.server.reply("/artifact", 206, &header, body, false);
+        assert_err!(fetched(&updater, &release), UpdateError::SizeMismatch);
+    }
+}
+
+#[test]
+fn cancelling_keeps_the_partial_file() {
+    let lab = Lab::new();
+    lab.publish(1, "1.1.0", vec![7; 300_000]);
+    let updater = lab.updater();
+    let release = available(updater.check());
+    let partial = updater.partial(&release.worker);
+    let length = || fs::metadata(&partial).map_or(0, |meta| meta.len());
+    let result = updater.download(&release, &|| length() > 0);
+    assert_err!(result, UpdateError::Cancelled);
+    assert!((1..300_000).contains(&length()));
+    assert_eq!(downloaded(&updater, &release).len(), 300_000);
+}
+
+#[test]
+fn lack_of_space_is_noticed_before_downloading() {
+    let lab = Lab::new();
+    lab.publish(1, "1.1.0", b"artifact".to_vec());
+    let mut updater = lab.updater();
+    updater.disk_margin = u64::MAX;
+    let release = available(updater.check());
+    assert_err!(fetched(&updater, &release), UpdateError::DiskFull { .. });
+    assert_eq!(lab.server.hits("/artifact"), 0);
 }
 
 #[cfg(unix)]
@@ -1230,6 +1635,91 @@ mod install_script {
         assert!(secret.exists());
         assert!(home.run(&["--uninstall", "--purge"]).status.success());
         assert!(!secret.exists() && !home.path(".local/state/pmev-worker").exists());
+    }
+
+    #[test]
+    fn components_are_installed_where_the_worker_looks() {
+        if is_root() {
+            return;
+        }
+        let home = Home::new();
+        let part = |content: &str| {
+            let path = home.executable(&format!("part-{content}"), content);
+            let hash = hash_file(&path).unwrap();
+            format!("kproof-export,4.36.0,{hash},{}", path.display())
+        };
+        let install = |version: &str, component: &str| {
+            let (file, hash) = home.candidate(version);
+            let args = ["--file", &file, "--sha256", &hash, "--component", component];
+            home.run(&args)
+        };
+        let installed = || {
+            let component = installed_component(&home.program(), "kproof-export");
+            component.unwrap().map(|component| {
+                assert_eq!(component.lean_version.as_deref(), Some("4.36.0"));
+                assert_eq!(hash_file(&component.program).unwrap(), component.sha256);
+                let mode = fs::metadata(&component.program).unwrap().permissions();
+                assert_eq!(mode.mode() & 0o777, 0o755);
+                fs::read_to_string(component.program).unwrap()
+            })
+        };
+        let output = install("1.0.0", &part("one"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(installed().as_deref(), Some("one"));
+
+        // 附件有任何问题，已装好的一套都不动。
+        let good = part("two");
+        let wrong_hash = good.replacen(&good[21..23], "zz", 1);
+        let other_hash = part("one").replace("part-one", "part-two");
+        let escaping = good.replace("kproof-export", "../x");
+        for bad in [
+            &wrong_hash,
+            &other_hash,
+            &escaping,
+            "kproof-export",
+            "a,b,c,d",
+        ] {
+            let output = install("1.1.0", bad);
+            assert!(!output.status.success(), "{bad}");
+            assert_eq!(installed().as_deref(), Some("one"), "{bad}");
+            home.assert_no_staging();
+        }
+        assert!(install("1.1.0", &good).status.success());
+        assert_eq!(installed().as_deref(), Some("two"));
+        let sets = fs::read_dir(components_dir(&home.program())).unwrap();
+        assert_eq!(sets.count(), 1);
+    }
+
+    /// 假 curl 每次只写一段，用来核对续传、断点保留和哈希不符时的处理。
+    #[test]
+    fn interrupted_downloads_are_kept_for_the_next_run() {
+        if is_root() {
+            return;
+        }
+        let home = Home::new();
+        let (file, hash) = home.candidate("1.0.0");
+        home.executable(
+            "stub/curl",
+            &format!(
+                "#!/bin/bash\nwhile (($#)); do [[ $1 == --output ]] && out=$2; shift; done\n\
+                 echo x >>\"$HOME/curl.log\"\nif [[ -s $out ]]; then\n\
+                 tail -c +21 '{file}' >>\"$out\"\nelse\nhead -c 20 '{file}' >\"$out\"; exit 18\nfi\n"
+            ),
+        );
+        let args = ["--url", "https://example.invalid/w", "--sha256", &hash];
+        let output = home.run(&args);
+        assert!(!output.status.success() && !home.program().exists());
+        let part = components_dir(&home.program()).join(format!("downloads/{hash}.part"));
+        assert_eq!(fs::metadata(&part).unwrap().len(), 20);
+        assert_eq!(fs::metadata(&part).unwrap().permissions().mode() & 0o111, 0);
+        let output = home.run(&args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(hash_file(&home.program()).unwrap(), hash);
+
+        fs::write(&part, "corrupt").unwrap();
+        assert!(!home.run(&args).status.success());
+        assert!(!part.exists());
+        assert_eq!(hash_file(&home.program()).unwrap(), hash);
     }
 
     #[test]

@@ -287,6 +287,10 @@ struct TierLoad {
 pub struct JobDemand {
     pub closure: Arc<Closure>,
     pub min_tier: MemoryTier,
+    /// Nodes of at least this tier come first. Smaller ones get the job when none of them
+    /// waits for work, but not before `hold_until_ms` while one is online.
+    pub preferred_tier: MemoryTier,
+    pub hold_until_ms: u64,
     /// Bits of [`Offer::classes`], any of which admits the job.
     pub classes: u64,
     /// Bits of [`Offer::environments`], any of which admits the job.
@@ -314,6 +318,8 @@ impl JobDemand {
         Self {
             closure,
             min_tier,
+            preferred_tier: min_tier,
+            hold_until_ms: 0,
             classes: u64::MAX,
             environments: u64::MAX,
             peak_ram_mb: 0,
@@ -700,6 +706,17 @@ impl Router {
 
     /// Picks a node without changing any load; call [`Router::commit`] once leased.
     pub fn route(&mut self, job: &JobDemand, now_ms: u64) -> Route {
+        if job.preferred_tier > job.min_tier {
+            let larger = JobDemand {
+                min_tier: job.preferred_tier,
+                ..job.clone()
+            };
+            let route = self.route(&larger, now_ms);
+            let online = || self.nodes.iter().flatten().any(|n| n.allowed(&larger));
+            if route != Route::NoCapacity || (now_ms < job.hold_until_ms && online()) {
+                return route;
+            }
+        }
         let totals = self.totals(job.min_tier);
         let ready = if job.trusted_only {
             totals.ready_trusted

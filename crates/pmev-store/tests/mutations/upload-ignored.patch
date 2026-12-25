@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..698142f 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -686,7 +686,7 @@ impl Held {
+         let run_ms = u64::from(self.timeout_secs) * 1_000;
+         let run_ms = run_ms
+             .saturating_add(ctx.run_grace_ms)
+-            .saturating_add(uint(self.upload_extension_ms.unwrap_or(0)));
++            ;
+         after(uint(started_at), run_ms)
+     }
+ 

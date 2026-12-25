@@ -9,8 +9,8 @@ EnvironmentFile=/etc/proofmesh/pmev-server.env
 ExecStart=/opt/pmev/pmev-server
 Restart=on-failure
 RestartSec=3
-# 停机时先等在途请求，最长约 40 秒。
-TimeoutStopSec=60
+# 停机时先等在途请求（最长约 40 秒）与正在进行的终审（最长 resources.check_secs，默认 900 秒）。
+TimeoutStopSec=960
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
@@ -19,9 +19,11 @@ ReadWritePaths=/var/lib/pmev
 # 启用同机计划时，计划目录只需可读：
 # ReadOnlyPaths=/var/lib/proofmesh/verify-plans
 ProtectKernelTunables=yes
-ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryMax=1G
+# 终审的编译沙箱要在自己的 cgroup 下建子组，所以不能再加 ProtectControlGroups=yes。
+Delegate=yes
+# 未配置 PM_VERIFY_CENTRAL_REVIEW 时 1G 已够；默认终审资源为两个内核各 16G，编译 4G。
+MemoryMax=38G
 # 每个边缘连接占一个文件描述符。
 LimitNOFILE=65536
 UMask=0077

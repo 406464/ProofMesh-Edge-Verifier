@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..825893d 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2863,7 +2863,7 @@ struct Overdue {
+ fn overdue(conn: &Connection, now: i64, limit: u32) -> Result<Vec<Overdue>> {
+     const LAST_LEASE: &str = "SELECT j.job_id, l.worker_id, l.member_id, j.capability
+         FROM jobs j JOIN job_leases l ON l.job_id = j.job_id AND l.epoch = j.last_epoch
+-        WHERE j.state = 'queued' AND NOT j.isolated";
++        WHERE j.state = 'queued'";
+     let mut found = Vec::new();
+     let mut collect = |rest: &str, class: fn(String) -> FailureClass| -> Result<()> {
+         let mut stmt = conn.prepare_cached(&format!("{LAST_LEASE} {rest} LIMIT ?2"))?;

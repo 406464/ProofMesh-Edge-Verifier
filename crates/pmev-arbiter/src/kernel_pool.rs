@@ -56,7 +56,7 @@ pub enum KernelFailureKind {
     NotChecked,
     Timeout,
     Memory,
-    /// No process could take the request.
+    /// No process could take the request, or the center spoiled it.
     Unavailable,
 }
 
@@ -86,6 +86,11 @@ impl KernelFailure {
             | KernelFailureKind::Unavailable => FailureClass::Environment,
         }
     }
+}
+
+/// For faults of a process that has not seen a proof yet.
+pub(crate) fn before_the_proof(fault: Fault) -> KernelFailure {
+    KernelFailure::new(KernelFailureKind::Unavailable, fault.to_string())
 }
 
 impl From<RunError> for KernelFailure {
@@ -334,7 +339,7 @@ impl KernelPool {
         check_roots(roots)?;
         let Some(file) = proof.name_in(&self.pool.engine().staging) else {
             return Err(KernelFailure::new(
-                KernelFailureKind::NotChecked,
+                KernelFailureKind::Unavailable,
                 "the proof was staged for another pool",
             ));
         };
@@ -391,12 +396,12 @@ impl KernelPool {
         };
         let engine = self.pool.engine();
         let watch = self.pool.watch();
-        engine.prepare(watch.stop)?;
+        engine.prepare(watch.stop).map_err(before_the_proof)?;
         let mut modules = engine.config.preload.clone();
         modules.extend(self.extra_modules(imports));
         let command = engine.oneshot_command(proof.path(), roots, &modules);
         let limits = self.pool.limits();
-        let mut process = LineProcess::spawn(command)?;
+        let mut process = LineProcess::spawn(command).map_err(before_the_proof)?;
         process.close_stdin();
         let line = process.next_line(limits.startup_timeout + limits.check_timeout, watch)?;
         let status = process.finish(limits.ping_timeout, watch)?;
@@ -414,7 +419,7 @@ fn conclude(
         .map_err(|failure| KernelFailure::new(failure.kind, failure.detail))?;
     if !proof.is_unchanged() {
         return Err(KernelFailure::new(
-            KernelFailureKind::NotChecked,
+            KernelFailureKind::Unavailable,
             "the staged proof changed during the check",
         ));
     }

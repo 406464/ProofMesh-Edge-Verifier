@@ -219,12 +219,8 @@ fn leases_that_never_started_cost_nothing() {
     for _ in 0..5 {
         let lease = f.claim("a", now);
         assert_eq!(lease.attempt, 1);
-        f.store
-            .decline(&lease.lease_ref(), "a", Some(10), now)
-            .unwrap();
-        f.store
-            .decline(&lease.lease_ref(), "a", Some(10), now)
-            .unwrap();
+        f.store.give_back(&lease.lease_ref(), "a", 10, now).unwrap();
+        f.store.give_back(&lease.lease_ref(), "a", 10, now).unwrap();
         assert_eq!(f.try_claim("a", now + 9), None, "backing off");
         now += 10;
     }
@@ -233,7 +229,8 @@ fn leases_that_never_started_cost_nothing() {
         now += TTL;
         assert_eq!(f.store.reap_expired(now, 10).unwrap().requeued.len(), 1);
         assert_eq!(f.try_claim("b", now), None, "backing off");
-        now += 30_000;
+        // The whole member waits from the second time on, see decision D35.
+        now += 600_000;
     }
     assert_eq!(f.attempts("r"), 0);
     assert_eq!(f.store.worker("b").unwrap().unwrap().unstarted_leases, 5);
@@ -692,4 +689,48 @@ fn stats_and_capacity_follow_unfinished_jobs() {
     assert_eq!(full(), Err(StoreError::CapacityExceeded));
     f.settle(&lease, Outcome::Passed, None, T0).unwrap();
     full().unwrap();
+}
+
+/// Decision D36: more time for a large certificate, granted once by its size.
+#[test]
+fn an_upload_extends_the_run_once() {
+    let options = StoreOptions {
+        run_grace_ms: 1_000,
+        ..StoreOptions::default()
+    };
+    let f = Fixture::with(options);
+    f.enqueue("r");
+    let lease = f.claim("a", T0);
+    let reference = lease.lease_ref();
+    let extend = |f: &Fixture, ms, now| f.store.extend_for_upload(&reference, "a", ms, now);
+    assert_eq!(extend(&f, 5_000, T0), Err(StoreError::NotStarted));
+    f.store.start(&reference, "a", TTL, T0).unwrap();
+    let cap = T0 + 180_000 + 1_000;
+    let late = T0 + TTL - 1;
+    assert_eq!(f.store.renew(&reference, "a", 10 * TTL, late), Ok(cap));
+    assert!(matches!(
+        extend(&f, 86_400_001, late),
+        Err(StoreError::Invalid(_))
+    ));
+    for other in altered(&reference) {
+        let result = f.store.extend_for_upload(&other, "a", 5_000, late);
+        stale(result);
+    }
+    stale(f.store.extend_for_upload(&reference, "b", 5_000, late));
+    assert_eq!(extend(&f, 5_000, late), Ok(cap + 5_000));
+    assert_eq!(extend(&f, 80_000_000, late), Ok(cap + 5_000), "only once");
+    assert_eq!(
+        f.store.renew(&reference, "a", 10 * TTL, late),
+        Ok(cap + 5_000)
+    );
+
+    // The default grace applies after reopening, the extension is still there.
+    let f = f.reopen();
+    let cap = T0 + 180_000 + 600_000 + 5_000;
+    assert_eq!(extend(&f, 1, late), Ok(cap));
+    assert_eq!(f.store.renew(&reference, "a", 100 * TTL, late), Ok(cap));
+    stale(extend(&f, 1, cap));
+    // Who stops sending is not renewed, and the job goes on elsewhere.
+    assert_eq!(f.store.reap_expired(cap, 10).unwrap().requeued.len(), 1);
+    f.run("b", cap);
 }

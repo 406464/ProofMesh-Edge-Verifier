@@ -1,0 +1,727 @@
+diff --git a/crates/pmev-server/src/statement_compiler.rs b/crates/pmev-server/src/statement_compiler.rs
+index d9ed0a8..c4865c4 100644
+--- a/crates/pmev-server/src/statement_compiler.rs
++++ b/crates/pmev-server/src/statement_compiler.rs
+@@ -10,10 +10,13 @@
+ //! Unlisted files are refused. A change made after that check is not noticed, so none of these
+ //! files may be writable for the account of the server.
+ //!
++//! [`CenterCompiler::compile_module`] does the same for the definition and seal modules of a
++//! DAG, which other modules import afterwards.
++//!
+ //! Finished exports are kept in memory only. No other program can write there, and the key
+ //! covers everything the result depends on.
+ 
+-use std::collections::{BTreeMap, HashMap};
++use std::collections::{BTreeMap, BTreeSet, HashMap};
+ use std::ffi::OsString;
+ use std::fmt;
+ use std::fs::{self, File, OpenOptions};
+@@ -28,6 +31,8 @@ use pmev_arbiter::guard_v2::{FrozenStatement, LEAN_OPTIONS};
+ use pmev_arbiter::kernel_pool::{BaseInventory, BaseRoot, KProof};
+ use pmev_cas::packfile::{FileKind, VerifiedManifest};
+ use pmev_contract::kproof_meta::SUBMISSION_MODULE;
++use pmev_contract::lane::valid_module_name;
++use pmev_contract::pm_v1::FailureClass;
+ use pmev_sandbox::limits::{ExecSpec, Limits, MIB};
+ use pmev_sandbox::outcome::{ExecReport, KillReason, SandboxError, Termination};
+ use sha2::{Digest, Sha256};
+@@ -71,6 +76,8 @@ pub struct LeanInstall {
+     lean_path: OsString,
+     compile_reads: Vec<PathBuf>,
+     exporter_dir: PathBuf,
++    /// First name components of all library modules, in lower case.
++    packages: BTreeSet<String>,
+     /// Covers every name and digest checked by [`LeanInstall::verify`].
+     identity: [u8; 32],
+ }
+@@ -141,10 +148,13 @@ impl LeanInstall {
+         }
+         let mut dirs = Vec::with_capacity(config.library.len());
+         let mut roots = Vec::with_capacity(config.library.len());
++        let mut packages = BTreeSet::new();
+         for library in config.library {
+             let dir = resolved(&library.dir)?;
+             identity.add(b"root");
+             identity.add(&check_compiled_code(&dir, &library.packs, stop)?);
++            let modules = library.packs.iter().flat_map(|pack| &pack.modules);
++            packages.extend(modules.map(|module| package(&module.name)));
+             dirs.push(dir.clone());
+             roots.push(BaseRoot {
+                 dir,
+@@ -169,11 +179,19 @@ impl LeanInstall {
+             lean_path,
+             compile_reads,
+             exporter_dir,
++            packages,
+             identity: identity.finish(),
+         })
+     }
+ }
+ 
++/// Lean picks the search path directory by this part of the name alone. Lower case, because
++/// some file systems do not tell the difference.
++fn package(module: &str) -> String {
++    let first = module.split('.').next().unwrap_or_default();
++    first.to_ascii_lowercase()
++}
++
+ /// Follows links once, so that the checked file and the one that runs are the same.
+ fn resolved(path: &Path) -> Result<PathBuf, InstallError> {
+     if !path.is_absolute() {
+@@ -406,12 +424,13 @@ pub struct CompilerLimits {
+     pub threads: u16,
+     pub compile_timeout: Duration,
+     pub export_timeout: Duration,
+-    /// Largest `.olean` and `.kproof` of a frozen statement.
++    /// Largest `.olean` and `.kproof` of one source.
+     pub max_output_bytes: u64,
+-    /// Statements compiled at the same time.
++    /// Sources compiled at the same time.
+     pub parallel: usize,
+-    /// How long a statement may wait for its turn.
++    /// How long a source may wait for its turn.
+     pub queue_timeout: Duration,
++    /// For statements and for modules each.
+     pub cache_bytes: usize,
+ }
+ 
+@@ -430,6 +449,65 @@ impl Default for CompilerLimits {
+     }
+ }
+ 
++/// Why there is no result. The texts name no paths and quote no program output.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum CompileError {
++    /// There was no answer, which says nothing about the source.
++    Unavailable(String),
++    /// `class` is `Timeout` or `ResourceLimit`.
++    Exhausted { class: FailureClass, detail: String },
++    /// The source or a module name cannot be used, and trying again would not change that.
++    Refused(String),
++}
++
++impl fmt::Display for CompileError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let (Self::Unavailable(detail) | Self::Exhausted { detail, .. } | Self::Refused(detail)) =
++            self;
++        f.write_str(detail)
++    }
++}
++
++impl std::error::Error for CompileError {}
++
++/// A module compiled earlier that the source may import.
++#[derive(Debug, Clone, Copy)]
++pub struct UpstreamModule<'a> {
++    pub name: &'a str,
++    pub olean: &'a [u8],
++    pub blake3: blake3::Hash,
++}
++
++#[derive(Clone)]
++pub struct CompiledModule {
++    pub olean: Arc<[u8]>,
++    pub blake3: blake3::Hash,
++    pub kproof: KProof,
++}
++
++/// One source file on its way through both programs.
++struct Unit<'a> {
++    module: &'a str,
++    source: &'a str,
++    /// `None` for a frozen statement, which Lean reads from its input.
++    upstream: Option<&'a [UpstreamModule<'a>]>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Program {
++    Compiler,
++    Exporter,
++}
++
++impl fmt::Display for Program {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(match self {
++            Self::Compiler => "compiler",
++            Self::Exporter => "exporter",
++        })
++    }
++}
++
+ pub struct CenterCompiler {
+     installs: BTreeMap<String, Arc<LeanInstall>>,
+     work: PathBuf,
+@@ -438,7 +516,8 @@ pub struct CenterCompiler {
+     stop: Arc<AtomicBool>,
+     running: Mutex<usize>,
+     turn: Condvar,
+-    cache: Mutex<Cache>,
++    statements: Mutex<Cache<KProof>>,
++    modules: Mutex<Cache<CompiledModule>>,
+ }
+ 
+ impl CenterCompiler {
+@@ -473,7 +552,8 @@ impl CenterCompiler {
+         Ok(Self {
+             installs,
+             work,
+-            cache: Mutex::new(Cache::new(limits.cache_bytes)),
++            statements: Mutex::new(Cache::new(limits.cache_bytes)),
++            modules: Mutex::new(Cache::new(limits.cache_bytes)),
+             limits,
+             sandbox,
+             stop,
+@@ -482,18 +562,98 @@ impl CenterCompiler {
+         })
+     }
+ 
+-    fn lean_args(&self) -> Vec<OsString> {
++    /// Compiles a complete source file under the name `module`. `upstream` has to hold everything it
++    /// imports, directly or not, apart from the library of the environment.
++    ///
++    /// Lean looks for a module only in the first directory that knows its first name
++    /// component, so none of the names may share that component with a library module.
++    ///
++    /// The options that decide the content of the `.olean` are those of a worker, so a node that
++    /// builds the same source gets the same file. The file was written by a process that ran
++    /// the code of the source. It also carries what the `.kproof` does not show, such as macros,
++    /// notation and instances, and these change what later sources mean.
++    pub fn compile_module(
++        &self,
++        environment_id: &str,
++        module: &str,
++        source: &str,
++        upstream: &[UpstreamModule<'_>],
++    ) -> Result<CompiledModule, CompileError> {
++        let refused = |why: String| Err(CompileError::Refused(why));
++        let install = self.install(environment_id)?;
++        let mut names = BTreeSet::new();
++        for name in upstream.iter().map(|module| module.name).chain([module]) {
++            if !valid_module_name(name) {
++                return refused("a module name is not valid".into());
++            }
++            if install.packages.contains(&package(name)) {
++                return refused(format!("module {name} uses the name of a library"));
++            }
++            if !names.insert(name.to_ascii_lowercase()) {
++                return refused(format!("module {name} is given twice"));
++            }
++        }
++        if let Some(wrong) = upstream
++            .iter()
++            .find(|module| blake3::hash(module.olean) != module.blake3)
++        {
++            return Err(CompileError::Unavailable(format!(
++                "module {} differs from its digest",
++                wrong.name
++            )));
++        }
++
++        let mut key = Fields::new(b"pmev-center-module-v1");
++        key.add(&install.identity);
++        key.add(environment_id.as_bytes());
++        key.add(module.as_bytes());
++        for arg in self.lean_args(false) {
++            key.add(arg.as_encoded_bytes());
++        }
++        key.add(b"source");
++        key.add(source.as_bytes());
++        let sorted: BTreeMap<_, _> = upstream.iter().map(|m| (m.name, m.blake3)).collect();
++        for (name, hash) in sorted {
++            key.add(name.as_bytes());
++            key.add(hash.as_bytes());
++        }
++
++        let unit = Unit {
++            module,
++            source,
++            upstream: Some(upstream),
++        };
++        self.once(&self.modules, key.finish(), || {
++            let (olean, kproof) = self.build(install, &unit)?;
++            let bytes = olean.len().saturating_add(kproof.bytes().len());
++            let module = CompiledModule {
++                blake3: blake3::hash(&olean),
++                olean: olean.into(),
++                kproof,
++            };
++            Ok((module, bytes))
++        })
++    }
++
++    fn install(&self, environment_id: &str) -> Result<&LeanInstall, CompileError> {
++        match self.installs.get(environment_id) {
++            Some(install) => Ok(install),
++            None => unavailable("the center has no Lean installation for this environment"),
++        }
++    }
++
++    fn lean_args(&self, stdin: bool) -> Vec<OsString> {
+         let mut args: Vec<OsString> = LEAN_OPTIONS.iter().map(Into::into).collect();
+         args.extend([
+             "-M".into(),
+             (self.limits.memory_bytes / MIB).to_string().into(),
+             "-j".into(),
+             self.limits.threads.to_string().into(),
+-            "--stdin".into(),
+-            "--json".into(),
+-            "-o".into(),
+-            OLEAN.into(),
+         ]);
++        if stdin {
++            args.push("--stdin".into());
++        }
++        args.extend(["--json".into(), "-o".into(), OLEAN.into()]);
+         args
+     }
+ 
+@@ -502,7 +662,7 @@ impl CenterCompiler {
+         key.add(&install.identity);
+         key.add(environment_id.as_bytes());
+         key.add(SUBMISSION_MODULE.as_bytes());
+-        for arg in self.lean_args() {
++        for arg in self.lean_args(true) {
+             key.add(arg.as_encoded_bytes());
+         }
+         // Set apart from the arguments, whose number may change.
+@@ -511,23 +671,44 @@ impl CenterCompiler {
+         key.finish()
+     }
+ 
+-    fn cached(&self, key: &[u8; 32]) -> Option<KProof> {
+-        self.cache
++    /// Takes the result from the cache, or waits for a slot and builds it. `build` also tells
++    /// how many bytes the result holds.
++    fn once<T: Clone>(
++        &self,
++        cache: &Mutex<Cache<T>>,
++        key: [u8; 32],
++        build: impl FnOnce() -> Result<(T, usize), CompileError>,
++    ) -> Result<T, CompileError> {
++        let cached = || {
++            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
++            cache.get(&key)
++        };
++        if let Some(found) = cached() {
++            return Ok(found);
++        }
++        let _turn = self.wait_for_turn()?;
++        // Another thread may have finished the same source in the meantime.
++        if let Some(found) = cached() {
++            return Ok(found);
++        }
++        let (built, bytes) = build()?;
++        cache
+             .lock()
+             .unwrap_or_else(PoisonError::into_inner)
+-            .get(key)
++            .insert(key, built.clone(), bytes);
++        Ok(built)
+     }
+ 
+-    fn wait_for_turn(&self) -> Result<Turn<'_>, String> {
++    fn wait_for_turn(&self) -> Result<Turn<'_>, CompileError> {
+         let ends = Instant::now() + self.limits.queue_timeout;
+         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+         while *running >= self.limits.parallel {
+             if self.stop.load(Ordering::Relaxed) {
+-                return Err("the server is shutting down".into());
++                return unavailable("the server is shutting down");
+             }
+             let left = ends.saturating_duration_since(Instant::now());
+             if left.is_zero() {
+-                return Err("no free slot to compile the frozen statement".into());
++                return unavailable("no free slot to compile the source");
+             }
+             // Short enough to notice `stop`.
+             let nap = left.min(Duration::from_millis(100));
+@@ -541,10 +722,15 @@ impl CenterCompiler {
+         Ok(Turn(self))
+     }
+ 
+-    fn build(&self, install: &LeanInstall, source: &str) -> Result<KProof, String> {
++    /// Returns the `.olean` and its export.
++    fn build(
++        &self,
++        install: &LeanInstall,
++        unit: &Unit<'_>,
++    ) -> Result<(Vec<u8>, KProof), CompileError> {
+         let io = |error: io::Error| {
+-            tracing::warn!(%error, "cannot prepare a frozen statement");
+-            "cannot prepare the compilation of the frozen statement".to_owned()
++            tracing::warn!(%error, "cannot prepare a compilation");
++            CompileError::Unavailable("cannot prepare the compilation".into())
+         };
+         let job = tempfile::Builder::new()
+             .prefix(WORK_PREFIX)
+@@ -554,36 +740,54 @@ impl CenterCompiler {
+             let path = job.path().join(name);
+             fs::create_dir(&path).map(|()| path)
+         };
++        // Files inherit the permission of the directory when they are created in it.
++        let readable = |name: &str| {
++            let path = dir(name).map_err(io)?;
++            platform::allow_reading(&path).map_err(|error| io(io::Error::other(error)))?;
++            Ok(path)
++        };
+         let compile_dir = dir("compile").map_err(io)?;
+-        let handover = dir("handover").map_err(io)?;
+         let export_dir = dir("export").map_err(io)?;
+ 
++        let mut args = self.lean_args(unit.upstream.is_none());
++        let mut lean_path = install.lean_path.clone();
++        let mut read_only = install.compile_reads.clone();
++        let mut stdin = Vec::new();
++        if let Some(upstream) = unit.upstream {
++            let (sources, library) = (readable("src")?, readable("lib")?);
++            for module in upstream {
++                put(&library, module.name, "olean", module.olean).map_err(io)?;
++            }
++            let file = put(&sources, unit.module, "lean", unit.source.as_bytes()).map_err(io)?;
++            args.extend(["-R".into(), sources.clone().into(), file.into()]);
++            let dirs = std::env::split_paths(&install.lean_path).chain([library.clone()]);
++            lean_path = std::env::join_paths(dirs).map_err(|error| io(io::Error::other(error)))?;
++            read_only.extend([sources, library]);
++        } else {
++            stdin = unit.source.into();
++        }
+         let olean = self.run(
+-            "compiler",
++            Program::Compiler,
+             ExecSpec {
+                 program: install.lean.clone(),
+-                args: self.lean_args(),
+-                env: BTreeMap::from([("LEAN_PATH".into(), install.lean_path.clone())]),
+-                read_only: install.compile_reads.clone(),
++                args,
++                env: BTreeMap::from([("LEAN_PATH".into(), lean_path)]),
++                read_only,
+                 scratch: compile_dir,
+                 outputs: vec![OLEAN.into()],
+-                stdin: source.into(),
++                stdin,
+             },
+             self.limits.compile_timeout,
+         )?;
+ 
+-        // Files inherit the permission of the directory when they are created in it.
+-        platform::allow_reading(&handover).map_err(|error| {
+-            tracing::warn!(%error, "cannot open the handover directory");
+-            "cannot prepare the export of the frozen statement".to_owned()
+-        })?;
++        let handover = readable("handover")?;
+         let input = handover.join(OLEAN);
+-        fs::write(&input, olean).map_err(io)?;
++        fs::write(&input, &olean).map_err(io)?;
+         let kproof = self.run(
+-            "exporter",
++            Program::Exporter,
+             ExecSpec {
+                 program: install.exporter.clone(),
+-                args: vec![SUBMISSION_MODULE.into(), input.into(), KPROOF.into()],
++                args: vec![unit.module.into(), input.into(), KPROOF.into()],
+                 env: BTreeMap::from([("LEAN_ABORT_ON_PANIC".into(), "1".into())]),
+                 read_only: vec![install.exporter_dir.clone(), handover],
+                 scratch: export_dir,
+@@ -592,20 +796,26 @@ impl CenterCompiler {
+             },
+             self.limits.export_timeout,
+         )?;
+-        KProof::from_bytes(kproof).map_err(|error| {
++        let kproof = KProof::from_bytes(kproof).map_err(|error| {
+             tracing::warn!(%error, "the exporter wrote an unusable file");
+-            "the exporter wrote an unusable file".to_owned()
+-        })
++            CompileError::Unavailable("the exporter wrote an unusable file".into())
++        })?;
++        Ok((olean, kproof))
+     }
+ 
+     /// Runs one program and returns its only output file.
+-    fn run(&self, what: &str, mut spec: ExecSpec, wall: Duration) -> Result<Vec<u8>, String> {
+-        let unavailable = |error: SandboxError| {
+-            tracing::warn!(%error, what, "sandbox failure on a frozen statement");
+-            format!("the sandbox could not run the {what} for the frozen statement")
++    fn run(
++        &self,
++        program: Program,
++        mut spec: ExecSpec,
++        wall: Duration,
++    ) -> Result<Vec<u8>, CompileError> {
++        let sandbox = |error: SandboxError| {
++            tracing::warn!(%error, %program, "sandbox failure at the center");
++            CompileError::Unavailable(format!("the sandbox could not run the {program}"))
+         };
+         spec.env
+-            .extend(platform::environment(&spec.scratch).map_err(unavailable)?);
++            .extend(platform::environment(&spec.scratch).map_err(sandbox)?);
+         let mut limits = Limits::new(self.limits.memory_bytes, wall);
+         limits.max_file_bytes = self.limits.max_output_bytes;
+         limits.scratch_bytes = self.limits.max_output_bytes.saturating_add(MIB);
+@@ -615,37 +825,133 @@ impl CenterCompiler {
+         let report = self
+             .sandbox
+             .run(&spec, &limits, &self.stop)
+-            .map_err(unavailable)?;
++            .map_err(sandbox)?;
+         if !report.success() {
+             tracing::warn!(
+-                what,
++                %program,
+                 termination = ?report.termination,
+                 stdout = %head(&report.stdout.bytes),
+                 stderr = %head(&report.stderr.bytes),
+-                "no export of a frozen statement"
++                "a program at the center gave no result"
+             );
+-            return Err(match report.termination {
+-                Termination::Killed(KillReason::WallTimeout) => {
+-                    format!("the {what} exceeded its time limit on the frozen statement")
+-                }
+-                Termination::Killed(KillReason::Cancelled) => "the server is shutting down".into(),
+-                _ if report.resource_limited() => {
+-                    format!("the {what} exceeded a resource limit on the frozen statement")
+-                }
+-                _ => format!("the {what} refused the frozen statement"),
+-            });
++            return Err(failure(program, &report));
+         }
+         let output = &spec.outputs[0];
+         if !report.outputs.contains(output) {
+-            return Err(format!("the {what} wrote nothing for the frozen statement"));
++            return unavailable(format!("the {program} wrote nothing"));
+         }
+         read_regular(&spec.scratch.join(output), self.limits.max_output_bytes).map_err(|error| {
+-            tracing::warn!(%error, what, "cannot read an output");
+-            format!("the {what} left an unreadable file for the frozen statement")
++            tracing::warn!(%error, %program, "cannot read an output");
++            CompileError::Unavailable(format!("the {program} left an unreadable file"))
+         })
+     }
+ }
+ 
++fn unavailable<T>(why: impl Into<String>) -> Result<T, CompileError> {
++    Err(CompileError::Unavailable(why.into()))
++}
++
++/// Writes one file of a module tree below `root`. The name has been checked.
++fn put(root: &Path, module: &str, extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
++    let mut path = root.to_owned();
++    path.extend(module.split('.'));
++    path.set_extension(extension);
++    if let Some(parent) = path.parent() {
++        fs::create_dir_all(parent)?;
++    }
++    fs::write(&path, bytes)?;
++    Ok(path)
++}
++
++/// Sorts a run without success. The source can print whatever it likes, but the only thing
++/// it can bring about here is a wrong reason for its own failure.
++fn failure(program: Program, report: &ExecReport) -> CompileError {
++    let exhausted = |class, what: &str| CompileError::Exhausted {
++        class,
++        detail: format!("the {program} exceeded {what}"),
++    };
++    let unavailable = |why: &str| CompileError::Unavailable(format!("the {program} {why}"));
++    let stderr = String::from_utf8_lossy(&report.stderr.bytes);
++    match report.termination {
++        Termination::Killed(KillReason::WallTimeout) => {
++            return exhausted(FailureClass::Timeout, "its time limit")
++        }
++        Termination::Killed(KillReason::Cancelled) => {
++            return CompileError::Unavailable("the server is shutting down".into())
++        }
++        _ => {}
++    }
++    let errors = compiler_errors(&report.stdout.bytes);
++    // Lean notices its own limit too, and then ends by itself.
++    let out_of_memory = |text: &str| {
++        text.contains("excessive memory consumption detected") || text.contains("std::bad_alloc")
++    };
++    if report.resource_limited()
++        || report.stdout.truncated
++        || report.stderr.truncated
++        || out_of_memory(&stderr)
++        || errors.iter().any(|error| out_of_memory(&error.text))
++    {
++        return exhausted(FailureClass::ResourceLimit, "a resource limit");
++    }
++    match (program, errors.first()) {
++        _ if report.termination != Termination::Exited(1) => unavailable("stopped abnormally"),
++        // Its own refusals are plain sentences; anything else is a failed file operation.
++        (Program::Exporter, _) if stderr.trim().is_empty() || stderr.contains("uncaught") => {
++            unavailable("stopped abnormally")
++        }
++        (Program::Exporter, _) => {
++            CompileError::Refused("the exporter refused the compiled source".into())
++        }
++        (Program::Compiler, None) => unavailable("stopped abnormally"),
++        (Program::Compiler, Some(_)) if errors.iter().any(|error| error.import) => {
++            unavailable("could not load an import")
++        }
++        (Program::Compiler, Some(first)) => CompileError::Refused(format!(
++            "the compiler refused the source at {}:{}",
++            first.line, first.column
++        )),
++    }
++}
++
++struct LeanError {
++    line: u64,
++    column: u64,
++    text: String,
++    /// Raised before the first command was read.
++    import: bool,
++}
++
++/// The error messages in the output of `lean --json`, one object per line.
++fn compiler_errors(stdout: &[u8]) -> Vec<LeanError> {
++    let text = String::from_utf8_lossy(stdout);
++    text.lines()
++        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
++        .filter(|message| message["severity"] == "error")
++        .map(|message| {
++            let text = message["data"].as_str().unwrap_or_default().to_owned();
++            let at = |field: &str| message["pos"][field].as_u64().unwrap_or(0);
++            let (line, column) = (at("line"), at("column"));
++            let import = (line, column) == (1, 0)
++                && message["endPos"].is_null()
++                && [
++                    "unknown module prefix ",
++                    "object file ",
++                    "failed to ",
++                    "import ",
++                ]
++                .iter()
++                .any(|start| text.starts_with(start));
++            LeanError {
++                line,
++                column,
++                text,
++                import,
++            }
++        })
++        .collect()
++}
++
+ impl StatementCompiler for CenterCompiler {
+     fn compile(
+         &self,
+@@ -657,24 +963,21 @@ impl StatementCompiler for CenterCompiler {
+         if module != SUBMISSION_MODULE {
+             return Err("the frozen statement cannot be compiled under this module name".into());
+         }
+-        let Some(install) = self.installs.get(environment_id) else {
+-            return Err("the center has no Lean installation for this environment".into());
++        let compile = || {
++            let install = self.install(environment_id)?;
++            let key = self.key(install, environment_id, &frozen.source);
++            let unit = Unit {
++                module,
++                source: &frozen.source,
++                upstream: None,
++            };
++            self.once(&self.statements, key, || {
++                let (_, proof) = self.build(install, &unit)?;
++                let bytes = proof.bytes().len();
++                Ok((proof, bytes))
++            })
+         };
+-        let key = self.key(install, environment_id, &frozen.source);
+-        if let Some(found) = self.cached(&key) {
+-            return Ok(found);
+-        }
+-        let _turn = self.wait_for_turn()?;
+-        // Another thread may have finished the same statement in the meantime.
+-        if let Some(found) = self.cached(&key) {
+-            return Ok(found);
+-        }
+-        let proof = self.build(install, &frozen.source)?;
+-        self.cache
+-            .lock()
+-            .unwrap_or_else(PoisonError::into_inner)
+-            .insert(key, proof.clone());
+-        Ok(proof)
++        compile().map_err(|error| format!("frozen statement: {error}"))
+     }
+ }
+ 
+@@ -692,18 +995,24 @@ impl Drop for Turn<'_> {
+     }
+ }
+ 
+-/// Successful exports, bounded by their total size. Failures are not kept.
+-struct Cache {
+-    entries: HashMap<[u8; 32], (KProof, u64)>,
++/// Successful results, bounded by their total size. Failures are not kept.
++struct Cache<T> {
++    entries: HashMap<[u8; 32], Entry<T>>,
+     bytes: usize,
+     limit: usize,
+     clock: u64,
+ }
+ 
+-impl Cache {
+-    /// Charged on top of the bytes, so that tiny entries cannot pile up either.
+-    const OVERHEAD: usize = 256;
++struct Entry<T> {
++    value: T,
++    cost: usize,
++    used: u64,
++}
++
++/// Charged on top of the bytes, so that tiny entries cannot pile up either.
++const CACHE_OVERHEAD: usize = 256;
+ 
++impl<T: Clone> Cache<T> {
+     fn new(limit: usize) -> Self {
+         Self {
+             entries: HashMap::new(),
+@@ -713,34 +1022,31 @@ impl Cache {
+         }
+     }
+ 
+-    fn cost(proof: &KProof) -> usize {
+-        proof.bytes().len().saturating_add(Self::OVERHEAD)
+-    }
+-
+-    fn get(&mut self, key: &[u8; 32]) -> Option<KProof> {
++    fn get(&mut self, key: &[u8; 32]) -> Option<T> {
+         self.clock += 1;
+-        let (proof, used) = self.entries.get_mut(key)?;
+-        *used = self.clock;
+-        Some(proof.clone())
++        let entry = self.entries.get_mut(key)?;
++        entry.used = self.clock;
++        Some(entry.value.clone())
+     }
+ 
+-    fn insert(&mut self, key: [u8; 32], proof: KProof) {
+-        let cost = Self::cost(&proof);
++    fn insert(&mut self, key: [u8; 32], value: T, bytes: usize) {
++        let cost = bytes.saturating_add(CACHE_OVERHEAD);
+         if cost > self.limit || self.entries.contains_key(&key) {
+             return;
+         }
+         while self.bytes.saturating_add(cost) > self.limit {
+-            let oldest = self.entries.iter().min_by_key(|(_, (_, used))| *used);
++            let oldest = self.entries.iter().min_by_key(|(_, entry)| entry.used);
+             let Some(oldest) = oldest.map(|(key, _)| *key) else {
+                 break;
+             };
+-            if let Some((gone, _)) = self.entries.remove(&oldest) {
+-                self.bytes -= Self::cost(&gone);
++            if let Some(gone) = self.entries.remove(&oldest) {
++                self.bytes -= gone.cost;
+             }
+         }
+         self.clock += 1;
+         self.bytes += cost;
+-        self.entries.insert(key, (proof, self.clock));
++        let used = self.clock;
++        self.entries.insert(key, Entry { value, cost, used });
+     }
+ }
+ 

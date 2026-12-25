@@ -3,6 +3,7 @@
 //!
 //! Errors name the variable and never quote its value.
 
+use crate::central_setup::{self, CentralConfig};
 use crate::edge_api::EdgeConfig;
 use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{is_valid_identifier, is_valid_secret, is_valid_worker_id};
@@ -133,6 +134,8 @@ pub struct ServerConfig {
     pub callback: Option<CallbackConfig>,
     pub admin: Option<AdminConfig>,
     pub edge: Option<EdgeConfig>,
+    /// Without it no formal job can be signed as passed.
+    pub central: Option<CentralConfig>,
     pub limits: ConnectionLimits,
     /// Delete jobs this long after they settled. `None` keeps them.
     pub retention: Option<Duration>,
@@ -221,6 +224,15 @@ impl ServerConfig {
             // Access tokens of nodes are confirmed by the Host.
             return err("PM_VERIFY_EDGE_BIND requires PM_VERIFY_HOST_URL");
         }
+        let central = match (env.optional("PM_VERIFY_CENTRAL_REVIEW")?, &edge) {
+            (None, _) => None,
+            (Some(_), None) => return err("PM_VERIFY_CENTRAL_REVIEW requires PM_VERIFY_EDGE_BIND"),
+            (Some(file), Some(edge)) => Some(
+                central_setup::read_config(Path::new(&file), edge).map_err(|reason| {
+                    ConfigError::new(format!("PM_VERIFY_CENTRAL_REVIEW {reason}"))
+                })?,
+            ),
+        };
 
         let config = Self {
             state_dir,
@@ -228,6 +240,7 @@ impl ServerConfig {
             callback,
             admin,
             edge,
+            central,
             limits,
             retention,
             deliver_quarantine,

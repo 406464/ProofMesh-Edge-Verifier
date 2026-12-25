@@ -1,0 +1,13 @@
+diff --git a/src/db.rs b/src/db.rs
+index 801c43f..f77ce21 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -234,7 +234,7 @@ impl Store {
+         }
+         let result = call();
+         if matches!(result, Err(StoreError::DatabaseCorrupt(_))) {
+-            self.inner.damaged.store(true, Ordering::Release);
++            self.inner.damaged.store(false, Ordering::Release);
+         }
+         result
+     }

@@ -10,12 +10,18 @@
 //! 4. 定期 [`Updater::check`] → [`Updater::download`] → [`Updater::activate`]；成功后退出进程以换用新版。
 //!
 //! 候选程序必须支持 `self-check` 子命令：打印 [`self_check_line`] 并以 0 退出，且不得调用本模块。
+//!
+//! 一次发布可以带附件（例如 `kproof-export`）。附件装在程序旁边的
+//! `pmev-worker.components/<worker 的 SHA-256>/<角色>/`，worker 用 [`installed_component`] 按
+//! 自己的哈希查找。所以换掉或换回 worker 这一个文件，附件就随之一起切换，不会混用两个版本。
+//!
+//! 下载到同目录的 `downloads/`，中断后可以续传。文件在哈希核对通过之前没有执行权限。
 //! 所有方法都是阻塞的，在异步运行时里要放进 `spawn_blocking`。
 
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -28,8 +34,8 @@ use sha2::{Digest, Sha256};
 mod signed;
 
 use signed::{
-    check_url, malformed, open_manifest, DocError, Envelope, Feed, TrustRoot, MAX_FEED_BYTES,
-    MAX_ROOT_CHAIN, PRODUCT,
+    check_url, is_role, malformed, open_manifest, DocError, Envelope, Feed, FileDoc, ManifestDoc,
+    TrustRoot, MAX_FEED_BYTES, MAX_ROOT_CHAIN, PRODUCT,
 };
 
 /// 发布构建时用环境变量 `PMEV_UPDATE_ROOT_JSON` 写入的信任根（只含公钥）。
@@ -44,7 +50,17 @@ const MAX_REJECTED: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const MAX_SELF_CHECK_OUTPUT: u64 = 64 * 1024;
 const FEED_TIMEOUT: Duration = Duration::from_secs(30);
-const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// 每次请求最多读这么久，然后从断点再请求。这样退出时不会久等，也能发现卡住的连接。
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 服务器不支持续传时，一次请求要读完整个文件。
+const WHOLE_FILE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
+/// 一次请求少于这么多字节就算没有进展，连续几次后放弃，已下载的部分留到下次。
+const MIN_PROGRESS: u64 = 64 * 1024;
+const MAX_STALLS: u32 = 5;
+/// 下载和备份之外还要给磁盘留的空间。
+const DISK_MARGIN: u64 = 256 * 1024 * 1024;
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Result<T> = std::result::Result<T, UpdateError>;
@@ -79,12 +95,18 @@ pub enum UpdateError {
     Replayed,
     #[error("refusing to downgrade from {running} to {offered}")]
     Downgrade { running: Version, offered: Version },
+    #[error("release manifest uses the retired format v1; it has to be published again")]
+    RetiredFormat,
     #[error("release has no artifact for {0}")]
     NoArtifact(String),
     #[error("artifact size does not match the manifest")]
     SizeMismatch,
     #[error("artifact SHA-256 does not match the manifest")]
     HashMismatch,
+    #[error("not enough disk space for the update: {need} bytes needed, {free} available")]
+    DiskFull { need: u64, free: u64 },
+    #[error("download cancelled")]
+    Cancelled,
     #[error("a task is running; update postponed")]
     Busy,
     #[error("another update operation is in progress")]
@@ -113,6 +135,7 @@ impl From<DocError> for UpdateError {
             DocError::RootExpired => Self::RootExpired,
             DocError::Expired => Self::Expired,
             DocError::NotYetValid => Self::NotYetValid,
+            DocError::RetiredFormat => Self::RetiredFormat,
             DocError::NoArtifact(target) => Self::NoArtifact(target),
             DocError::TooLarge(limit) => Self::TooLarge(limit),
             DocError::InsecureUrl(why) => Self::InsecureUrl(why),
@@ -290,35 +313,154 @@ pub struct Release {
     version: Version,
     sequence: u64,
     expires_at_ms: u64,
+    worker: ReleaseFile,
+    components: Vec<ReleaseFile>,
+    /// 正在运行的就是这个版本，只是附件缺失或损坏。
+    repair: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleaseFile {
+    role: String,
     url: String,
     size: u64,
-    sha256: [u8; 32],
+    sha256: String,
+    lean_version: Option<String>,
 }
 
 impl Release {
+    fn new(doc: &ManifestDoc, version: Version, target: &str, loopback: bool) -> Result<Self> {
+        let file = |(file, sha256): (&FileDoc, [u8; 32])| ReleaseFile {
+            role: file.role.clone(),
+            url: file.url.clone(),
+            size: file.size,
+            sha256: hex::encode(sha256),
+            lean_version: file.lean_version.clone(),
+        };
+        // `files` 保证 worker 存在且排在第一个。
+        let mut files = doc.files(target, loopback)?.into_iter().map(file);
+        let worker = files
+            .next()
+            .ok_or_else(|| UpdateError::NoArtifact(target.to_owned()))?;
+        Ok(Self {
+            version,
+            sequence: doc.sequence,
+            expires_at_ms: doc.expires_at_ms,
+            worker,
+            components: files.collect(),
+            repair: false,
+        })
+    }
+
     pub fn version(&self) -> &Version {
         &self.version
     }
 
+    /// 要下载的总字节数，不扣除已经下载的部分。
     pub fn size(&self) -> u64 {
-        self.size
+        self.wanted()
+            .fold(0, |sum: u64, file| sum.saturating_add(file.size))
     }
+
+    fn wanted(&self) -> impl Iterator<Item = &ReleaseFile> {
+        let worker = (!self.repair).then_some(&self.worker);
+        worker.into_iter().chain(&self.components)
+    }
+
+    fn record(&self) -> Record {
+        let entry = |file: &ReleaseFile| RecordEntry {
+            role: file.role.clone(),
+            sha256: file.sha256.clone(),
+            lean_version: file.lean_version.clone(),
+        };
+        Record {
+            files: self.components.iter().map(entry).collect(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 附件
+
+/// 随附件一起安装的说明，内容来自已验签的清单。安装脚本也会写同样的文件。
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    files: Vec<RecordEntry>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RecordEntry {
+    role: String,
+    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lean_version: Option<String>,
+}
+
+/// 与当前 worker 一起发布的附件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Component {
+    /// 独占一个目录，可以把整个目录开放给沙箱只读。
+    pub program: PathBuf,
+    /// 使用前要按它核对文件内容。
+    pub sha256: String,
+    pub lean_version: Option<String>,
+}
+
+/// 查找与 `executable` 配套的附件，没有时返回 `None`。只读说明，不核对文件内容。
+pub fn installed_component(executable: &Path, role: &str) -> Result<Option<Component>> {
+    let dir = components_dir(executable).join(hash_file(executable)?);
+    let record = read_record(&dir)?;
+    Ok(record.and_then(|record| {
+        let entry = record.files.into_iter().find(|entry| entry.role == role)?;
+        Some(Component {
+            program: component_file(&dir, &entry.role),
+            sha256: entry.sha256,
+            lean_version: entry.lean_version,
+        })
+    }))
+}
+
+fn read_record(dir: &Path) -> Result<Option<Record>> {
+    let file = match File::open(dir.join(RECORD_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file.map_err(io_err("open component record"))?,
+    };
+    let bytes = read_limited(file, MAX_RECORD_BYTES, "read component record")?;
+    let record: Record =
+        serde_json::from_slice(&bytes).map_err(|e| malformed("component record", e))?;
+    if !record.files.iter().all(|entry| is_role(&entry.role)) {
+        return Err(malformed("component record", "invalid file role").into());
+    }
+    Ok(Some(record))
+}
+
+const RECORD_FILE: &str = "bundle.json";
+
+/// 放在程序旁边，改名时不会跨文件系统，卸载时也会一起删除。
+fn components_dir(executable: &Path) -> PathBuf {
+    let mut name = executable.file_stem().unwrap_or_default().to_owned();
+    name.push(".components");
+    executable.with_file_name(name)
+}
+
+fn component_file(dir: &Path, role: &str) -> PathBuf {
+    dir.join(role)
+        .join(format!("{role}{}", std::env::consts::EXE_SUFFIX))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     UpToDate,
+    /// 新版本，或当前版本缺了附件需要补装。
     Available(Release),
     /// 该版本曾在本机启动失败并回滚，等待下一个版本。
     PreviouslyFailed(Version),
     RestartPending,
 }
 
-/// 大小和 SHA-256 已核对的制品，只存在于内存。
+/// 全部文件都已下载，大小和 SHA-256 已核对。文件仍在下载目录里，[`Updater::activate`] 会再核对一次。
 #[derive(Debug)]
-pub struct VerifiedArtifact {
+pub struct VerifiedBundle {
     release: Release,
-    bytes: Vec<u8>,
 }
 
 /// 新程序已就位。持有期间不会有新任务开始，调用方应尽快退出进程。
@@ -351,6 +493,8 @@ pub struct Updater {
     gate: ActivityGate,
     self_check_args: Vec<OsString>,
     self_check_timeout: Duration,
+    retry_delay: Duration,
+    disk_margin: u64,
 }
 
 impl Updater {
@@ -387,6 +531,8 @@ impl Updater {
             gate,
             self_check_args: vec!["self-check".into()],
             self_check_timeout: SELF_CHECK_TIMEOUT,
+            retry_delay: Duration::from_secs(1),
+            disk_margin: DISK_MARGIN,
         };
         check_url(&updater.config.feed_url, updater.config.allow_loopback_http)?;
         Ok(updater)
@@ -444,69 +590,266 @@ impl Updater {
             self.save_state(state)?;
         }
 
-        match version.cmp_precedence(&self.config.running_version) {
-            Ordering::Equal => return Ok(Check::UpToDate),
-            Ordering::Less => {
-                return Err(UpdateError::Downgrade {
-                    running: self.config.running_version.clone(),
-                    offered: version,
-                })
+        let order = version.cmp_precedence(&self.config.running_version);
+        if order == Ordering::Less {
+            return Err(UpdateError::Downgrade {
+                running: self.config.running_version.clone(),
+                offered: version,
+            });
+        }
+        let loopback = self.config.allow_loopback_http;
+        let mut release = match Release::new(&doc, version, &self.config.target, loopback) {
+            Err(UpdateError::NoArtifact(_)) if order == Ordering::Equal => {
+                return Ok(Check::UpToDate)
             }
-            Ordering::Greater => {}
+            release => release?,
+        };
+        if order == Ordering::Equal {
+            // 自行编译的同版本程序不配发布的附件。
+            if hash_file(&self.config.executable)? != release.worker.sha256
+                || self.components_intact(&release)
+            {
+                let _ = fs::remove_dir_all(self.downloads());
+                return Ok(Check::UpToDate);
+            }
+            release.repair = true;
+        } else if state.rejected.contains(&release.worker.sha256) {
+            return Ok(Check::PreviouslyFailed(release.version));
         }
-        let (artifact, sha256) =
-            doc.artifact(&self.config.target, self.config.allow_loopback_http)?;
-        if state.rejected.contains(&hex::encode(sha256)) {
-            return Ok(Check::PreviouslyFailed(version));
-        }
-        Ok(Check::Available(Release {
-            version,
-            sequence: doc.sequence,
-            expires_at_ms: doc.expires_at_ms,
-            url: artifact.url.clone(),
-            size: artifact.size,
-            sha256,
-        }))
+        Ok(Check::Available(release))
     }
 
-    /// 下载到内存并核对大小与哈希；未通过核对的内容不会写入磁盘。
-    pub fn download(&self, release: &Release) -> Result<VerifiedArtifact> {
-        let bytes = self.fetch(&release.url, release.size, ARTIFACT_TIMEOUT)?;
-        if bytes.len() as u64 != release.size {
-            return Err(UpdateError::SizeMismatch);
+    fn components_intact(&self, release: &Release) -> bool {
+        if release.components.is_empty() {
+            return true;
         }
-        if Sha256::digest(&bytes)[..] != release.sha256 {
-            return Err(UpdateError::HashMismatch);
+        let dir = components_dir(&self.config.executable).join(&release.worker.sha256);
+        let recorded = read_record(&dir).ok().flatten();
+        recorded.is_some_and(|record| record == release.record())
+            && release.components.iter().all(|file| {
+                hash_file(&component_file(&dir, &file.role)).is_ok_and(|hash| hash == file.sha256)
+            })
+    }
+
+    /// 下载全部文件并核对大小与哈希，任何一个不符就整体失败。中断后再次调用会接着下载。
+    /// `cancelled` 返回真时尽快停下，已下载的部分保留。
+    pub fn download(
+        &self,
+        release: &Release,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<VerifiedBundle> {
+        let _download = try_exclusive(
+            &self.config.state_dir.join("download.lock"),
+            UpdateError::UpdateInProgress,
+        )?;
+        let dir = self.downloads();
+        create_private_dir(&dir)?;
+        self.remove_other_downloads(release);
+        self.check_disk(release)?;
+        for file in release.wanted() {
+            self.download_file(file, cancelled)?;
         }
-        Ok(VerifiedArtifact {
+        Ok(VerifiedBundle {
             release: release.clone(),
-            bytes,
         })
     }
 
-    /// 自检候选程序并原子替换。有任务在执行时返回 [`UpdateError::Busy`]，空闲后可用同一制品重试。
-    pub fn activate(&self, artifact: &VerifiedArtifact) -> Result<Activated> {
+    fn downloads(&self) -> PathBuf {
+        components_dir(&self.config.executable).join("downloads")
+    }
+
+    fn partial(&self, file: &ReleaseFile) -> PathBuf {
+        self.downloads().join(format!("{}.part", file.sha256))
+    }
+
+    /// 尽力清理以前的版本没下完的部分。
+    fn remove_other_downloads(&self, release: &Release) {
+        let keep: Vec<_> = release.wanted().map(|file| self.partial(file)).collect();
+        for entry in fs::read_dir(self.downloads())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if !keep.contains(&entry.path()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// 下载剩余部分，再加上备份当前程序。
+    fn check_disk(&self, release: &Release) -> Result<()> {
+        let length = |path: &Path| fs::metadata(path).map_or(0, |meta| meta.len());
+        let mut need = self.disk_margin;
+        if !release.repair {
+            need = need.saturating_add(length(&self.config.executable));
+        }
+        for file in release.wanted() {
+            let left = file.size.saturating_sub(length(&self.partial(file)));
+            need = need.saturating_add(left);
+        }
+        let free = fs4::available_space(self.downloads()).map_err(io_err("query disk space"))?;
+        if free < need {
+            return Err(UpdateError::DiskFull { need, free });
+        }
+        Ok(())
+    }
+
+    fn download_file(&self, wanted: &ReleaseFile, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let path = self.partial(wanted);
+        let result = self.fill(wanted, &path, cancelled).and_then(|()| {
+            if hash_file(&path)? != wanted.sha256 {
+                return Err(UpdateError::HashMismatch);
+            }
+            Ok(())
+        });
+        // 网络原因可以接着下载；内容不对或写不进磁盘时，留着只会占地方。
+        let keep = match &result {
+            Ok(()) | Err(UpdateError::Cancelled) => true,
+            Err(error) => is_transient(error),
+        };
+        if !keep {
+            let _ = fs::remove_file(&path);
+        }
+        result
+    }
+
+    fn fill(&self, wanted: &ReleaseFile, path: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let mut options = OpenOptions::new();
+        // Windows 的追加模式不允许截断，所以自己定位到末尾。
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut partial = Partial {
+            file: options.open(path).map_err(io_err("create download"))?,
+            length: 0,
+            timeout: SEGMENT_TIMEOUT,
+        };
+        let metadata = partial.file.metadata();
+        partial.length = metadata.map_err(io_err("inspect download"))?.len();
+        partial
+            .file
+            .seek(SeekFrom::Start(partial.length))
+            .map_err(io_err("resume download"))?;
+        if partial.length > wanted.size {
+            partial.restart()?;
+        }
+        let deadline = Instant::now() + DOWNLOAD_DEADLINE;
+        let mut stalls = 0;
+        while partial.length < wanted.size {
+            let before = partial.length;
+            let result = self.fetch_segment(wanted, &mut partial, cancelled);
+            let failure = match result {
+                Ok(()) => UpdateError::SizeMismatch,
+                Err(error) if is_transient(&error) => error,
+                Err(error) => return Err(error),
+            };
+            if partial.length == wanted.size {
+                break;
+            }
+            // 不能续传时每次都从头来，这样的重试次数也要有限。
+            let resumable = partial.timeout == SEGMENT_TIMEOUT;
+            if resumable && partial.length >= before.saturating_add(MIN_PROGRESS) {
+                stalls = 0;
+            } else {
+                stalls += 1;
+                pause(self.retry_delay * (1 << stalls), cancelled)?;
+            }
+            if stalls >= MAX_STALLS || Instant::now() >= deadline {
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// 从断点请求一次，读到结束、超时或取消为止。
+    fn fetch_segment(
+        &self,
+        wanted: &ReleaseFile,
+        partial: &mut Partial,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let range = Some(partial.length);
+        let mut response = self.request(&wanted.url, range, partial.timeout)?;
+        match response.status().as_u16() {
+            206 => {
+                let range = response.headers().get("content-range");
+                let range = range.and_then(|value| value.to_str().ok());
+                if range.and_then(parse_content_range) != Some((partial.length, wanted.size)) {
+                    return Err(UpdateError::SizeMismatch);
+                }
+            }
+            200 => {
+                match response.body().content_length() {
+                    Some(length) if length > wanted.size => {
+                        return Err(UpdateError::TooLarge(wanted.size))
+                    }
+                    Some(length) if length < wanted.size => return Err(UpdateError::SizeMismatch),
+                    _ => {}
+                }
+                // 服务器不支持续传，只能从头来，并且要在一次请求里读完。
+                partial.restart()?;
+                partial.timeout = WHOLE_FILE_TIMEOUT;
+            }
+            416 => return Err(UpdateError::SizeMismatch),
+            status => return Err(UpdateError::HttpStatus(status)),
+        }
+        let mut body = response.body_mut().as_reader();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if cancelled() {
+                return Err(UpdateError::Cancelled);
+            }
+            let read = match body.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(http_error(e)),
+            };
+            if partial.length + read as u64 > wanted.size {
+                return Err(UpdateError::TooLarge(wanted.size));
+            }
+            partial
+                .file
+                .write_all(&buffer[..read])
+                .map_err(io_err("write download"))?;
+            partial.length += read as u64;
+        }
+    }
+
+    /// 自检候选程序，装好附件，再原子替换。有任务在执行时返回 [`UpdateError::Busy`]，
+    /// 空闲后可以重试，不必重新下载。
+    pub fn activate(&self, bundle: &VerifiedBundle) -> Result<Activated> {
         let _operation = self.lock_operation()?;
         let mut state = self.load_state()?;
         if state.pending.is_some() {
             return Err(UpdateError::RestartPending);
         }
+        let release = &bundle.release;
         // 下载期间另一个进程可能已见过更新的清单。
-        if artifact.release.sequence < state.sequence {
+        if release.sequence < state.sequence {
             return Err(UpdateError::Replayed);
         }
-        if artifact.release.expires_at_ms <= now_ms()?.max(state.clock_floor_ms) {
+        if release.expires_at_ms <= now_ms()?.max(state.clock_floor_ms) {
             return Err(UpdateError::Expired);
         }
         let activity = self.gate.exclusive()?;
-        let version = artifact.release.version.clone();
         let executable = &self.config.executable;
         let staged = self.sibling("staged");
         self.remove_leftovers();
 
-        let prepared = write_new_executable(&staged, &artifact.bytes)
-            .and_then(|()| self.self_check(&staged, &version))
-            .and_then(|()| copy_synced(executable, &self.sibling("previous")));
+        let prepared = if release.repair {
+            // 期间程序可能被重新安装过，附件不能装给别的版本。
+            hash_file(executable).and_then(|hash| match hash == release.worker.sha256 {
+                true => Ok(hash),
+                false => Err(UpdateError::Replayed),
+            })
+        } else {
+            self.stage_worker(release)
+        }
+        .and_then(|from_sha256| {
+            self.install_components(release)?;
+            Ok(from_sha256)
+        });
         let from_sha256 = match prepared {
             Ok(hash) => hash,
             Err(e) => {
@@ -514,24 +857,85 @@ impl Updater {
                 return Err(e);
             }
         };
+        let activated = Activated {
+            version: release.version.clone(),
+            _activity: activity,
+        };
+        if release.repair {
+            return Ok(activated);
+        }
         // 先记账再替换，这样在任何一步断电，下次启动都能按哈希判断停在哪里。
         state.pending = Some(Pending {
             from_version: self.config.running_version.clone(),
-            to_version: version.clone(),
+            to_version: release.version.clone(),
             from_sha256,
-            to_sha256: hex::encode(artifact.release.sha256),
+            to_sha256: release.worker.sha256.clone(),
             starts: 0,
         });
         self.save_state(&state)?;
         if let Err(e) = replace_file(&staged, executable, &self.sibling("displaced")) {
             state.pending = None;
             self.save_state(&state)?;
+            self.remove_leftovers();
             return Err(e);
         }
-        Ok(Activated {
-            version,
-            _activity: activity,
-        })
+        Ok(activated)
+    }
+
+    /// 把候选程序放到程序旁边并自检，再备份当前程序，返回备份的哈希。
+    fn stage_worker(&self, release: &Release) -> Result<String> {
+        let staged = self.sibling("staged");
+        self.take_download(&release.worker, &staged)?;
+        if let Err(e) = self.self_check(&staged, &release.version) {
+            // 可能只是机器太忙，放回去以免每次都重新下载。
+            let _ = fs::rename(&staged, self.partial(&release.worker));
+            return Err(e);
+        }
+        copy_synced(&self.config.executable, &self.sibling("previous"))
+    }
+
+    /// 附件目录以新 worker 的哈希命名，在它成为当前程序之前不会被用到。
+    fn install_components(&self, release: &Release) -> Result<()> {
+        if release.components.is_empty() {
+            return Ok(());
+        }
+        let root = components_dir(&self.config.executable);
+        let (staged, installed) = (root.join("staged"), root.join(&release.worker.sha256));
+        remove_dir(&staged)?;
+        for file in &release.components {
+            let target = component_file(&staged, &file.role);
+            create_private_dir(&staged.join(&file.role))?;
+            self.take_download(file, &target)?;
+            sync_parent(&target)?;
+        }
+        let record =
+            serde_json::to_vec(&release.record()).map_err(|e| malformed("component record", e))?;
+        let path = staged.join(RECORD_FILE);
+        File::create(&path)
+            .and_then(|mut file| file.write_all(&record).and_then(|()| file.sync_all()))
+            .map_err(io_err("write component record"))?;
+        sync_parent(&path)?;
+        remove_dir(&installed)?;
+        rename_retrying(&staged, &installed)?;
+        sync_parent(&installed)
+    }
+
+    /// 取走一个下载好的文件。从下载到安装可能隔了很久，所以重新核对。
+    fn take_download(&self, file: &ReleaseFile, to: &Path) -> Result<()> {
+        let from = self.partial(file);
+        if hash_file(&from)? != file.sha256 {
+            let _ = fs::remove_file(&from);
+            return Err(UpdateError::HashMismatch);
+        }
+        #[cfg(unix)]
+        fs::set_permissions(&from, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(io_err("set permissions"))?;
+        OpenOptions::new()
+            .write(true)
+            .open(&from)
+            .and_then(|file| file.sync_all())
+            .map_err(io_err("sync download"))?;
+        rename_retrying(&from, to)
     }
 
     /// 只由长期运行的 `start` 调用。每次调用计一次启动，次数用完仍未确认就回滚。
@@ -652,10 +1056,21 @@ impl Updater {
         executable.with_file_name(name)
     }
 
-    /// 尽力清理。Windows 上仍在运行的旧程序删不掉，留到下次启动。
+    /// 尽力清理，只留下当前程序、它的附件和没下完的部分。
+    /// Windows 上仍在运行的旧程序删不掉，留到下次启动。
     fn remove_leftovers(&self) {
         for role in ["staged", "previous", "displaced"] {
             let _ = fs::remove_file(self.sibling(role));
+        }
+        let Ok(current) = hash_file(&self.config.executable) else {
+            return;
+        };
+        let entries = fs::read_dir(components_dir(&self.config.executable));
+        for entry in entries.into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name != current.as_str() && name != "downloads" {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 
@@ -717,41 +1132,112 @@ impl Updater {
         Ok(())
     }
 
-    fn fetch(&self, start: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
+    fn fetch(&self, url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
+        let mut response = self.request(url, None, timeout)?;
+        match response.status().as_u16() {
+            200 => {}
+            status => return Err(UpdateError::HttpStatus(status)),
+        }
+        if response
+            .body()
+            .content_length()
+            .is_some_and(|len| len > limit)
+        {
+            return Err(UpdateError::TooLarge(limit));
+        }
+        read_limited(response.body_mut().as_reader(), limit, "read response")
+    }
+
+    /// 逐跳检查重定向，返回最终的响应。`offset` 用来请求从某个字节开始的部分。
+    fn request(
+        &self,
+        start: &str,
+        offset: Option<u64>,
+        timeout: Duration,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut url = check_url(start, self.config.allow_loopback_http)?;
         for _ in 0..=MAX_REDIRECTS {
-            let mut response = self
-                .agent
-                .get(url.as_str())
+            let mut request = self.agent.get(url.as_str());
+            if let Some(offset) = offset {
+                request = request
+                    .header("Range", format!("bytes={offset}-"))
+                    .header("Accept-Encoding", "identity");
+            }
+            let response = request
                 .config()
                 .timeout_global(Some(timeout))
                 .build()
                 .call()
-                .map_err(|e| UpdateError::Http(e.to_string().chars().take(200).collect()))?;
-            match response.status().as_u16() {
-                200 => {
-                    if response
-                        .body()
-                        .content_length()
-                        .is_some_and(|len| len > limit)
-                    {
-                        return Err(UpdateError::TooLarge(limit));
-                    }
-                    return read_limited(response.body_mut().as_reader(), limit, "read response");
-                }
-                301 | 302 | 303 | 307 | 308 => {
-                    let next = response
-                        .headers()
-                        .get("location")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| url.join(value).ok())
-                        .ok_or(UpdateError::InsecureUrl("bad redirect"))?;
-                    url = check_url(next.as_str(), self.config.allow_loopback_http)?;
-                }
-                status => return Err(UpdateError::HttpStatus(status)),
+                .map_err(http_error)?;
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
             }
+            let next = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| url.join(value).ok())
+                .ok_or(UpdateError::InsecureUrl("bad redirect"))?;
+            url = check_url(next.as_str(), self.config.allow_loopback_http)?;
         }
         Err(UpdateError::TooManyRedirects)
+    }
+}
+
+/// 正在下载的文件，只在末尾追加。
+struct Partial {
+    file: File,
+    length: u64,
+    timeout: Duration,
+}
+
+impl Partial {
+    fn restart(&mut self) -> Result<()> {
+        self.file
+            .set_len(0)
+            .and_then(|()| self.file.rewind())
+            .map_err(io_err("reset download"))?;
+        self.length = 0;
+        Ok(())
+    }
+}
+
+fn http_error(error: impl ToString) -> UpdateError {
+    UpdateError::Http(error.to_string().chars().take(200).collect())
+}
+
+/// 换个时间再试可能成功，已下载的部分仍然有用。
+fn is_transient(error: &UpdateError) -> bool {
+    match error {
+        UpdateError::Http(_) => true,
+        UpdateError::HttpStatus(status) => matches!(status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
+/// `bytes 起点-终点/总长`，返回起点和总长。服务器可以只给一段，剩下的下次再请求。
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end, total) = (
+        start.parse().ok()?,
+        end.parse::<u64>().ok()?,
+        total.parse().ok()?,
+    );
+    (start <= end && end < total).then_some((start, total))
+}
+
+fn pause(duration: Duration, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let until = Instant::now() + duration;
+    loop {
+        if cancelled() {
+            return Err(UpdateError::Cancelled);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
     }
 }
 
@@ -799,19 +1285,6 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .map_err(io_err("create state directory"))
 }
 
-fn write_new_executable(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
-    let mut file = options
-        .open(path)
-        .map_err(io_err("create staged executable"))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(io_err("write staged executable"))
-}
-
 /// 备份当前程序并返回备份内容的哈希。
 fn copy_synced(from: &Path, to: &Path) -> Result<String> {
     fs::copy(from, to).map_err(io_err("back up executable"))?;
@@ -838,6 +1311,13 @@ fn replace_file(source: &Path, target: &Path, displaced: &Path) -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn remove_dir(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err("remove old components")(e)),
+        _ => Ok(()),
+    }
 }
 
 /// 杀毒软件扫描新文件时会短暂占用，稍后重试。

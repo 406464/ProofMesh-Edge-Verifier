@@ -11,11 +11,18 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 pub const PRODUCT: &str = "pmev-worker";
-pub const MAX_ARTIFACT_BYTES: u64 = 128 * 1024 * 1024;
+/// worker 程序本身的角色名，每个目标必须恰好有一个。
+pub const WORKER_ROLE: &str = "worker";
+pub const MAX_WORKER_BYTES: u64 = 128 * 1024 * 1024;
+/// 附件（例如 `kproof-export`，约 120 MB）的上限。
+pub const MAX_COMPONENT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_FILES: usize = 8;
 pub const ROOT_SCHEMA: &str = "pmev-update-root-v1";
-pub const MANIFEST_SCHEMA: &str = "pmev-update-manifest-v1";
+pub const MANIFEST_SCHEMA: &str = "pmev-update-manifest-v2";
+/// 每个目标只有一个文件的旧格式。它从未用于发布，读到时明确拒绝。
+const OLD_MANIFEST_SCHEMA: &str = "pmev-update-manifest-v1";
 pub const ROOT_DOMAIN: &[u8] = b"pmev-update-root-v1\n";
-pub const MANIFEST_DOMAIN: &[u8] = b"pmev-update-manifest-v1\n";
+pub const MANIFEST_DOMAIN: &[u8] = b"pmev-update-manifest-v2\n";
 pub const MAX_FEED_BYTES: u64 = 512 * 1024;
 pub const MAX_ROOT_CHAIN: usize = 32;
 pub const MAX_VALIDITY_MS: u64 = 90 * 24 * 60 * 60 * 1000;
@@ -41,6 +48,8 @@ pub enum DocError {
     Expired,
     #[error("release manifest is dated in the future; check the system clock")]
     NotYetValid,
+    #[error("release manifest uses the retired format v1; it has to be published again")]
+    RetiredFormat,
     #[error("release has no artifact for {0}")]
     NoArtifact(String),
     #[error("response exceeds {0} bytes")]
@@ -99,9 +108,20 @@ pub struct ManifestDoc {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactDoc {
     pub target: String,
+    /// 一起安装、一起回滚的文件：一个 worker 和任意个附件。
+    pub files: Vec<FileDoc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDoc {
+    /// worker 按角色找附件。不认识的角色也会照样安装，由新版 worker 自己使用。
+    pub role: String,
     pub url: String,
     pub size: u64,
     pub sha256: String,
+    /// 附件只适用于某个 Lean 版本时填写，例如 `4.36.0`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +243,10 @@ pub fn open_manifest(
     if root.expires_at_ms <= now {
         return Err(DocError::RootExpired);
     }
+    // 旧格式的签名域不同，验签必然失败。这里只用未验签的字段给出确切的原因。
+    if schema_of(&envelope.payload).as_deref() == Some(OLD_MANIFEST_SCHEMA) {
+        return Err(DocError::RetiredFormat);
+    }
     root.release.verify("manifest", MANIFEST_DOMAIN, envelope)?;
     let doc: ManifestDoc =
         serde_json::from_str(&envelope.payload).map_err(|e| malformed("manifest", e))?;
@@ -245,13 +269,22 @@ pub fn open_manifest(
     Ok((doc, version))
 }
 
+pub fn schema_of(payload: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Tag {
+        schema: String,
+    }
+    let tag: Tag = serde_json::from_str(payload).ok()?;
+    Some(tag.schema)
+}
+
 impl ManifestDoc {
-    /// 某个平台的制品及其哈希。
-    pub fn artifact(
+    /// 某个平台的全部文件及其哈希，worker 排在第一个。
+    pub fn files(
         &self,
         target: &str,
         allow_loopback_http: bool,
-    ) -> Result<(&ArtifactDoc, [u8; 32])> {
+    ) -> Result<Vec<(&FileDoc, [u8; 32])>> {
         let mut matching = self.artifacts.iter().filter(|a| a.target == target);
         let artifact = matching
             .next()
@@ -259,17 +292,68 @@ impl ManifestDoc {
         if matching.next().is_some() {
             return Err(malformed("manifest", "duplicate artifact target"));
         }
-        if artifact.size == 0 {
-            return Err(malformed("manifest", "empty artifact"));
+        if artifact.files.len() > MAX_FILES {
+            return Err(malformed("manifest", "too many files"));
         }
-        if artifact.size > MAX_ARTIFACT_BYTES {
-            return Err(DocError::TooLarge(MAX_ARTIFACT_BYTES));
+        let mut roles = BTreeSet::new();
+        let mut hashes = BTreeSet::new();
+        let mut files = Vec::with_capacity(artifact.files.len());
+        for file in &artifact.files {
+            let sha256 = file.check(allow_loopback_http)?;
+            // 下载时以哈希命名，内容相同的两个文件会互相覆盖。
+            if !roles.insert(&file.role) || !hashes.insert(sha256) {
+                return Err(malformed("manifest", "duplicate file"));
+            }
+            files.push((file, sha256));
         }
-        let sha256 = decode_hex::<32>(&artifact.sha256)
-            .ok_or_else(|| malformed("manifest", "artifact hash is not hex"))?;
-        check_url(&artifact.url, allow_loopback_http)?;
-        Ok((artifact, sha256))
+        if !roles.iter().any(|role| *role == WORKER_ROLE) {
+            return Err(malformed("manifest", "no worker program"));
+        }
+        files.sort_by_key(|(file, _)| file.role != WORKER_ROLE);
+        Ok(files)
     }
+}
+
+impl FileDoc {
+    fn check(&self, allow_loopback_http: bool) -> Result<[u8; 32]> {
+        if !is_role(&self.role) {
+            return Err(malformed("manifest", "invalid file role"));
+        }
+        if !self.lean_version.as_deref().is_none_or(is_lean_version) {
+            return Err(malformed("manifest", "invalid Lean version"));
+        }
+        if self.size == 0 {
+            return Err(malformed("manifest", "empty file"));
+        }
+        let limit = if self.role == WORKER_ROLE {
+            MAX_WORKER_BYTES
+        } else {
+            MAX_COMPONENT_BYTES
+        };
+        if self.size > limit {
+            return Err(DocError::TooLarge(limit));
+        }
+        let sha256 = decode_hex::<32>(&self.sha256)
+            .ok_or_else(|| malformed("manifest", "file hash is not hex"))?;
+        check_url(&self.url, allow_loopback_http)?;
+        Ok(sha256)
+    }
+}
+
+/// 角色名会用作目录名和文件名。
+pub fn is_role(role: &str) -> bool {
+    let edge = |byte: Option<&u8>| byte.is_some_and(|byte| *byte != b'-');
+    let bytes = role.as_bytes();
+    bytes.len() <= 32
+        && edge(bytes.first())
+        && edge(bytes.last())
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+pub fn is_lean_version(version: &str) -> bool {
+    version.len() <= 64 && Version::parse(version).is_ok()
 }
 
 /// 只允许 HTTPS；测试可放行回环地址上的 HTTP。

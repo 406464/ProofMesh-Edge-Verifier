@@ -204,7 +204,12 @@ impl Upload {
         specs: Vec<PartSpec>,
         dir: &Path,
     ) -> Result<Vec<StoredPart>, UploadError> {
-        let result = self.receive_parts(specs, dir).await;
+        // More than announced is not what was announced, whichever check sees it first.
+        // `TooLarge` is for announcements beyond a limit; nodes report that as a fault.
+        let result = match self.receive_parts(specs, dir).await {
+            Err(UploadError::TooLarge) => Err(UploadError::Invalid),
+            result => result,
+        };
         if result.is_err() {
             self.discard().await;
         }
@@ -654,11 +659,8 @@ mod tests {
 
         let form = form(&[(PART_META, b""), (PART_KPROOF, &big)]);
         let small = spec(b"abc", b"abc", BlobEncoding::Identity);
-        let error = run(form, vec![small], dir.path()).await.err().unwrap();
-        assert!(matches!(
-            error,
-            UploadError::Invalid | UploadError::TooLarge
-        ));
+        let error = run(form, vec![small], dir.path()).await.err();
+        assert_eq!(error, Some(UploadError::Invalid));
         assert_eq!(files(dir.path()), 0);
     }
 

@@ -133,18 +133,29 @@ fn a_useless_central_file_confirms_nothing() {
     assert!(unconfirmed(CENTER, &other));
 }
 
-/// The lock leaves the type of a target to the kernels, so this checks its output with both:
-/// PMEV_TOOLCHAIN=<lean> PMEV_SIEVE=<exe> PMEV_REPLAY=<exe> \
-///     cargo test -p pmev-arbiter --lib statement_lock -- --ignored
+/// The lock leaves the type of a target to the kernels, so this checks its output with both.
 #[test]
 #[ignore = "needs Lean 4.36.0, the pinned sieve and the replay tool"]
 fn both_kernels_decide_whether_a_target_has_its_expected_type() {
+    let good = frozen().lock(GOOD).unwrap();
+    let other = frozen().lock(OTHER_TYPE).unwrap();
+    for answer in ask_kernels(&[("good", &good), ("other_type", &other)]) {
+        assert!(answer[0].contains("accepted"), "{answer:?}");
+        assert!(!answer[1].contains("accepted"), "{answer:?}");
+        assert!(answer[1].contains("proofMeshWitness.w0"), "{answer:?}");
+    }
+}
+
+/// The answers of the official kernel and of sieve, each in the order of `files`:
+/// PMEV_TOOLCHAIN=<lean> PMEV_SIEVE=<exe> PMEV_REPLAY=<exe> \
+///     cargo test -p pmev-arbiter --lib both_kernels_decide -- --ignored
+/// `tools/kproof-export/README.md` says where these programs come from.
+pub(crate) fn ask_kernels(files: &[(&str, &LockedProof)]) -> [Vec<String>; 2] {
     let variable = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     let base = format!("{}/lib/lean", variable("PMEV_TOOLCHAIN"));
     let dir = tempfile::tempdir().unwrap();
     let mut requests = String::new();
-    for (name, edge) in [("good", GOOD), ("other_type", OTHER_TYPE)] {
-        let locked = frozen().lock(edge).unwrap();
+    for (name, locked) in files {
         let path = dir.path().join(format!("{name}.kproof"));
         std::fs::write(&path, &locked.kernel_bytes).unwrap();
         let request = serde_json::json!({ "id": name, "kproof": path, "roots": locked.roots });
@@ -163,7 +174,7 @@ fn both_kernels_decide_whether_a_target_has_its_expected_type() {
         ])
         .arg("--kproof-root")
         .arg(dir.path());
-    for mut kernel in [replay, sieve] {
+    [replay, sieve].map(|mut kernel| {
         let mut child = kernel
             .env("LEAN_ABORT_ON_PANIC", "1")
             .env("LEAN_SYSROOT", variable("PMEV_TOOLCHAIN"))
@@ -181,16 +192,11 @@ fn both_kernels_decide_whether_a_target_has_its_expected_type() {
         let output = child.wait_with_output().unwrap();
         let output = String::from_utf8(output.stdout).unwrap();
         println!("{output}");
-        let answer = |name: &str| {
+        let answer = |(name, _): &(&str, &LockedProof)| {
             let id = format!("\"id\":\"{name}\"");
-            output
-                .lines()
-                .find(|line| line.contains(&id))
-                .unwrap()
-                .to_owned()
+            let line = output.lines().find(|line| line.contains(&id));
+            line.unwrap().to_owned()
         };
-        assert!(answer("good").contains("accepted"));
-        let other = answer("other_type");
-        assert!(!other.contains("accepted") && other.contains("proofMeshWitness.w0"));
-    }
+        files.iter().map(answer).collect()
+    })
 }

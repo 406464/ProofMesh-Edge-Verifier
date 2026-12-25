@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index ba4aae3..b1e6734 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2652,7 +2652,7 @@ impl Store {
+             let others: bool = conn
+                 .prepare_cached(
+                     "SELECT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1 AND disputed
+-                        AND member_id <> ?2 COLLATE NOCASE)",
++                        AND lease_id <> ?2)",
+                 )?
+                 .query_row(params![held.job_id, held.member_id], |r| r.get(0))?;
+             if others {

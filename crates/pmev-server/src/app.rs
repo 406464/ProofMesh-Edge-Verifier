@@ -4,6 +4,8 @@
 
 use crate::admin_metrics::{self, AdminState};
 use crate::callback::{run_outbox, QuarantineClient};
+use crate::central_review::{CentralReview, CentralReviewSetup};
+use crate::central_setup::{self, CentralSetup};
 use crate::config::{ConfigError, ConnectionLimits, LaneConfig, ServerConfig};
 use crate::edge_api::{self, EdgeHooks, EdgeSetup, EdgeSetupError};
 use crate::http_util::{serve, stopped, BlockingGate};
@@ -139,8 +141,7 @@ pub async fn start(
         job_limit_ms: u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX),
         ..StoreOptions::default()
     };
-    let store =
-        Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
+    let store = Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
     let metrics = Arc::new(Metrics::default());
     let wake = Arc::new(Notify::new());
     let gates = StoreGates::default();
@@ -189,6 +190,14 @@ pub async fn start(
     }
 
     if let (Some(edge), Some(callback)) = (&config.edge, &config.callback) {
+        let central = CentralReview::new(CentralReviewSetup {
+            store: store.clone(),
+            state_dir: &config.state_dir,
+            lanes: &config.lanes,
+            metrics: metrics.clone(),
+            wake: wake.clone(),
+        })
+        .map_err(|error| StartError::Signer("of the central review".into(), error))?;
         let service = edge_api::build(EdgeSetup {
             config: edge.clone(),
             state_dir: &config.state_dir,
@@ -197,8 +206,10 @@ pub async fn start(
             store: store.clone(),
             metrics: metrics.clone(),
             wake: wake.clone(),
-            // The central review and the canary scheduler are attached here.
-            hooks: EdgeHooks::default(),
+            hooks: EdgeHooks {
+                review: Some(central.clone()),
+                ..EdgeHooks::default()
+            },
             shutdown: shutdown.clone(),
         })
         .map_err(StartError::Edge)?;
@@ -207,6 +218,24 @@ pub async fn start(
         service.recover.await;
         for task in service.tasks {
             server.tasks.spawn(task);
+        }
+        server.tasks.spawn(central.clone().run(shutdown.clone()));
+        match &config.central {
+            Some(environments) => {
+                let setup = CentralSetup {
+                    config: environments.clone(),
+                    edge: edge.clone(),
+                    state_dir: config.state_dir.clone(),
+                    metrics: metrics.clone(),
+                    central,
+                };
+                server
+                    .tasks
+                    .spawn(central_setup::run(setup, shutdown.clone()));
+            }
+            None => tracing::error!(
+                "PM_VERIFY_CENTRAL_REVIEW is not set; delivered proofs wait and nothing is signed as passed"
+            ),
         }
         server
             .listen("edge", edge.bind, service.router, edge.connection_limits())

@@ -56,8 +56,19 @@ fn second_root(signers: &[u8]) -> Envelope {
 
 fn artifact(target: &str, extra: &str) -> ArtifactDoc {
     let root = embedded().payload;
-    let bytes = [b"\x7fELF", root.as_bytes(), extra.as_bytes()].concat();
+    let bytes = [ELF, root.as_bytes(), extra.as_bytes()].concat();
     describe(target, &bytes, URL, &[root]).unwrap()
+}
+
+const ELF: &[u8] = b"\x7fELF";
+
+fn with_export(mut artifact: ArtifactDoc, extra: &str) -> Vec<ArtifactDoc> {
+    let target = artifact.target.clone();
+    let bytes = [ELF, extra.as_bytes()].concat();
+    let artifacts = std::slice::from_mut(&mut artifact);
+    let url = "https://example.org/export";
+    add_component(artifacts, &target, "kproof-export", "4.36.0", &bytes, url).unwrap();
+    vec![artifact]
 }
 
 fn first_feed() -> Feed {
@@ -183,8 +194,48 @@ fn a_manifest_that_workers_would_refuse_is_never_drafted() {
         "未知目标",
     );
     let mut plain = good();
-    plain[0].url = "http://127.0.0.1/x".into();
+    plain[0].files[0].url = "http://127.0.0.1/x".into();
     refused(draft("0.3.0", plain, NOW, 30), "HTTPS");
+}
+
+#[test]
+fn components_are_signed_and_kept_with_their_worker() {
+    let history = || extend(embedded(), None, vec![]).unwrap();
+    let first = with_export(artifact(LINUX, "a"), "one");
+    let draft = draft_manifest(&history(), "0.2.0", first, NOW, 30).unwrap();
+    let text = summary(&draft).unwrap();
+    assert!(text.contains("kproof-export（Lean 4.36.0）"), "{text}");
+    let feed = assemble(history(), signed(draft, &[10]), NOW).unwrap();
+    let next = |version: &str, artifacts| {
+        let history = extend(embedded(), Some(feed.clone()), vec![]).unwrap();
+        draft_manifest(&history, version, artifacts, NOW, 30)
+    };
+    // 同一版本不能只换附件，后续版本不能丢掉附件。
+    let changed = || with_export(artifact(LINUX, "a"), "two");
+    refused(next("0.2.0", changed()), "已发布");
+    refused(next("0.3.0", vec![artifact(LINUX, "b")]), "缺少");
+    next("0.2.0", with_export(artifact(LINUX, "a"), "one")).unwrap();
+    next("0.3.0", changed()).unwrap();
+}
+
+#[test]
+fn unusable_components_are_refused() {
+    let add = |target: &str, role: &str, bytes: &[u8]| {
+        let mut artifacts = [artifact(LINUX, "a")];
+        add_component(&mut artifacts, target, role, "4.36.0", bytes, URL)
+    };
+    refused(add(LINUX, "kproof-exprot", ELF), "未知附件");
+    refused(
+        add("x86_64-pc-windows-msvc", "kproof-export", b"MZ"),
+        "--artifact",
+    );
+    refused(add(LINUX, "kproof-export", b"MZ"), "平台");
+    let twice = with_export(with_export(artifact(LINUX, "a"), "1").remove(0), "2");
+    let history = extend(embedded(), None, vec![]).unwrap();
+    refused(
+        draft_manifest(&history, "0.2.0", twice, NOW, 30),
+        "duplicate",
+    );
 }
 
 #[test]
@@ -206,7 +257,7 @@ fn an_altered_feed_is_refused() {
 fn programs_without_the_trust_root_are_refused() {
     let roots = [embedded().payload];
     refused(
-        describe(LINUX, b"no root here", URL, &roots),
+        describe(LINUX, b"\x7fELF no root here", URL, &roots),
         "PMEV_UPDATE_ROOT_JSON",
     );
     refused(describe(LINUX, b"", URL, &roots), "PMEV_UPDATE_ROOT_JSON");
@@ -222,9 +273,19 @@ fn installer_is_filled_from_the_manifest() {
     .replace('\r', "");
     let mut manifest = check(&embedded(), &first_feed(), NOW).unwrap().manifest;
     let gnu = artifact("x86_64-unknown-linux-gnu", "gnu");
+    manifest.artifacts = with_export(manifest.artifacts.remove(0), "export");
     manifest.artifacts.insert(0, gnu);
     let text = installer(&template, &manifest).unwrap();
-    let hash = &manifest.artifacts[1].sha256;
+    let files = &manifest.artifacts[1].files;
+    let hash = &files[0].sha256;
+    let line = format!(
+        "\nRELEASE_COMPONENTS_X86_64=\"kproof-export,4.36.0,{},https://example.org/export\"\n",
+        files[1].sha256
+    );
+    assert!(text.contains(&line), "{text}");
+    let bytes = files[0].size + files[1].size;
+    assert!(text.contains(&format!("\nRELEASE_BYTES_X86_64=\"{bytes}\"\n")));
+    assert!(text.contains("\nRELEASE_COMPONENTS_AARCH64=\"\"\n"));
     assert!(text.contains(&format!("\nRELEASE_SHA256_X86_64=\"{hash}\"\n")));
     assert!(text.contains("\nRELEASE_VERSION=\"0.2.0\"\n"));
     assert!(text.contains(&format!("\nRELEASE_URL_X86_64=\"{URL}\"\n")));
@@ -236,9 +297,13 @@ fn installer_is_filled_from_the_manifest() {
         "https://e.org/`id`",
         "https://e.org/\"",
         "https://e.org/\n",
+        "https://e.org/a b",
     ] {
-        manifest.artifacts[1].url = bad.into();
-        refused(installer(&template, &manifest), "字符");
+        for index in 0..2 {
+            let mut manifest = manifest.clone();
+            manifest.artifacts[1].files[index].url = bad.into();
+            refused(installer(&template, &manifest), "字符");
+        }
     }
     manifest.artifacts.clear();
     refused(installer(&template, &manifest), "Linux");

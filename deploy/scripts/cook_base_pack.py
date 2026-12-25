@@ -10,11 +10,12 @@ Output:
   OUT/lib/lean/...    relocated files; use this directory as LEAN_PATH
   OUT/slots.txt       address table; pass OUT as --previous to the next cook to keep addresses
   OUT/manifest.json   path, size and SHA-256 of every file
-  OUT/packs/...       with --packer: signed .lcas/.ltoc/.obao packs of the relocated files, listed
-                      in packs.tsv, ready to upload
+  OUT/packs.draft/... with --packer: .lcas/.obao packs of the relocated files, listed in packs.tsv,
+                      and unsigned .ltoc.draft manifests, which every worker rejects
 
 The order is fixed: relocate, pack, sign. The signed manifest records the final addresses.
-Signing keys are read by pmev-pack from the --key files; this script never opens them.
+Releases are signed offline by separate key holders; see deploy/release/BASE_PACKS.md. For local
+tests, --key signs at once and writes OUT/packs instead. This script never opens the key files.
 """
 
 import argparse
@@ -138,7 +139,7 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
 
 def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 19,
          raw_limit: int = 176 << 20, jobs: int = 4) -> Path:
-    """Pack and sign the files of an earlier cook() into cooked/packs."""
+    """Pack the files of an earlier cook() into cooked/packs.draft, or cooked/packs if signed here."""
     lib = cooked / "lib/lean"
     groups, (version, _) = discover([lib], [])
     modules: dict[str, list[str]] = {}
@@ -148,7 +149,7 @@ def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 
             raise CookError(f"module path {stem!r} contains a dot and has no unambiguous name")
         modules.setdefault(stem.replace("/", "."), []).extend(map(str, inputs))
     lines = ["\t".join((name, *files)) + "\n" for name, files in modules.items()]
-    out, staging = cooked / "packs", cooked / "packs.partial"
+    out, staging = cooked / ("packs" if keys else "packs.draft"), cooked / "packs.partial"
     if out.exists():
         raise CookError(f"{out} already exists")
     staging.mkdir()
@@ -174,23 +175,31 @@ def main() -> int:
     parser.add_argument("--previous", type=Path, help="earlier output whose addresses are kept")
     parser.add_argument("--only", action="append", help="top-level module name to include; repeatable")
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--packer", type=Path, help="pmev-pack executable; also build signed packs")
-    parser.add_argument("--key", type=Path, action="append", default=[], help="Ed25519 seed file; repeatable")
+    parser.add_argument("--packer", type=Path, help="pmev-pack executable; also build packs")
+    parser.add_argument("--key", type=Path, action="append", default=[],
+                        help="LOCAL TESTS ONLY: Ed25519 seed file to sign with at once; repeatable. "
+                             "Real releases are signed offline by separate key holders")
     parser.add_argument("--epoch", type=int, help="snapshot number written into the packs")
     parser.add_argument("--level", type=int, default=19, help="zstd level")
     args = parser.parse_args()
-    if args.packer and (not args.key or args.epoch is None or args.epoch < 0):
-        parser.error("--packer needs --key and a nonnegative --epoch")
+    if args.packer and (args.epoch is None or args.epoch < 0):
+        parser.error("--packer needs a nonnegative --epoch")
+    if args.key and not args.packer:
+        parser.error("--key needs --packer")
     try:
         jobs = max(1, args.jobs)
         manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs)
-        if args.packer:
-            pack(args.out, args.packer, args.key, args.epoch, args.level, jobs=jobs)
+        packs = args.packer and pack(args.out, args.packer, args.key, args.epoch, args.level, jobs=jobs)
     except (CookError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     total = sum(f["bytes"] for f in manifest["files"])
     print(f"{args.out}: {len(manifest['files'])} files, {total} bytes, Lean {manifest['lean_version']}")
+    if packs and args.key:
+        print(f"{packs}: signed with local test keys, do not publish")
+    elif packs:
+        print(f"{packs}: NOT SIGNED, workers will reject these packs. "
+              "Next: sign offline and merge, see deploy/release/BASE_PACKS.md")
     return 0
 
 

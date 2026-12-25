@@ -175,9 +175,10 @@ theorem goal : lg 1 = 0 := by unfold lg; simp
 end Forge
 "
 
-def run (cmd : System.FilePath) (args : Array String) (input : String := "") : IO String := do
+def run (cmd : System.FilePath) (args : Array String) (input : String := "")
+    (env : Array (String × String) := #[]) : IO String := do
   let child ← IO.Process.spawn {
-    cmd := cmd.toString, args, env := #[("LEAN_ABORT_ON_PANIC", "1")]
+    cmd := cmd.toString, args, env := env.push ("LEAN_ABORT_ON_PANIC", "1") |>.map fun (k, v) => (k, some v)
     stdin := .piped, stdout := .piped, stderr := .inherit }
   let (stdin, child) ← child.takeStdin
   -- Write on another thread: a long input and a long output would otherwise block each other.
@@ -256,6 +257,68 @@ def exportLockSamples (dir bin : System.FilePath) : IO Unit := do
     discard <| run ((← findSysroot) / "bin" / "lean") #["--stdin", "-DautoImplicit=false", "-o", olean] source
     discard <| run (bin / "kproof-export") #["_stdin", olean, (dir / s!"{name}.kproof").toString]
 
+/-- Modules that import each other, as in a DAG of proofs. `Big.Defs` holds definitions. For
+every other module the centre compiles only the statement, as an axiom. -/
+def closureSeals : List (String × String) :=
+  let size := "inductive Big.Tree where
+  | leaf
+  | node (l r : Big.Tree)
+def Big.size : Big.Tree → Nat
+  | .leaf => 1
+  | .node l r => Big.size l + Big.size r
+"
+  [("Defs", size),
+   ("A", "import Big.Defs\naxiom Big.A.main (t : Big.Tree) : match t with | .leaf => True | t => 0 < Big.size t"),
+   ("B", "import Big.Defs\naxiom Big.B.main (l r : Big.Tree) : 0 < Big.size (.node l r)"),
+   ("Statement", "import Big.Defs
+private abbrev proofMeshExecutorExpectedType_0 : Prop := ∀ t : Big.Tree, 0 < Big.size (.node t t)")]
+
+/-- Every proof has a `helper` and an inductive type `Kind`, each time different ones. -/
+def closureProofs : List (String × String) :=
+  let a (main : String) := "import Big.Defs
+namespace Big
+inductive Kind | one | two
+theorem helper (k : Kind) : k = .one ∨ k = .two := by cases k <;> simp
+theorem positive (t : Tree) : 0 < size t := by
+  induction t with
+  | leaf => exact Nat.zero_lt_one
+  | node l r hl hr => exact Nat.lt_of_lt_of_le hl (Nat.le_add_right _ _)
+" ++ main
+  [("a", a "theorem A.main (t : Tree) : match t with | .leaf => True | t => 0 < size t :=
+  (helper .one).elim (fun _ => by cases t; trivial; exact positive _) (fun h => nomatch h)"),
+   ("a_other_type", a "theorem A.main (t : Tree) : match t with | .leaf => True | t => 0 < size t + 1 := by
+  cases t; trivial; exact Nat.succ_pos _"),
+   ("a_sorry", a "theorem A.main (t : Tree) : match t with | .leaf => True | t => 0 < size t := sorry"),
+   ("b", "import Big.A
+namespace Big
+inductive Kind (α : Type) | only (a : α) (more : List (Kind α))
+theorem helper (k : Kind Nat) : ∃ a more, k = .only a more := by cases k; exact ⟨_, _, rfl⟩
+theorem B.main (l r : Tree) : 0 < size (.node l r) :=
+  (helper (.only 0 [])).elim fun _ _ => A.main (.node l r)"),
+   ("root", "import Big.Defs
+import Big.A
+import Big.B
+private abbrev proofMeshExecutorExpectedType_0 : Prop := ∀ t : Big.Tree, 0 < Big.size (.node t t)
+namespace Big
+inductive Kind : Prop | proof
+theorem helper : Kind := .proof
+theorem Main.goal (t : Tree) : 0 < size (.node t t) :=
+  have _ := helper; have _ := A.main t; B.main t t")]
+
+/-- Compiles and exports the inputs of the closure tests. -/
+def exportClosureSamples (dir bin : System.FilePath) : IO Unit := do
+  let dir := dir / "closure"
+  IO.FS.createDirAll (dir / "Big")
+  let lean := (← findSysroot) / "bin" / "lean"
+  let compile (name : String) (olean : System.FilePath) (source : String) := do
+    discard <| run lean #["--stdin", "-DautoImplicit=false", "-o", olean.toString] source
+      #[("LEAN_PATH", dir.toString)]
+    discard <| run (bin / "kproof-export") #["_stdin", olean.toString, (dir / s!"{name}.kproof").toString]
+  for (name, source) in closureSeals do
+    compile s!"center_{name.toLower}" (dir / "Big" / s!"{name}.olean") source
+  for (name, source) in closureProofs do
+    compile name (dir / s!"{name}.olean") source
+
 structure Request where
   name : String
   path : System.FilePath
@@ -294,6 +357,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let expected := (← writeAll dir samples) ++ [("compiled", "accepted")]
   exportCompiled dir bin
   exportLockSamples dir bin
+  exportClosureSamples dir bin
   let requests := expected.toArray.map fun (name, _) => { name, path := dir / s!"{name}.kproof" : Request }
   let mut failed := false
   let alone ← inParallel requests fun r => return (← ask bin #[r])[0]!

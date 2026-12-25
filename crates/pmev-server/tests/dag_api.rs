@@ -401,7 +401,7 @@ async fn a_rejected_module_ends_the_dag_with_one_receipt() {
         let job = module_payload(plan, &parent, &order, &source).unwrap();
         assert_eq!(job.request.capability, MODULE_CAPABILITY);
         progress
-            .fail(plan, "Big.A", FailureClass::ProofRejected)
+            .fail(plan, "Big.A", FailureClass::ProofRejected, "error: no")
             .unwrap();
     });
     let module = "Big.A".to_owned();

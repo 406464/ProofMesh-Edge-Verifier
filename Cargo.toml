@@ -29,3 +29,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Unoptimized SHA-256 runs at about 25 MB/s, which makes tests with large certificates time out.
+[profile.dev.package.sha2]
+opt-level = 3
+debug = false

@@ -172,6 +172,9 @@ pub enum Basis {
     Kernels,
     /// One kernel accepts what the other refuses.
     Disagreement,
+    /// A kernel took the file and had no verdict: a missing constant, a timeout, too much
+    /// memory, a crash. Or both refused it for unrelated reasons.
+    Inconclusive,
     /// The review could not be finished.
     Infrastructure,
 }
@@ -325,7 +328,9 @@ impl Review {
         self.refusal().is_some_and(|refusal| match refusal.basis {
             Basis::Evidence | Basis::Statement => true,
             Basis::Kernels => refusal.class == FailureClass::ProofRejected,
-            Basis::Guard | Basis::Disagreement | Basis::Infrastructure => false,
+            Basis::Guard | Basis::Disagreement | Basis::Inconclusive | Basis::Infrastructure => {
+                false
+            }
         })
     }
 
@@ -334,6 +339,13 @@ impl Review {
     pub fn kernels_disagree(&self) -> bool {
         self.refusal()
             .is_some_and(|refusal| refusal.basis == Basis::Disagreement)
+    }
+
+    /// Whether the kernels looked at the proof and left the question open (D40). Another member
+    /// may have a better one. A center that could not ask them at all does not count.
+    pub fn is_inconclusive(&self) -> bool {
+        self.refusal()
+            .is_some_and(|refusal| refusal.basis == Basis::Inconclusive)
     }
 
     /// Whether the rejection rests on bytes that a dishonest worker could have made up.
@@ -522,11 +534,11 @@ impl FinalReviewer {
                 FailureClass::ProofRejected => FailureClass::Environment,
                 class => class,
             };
-            Refusal::new(
-                Basis::Infrastructure,
-                class,
-                &format!("{kernel}: {failure}"),
-            )
+            let basis = match failure.kind {
+                KernelFailureKind::Unavailable => Basis::Infrastructure,
+                _ => Basis::Inconclusive,
+            };
+            Refusal::new(basis, class, &format!("{kernel}: {failure}"))
         };
         let refutes = |kind| {
             matches!(
@@ -550,13 +562,13 @@ impl FinalReviewer {
                 }),
             (Err(first), Err(ReplayFailure::Refused(second))) => {
                 // Two different complaints do not confirm each other (D22).
-                let class = if first.kind == second.kind {
-                    FailureClass::ProofRejected
+                let (basis, class) = if first.kind == second.kind {
+                    (Basis::Kernels, FailureClass::ProofRejected)
                 } else {
-                    FailureClass::Environment
+                    (Basis::Inconclusive, FailureClass::Environment)
                 };
                 let detail = format!("sieve: {first}; official: {second}");
-                Err(Refusal::new(Basis::Kernels, class, &detail))
+                Err(Refusal::new(basis, class, &detail))
             }
             (Ok(_), Err(ReplayFailure::Refused(second))) => {
                 Err(self.disagree(job, locked, "accepted", &second.to_string()))
@@ -699,7 +711,8 @@ fn work(
         // except the pools, which guard their own.
         let review =
             catch_unwind(AssertUnwindSafe(|| reviewer.review(&job))).unwrap_or_else(|_| {
-                let refusal = Refusal::environment(Basis::Infrastructure, "the review panicked");
+                // The proof may be what sets it off, so the next attempt needs another one.
+                let refusal = Refusal::environment(Basis::Inconclusive, "the review panicked");
                 Review::refused(&job, refusal)
             });
         let _ = catch_unwind(AssertUnwindSafe(|| done(job, review)));

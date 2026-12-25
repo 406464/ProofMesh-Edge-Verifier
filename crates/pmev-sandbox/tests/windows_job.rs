@@ -448,7 +448,6 @@ fn limits() -> Limits {
     let mut limits = Limits::new(512 * MIB, Duration::from_secs(20));
     limits.watchdog.pressure = None;
     limits.watchdog.interval = Duration::from_millis(50);
-    limits.watchdog.max_growth_bytes_per_sec = u64::MAX;
     limits
 }
 
@@ -669,8 +668,10 @@ fn memory_ceiling_covers_the_whole_tree() {
         let started = Instant::now();
         let run = run(mode, arg);
         println!(
-            "{mode} {arg}: {:?} {:?}",
-            run.report.termination, run.report.wall_time
+            "{mode} {arg}: {:?} {:?} of {:?}",
+            run.report.termination,
+            run.report.wall_time,
+            started.elapsed()
         );
         assert_eq!(
             run.report.termination,
@@ -678,7 +679,13 @@ fn memory_ceiling_covers_the_whole_tree() {
         );
         assert!(run.report.peak_memory_bytes > run.report.memory_limit_bytes / 10 * 8);
         assert!(run.report.memory_limit_bytes <= 512 * MIB);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // See `timeout_and_cancel_end_the_whole_tree` about the total.
+        assert!(
+            run.report.wall_time < Duration::from_secs(10),
+            "{:?} of {:?}",
+            run.report.wall_time,
+            started.elapsed()
+        );
     }
 }
 
@@ -686,7 +693,7 @@ fn memory_ceiling_covers_the_whole_tree() {
 fn fast_growth_is_stopped_before_the_ceiling() {
     let run = run_with("memory", "slow", |_, limits| {
         limits.memory_bytes = GIB;
-        limits.watchdog.max_growth_bytes_per_sec = 50 * MIB;
+        limits.watchdog.max_growth_bytes_per_sec = Some(50 * MIB);
     })
     .unwrap();
     assert_eq!(
@@ -721,12 +728,13 @@ fn timeout_and_cancel_end_the_whole_tree() {
         run.report.termination,
         Termination::Killed(KillReason::WallTimeout)
     );
-    let total = started.elapsed();
+    // Preparation and cleanup touch the disk, which can stall for seconds on a busy machine.
     assert!(
-        total < Duration::from_secs(3),
-        "{total:?}, of which running {:?}",
+        run.report.wall_time < Duration::from_secs(3),
+        "{:?}",
         run.report.wall_time
     );
+    assert!(started.elapsed() < Duration::from_secs(60));
 
     let scratch = fresh_dir("cancel");
     let spec = spec_for(program, &scratch, "sleep", "");
@@ -760,7 +768,7 @@ fn program_dies_with_its_supervisor() {
         .unwrap();
     let beat = scratch.join("beat");
     let size = || fs::metadata(&beat).map_or(0, |m| m.len());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while size() < 5 {
         assert!(Instant::now() < deadline, "sandboxed program never started");
         std::thread::sleep(Duration::from_millis(20));

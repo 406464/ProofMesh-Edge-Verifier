@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..b57a88e 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -1916,7 +1916,7 @@ impl Store {
+             let mut held = Held::fenced(conn, &lease, &worker_id)?;
+             held.running(now)?;
+             let started_at = held.started_at_ms.ok_or(StoreError::NotStarted)?;
+-            if held.upload_extension_ms.is_none() {
++            if true {
+                 conn.prepare_cached(
+                     "UPDATE job_leases SET upload_extension_ms = ?2 WHERE lease_id = ?1",
+                 )?

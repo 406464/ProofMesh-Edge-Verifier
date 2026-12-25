@@ -18,7 +18,7 @@ const FALSE: &[u8] = include_bytes!("../../official_replay/samples/one_eq_two.kp
 const FORGED_NAT_ADD: &[u8] =
     include_bytes!("../../official_replay/samples/forged_nat_add.kproof.bin");
 
-fn variable(name: &str) -> PathBuf {
+pub fn variable(name: &str) -> PathBuf {
     std::env::var_os(name)
         .unwrap_or_else(|| panic!("{name} is not set"))
         .into()
@@ -35,7 +35,7 @@ fn real_limits(workers: usize) -> PoolLimits {
 }
 
 /// Copies both programs, so that a test finds its own processes by their path.
-fn installation(dir: &Path, workers: usize) -> Installation {
+pub fn installation(dir: &Path, workers: usize) -> Installation {
     let copy = |name: &str| {
         let from = variable(name);
         let to = dir.join(from.file_name().unwrap());
@@ -75,7 +75,7 @@ fn kill_all(program: &Path) -> usize {
         .count()
 }
 
-fn milliseconds(mut times: Vec<Duration>) -> String {
+pub fn milliseconds(mut times: Vec<Duration>) -> String {
     times.sort();
     let at = |part: usize| times[(times.len() - 1) * part / 100].as_secs_f64() * 1e3;
     format!(

@@ -20,9 +20,10 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use signed::{
-    check_url, decode_hex, open_manifest, ArtifactDoc, Envelope, Feed, KeySignature, ManifestDoc,
-    RootDoc, TrustRoot, MANIFEST_DOMAIN, MANIFEST_SCHEMA, MAX_ARTIFACT_BYTES, MAX_FEED_BYTES,
-    MAX_ROOT_CHAIN, MAX_VALIDITY_MS, PRODUCT, ROOT_DOMAIN, ROOT_SCHEMA,
+    decode_hex, open_manifest, ArtifactDoc, DocError, Envelope, Feed, FileDoc, KeySignature,
+    ManifestDoc, RootDoc, TrustRoot, MANIFEST_DOMAIN, MANIFEST_SCHEMA, MAX_COMPONENT_BYTES,
+    MAX_FEED_BYTES, MAX_ROOT_CHAIN, MAX_VALIDITY_MS, MAX_WORKER_BYTES, PRODUCT, ROOT_DOMAIN,
+    ROOT_SCHEMA, WORKER_ROLE,
 };
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -40,6 +41,8 @@ const TARGETS: [&str; 8] = [
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ];
+/// worker 会使用的附件。角色名写错的附件会被装上却没有人用。
+const COMPONENT_ROLES: [&str; 1] = ["kproof-export"];
 
 const USAGE: &str = "\
 用法：xtask release <命令> [选项]
@@ -48,6 +51,7 @@ const USAGE: &str = "\
   root       --root-key 公钥(可重复) --root-threshold N --release-key 公钥(可重复)
              --release-threshold N --valid-days N [--previous 上一版根] --out 文件
   manifest   --embedded 首版根 --version X.Y.Z --artifact 目标=本地文件=下载地址(可重复)
+             [--component 目标=角色=Lean版本=本地文件=下载地址(可重复)]
              (--previous 当前更新源 | --first) [--root 新根(可重复)] [--valid-days 30] --out 文件
   renew      --embedded 首版根 --previous 当前更新源 [--valid-days 30] --out 文件
   sign       --key 私钥文件 --in 文件 --out 文件 [--yes]
@@ -114,8 +118,16 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
                 else {
                     return Err("--artifact 的格式是 目标=本地文件=下载地址".into());
                 };
-                let bytes = read_file(path, MAX_ARTIFACT_BYTES)?;
+                let bytes = read_file(path, MAX_WORKER_BYTES)?;
                 artifacts.push(describe(target, &bytes, url, &history.payloads)?);
+            }
+            for spec in options.many("component") {
+                let parts: Vec<_> = spec.splitn(5, '=').collect();
+                let [target, role, lean, path, url] = parts[..] else {
+                    return Err("--component 的格式是 目标=角色=Lean版本=本地文件=下载地址".into());
+                };
+                let bytes = read_file(path, MAX_COMPONENT_BYTES)?;
+                add_component(&mut artifacts, target, role, lean, &bytes, url)?;
             }
             let out = options.one("out")?;
             options.finish()?;
@@ -434,10 +446,17 @@ fn summary(envelope: &Envelope) -> Result<String> {
                 date(doc.expires_at_ms)
             ));
             for artifact in &doc.artifacts {
-                lines.push(format!(
-                    "  {} {} 字节 {}\n    {}",
-                    artifact.target, artifact.size, artifact.sha256, artifact.url
-                ));
+                lines.push(format!("  {}", artifact.target));
+                for file in &artifact.files {
+                    let lean = match &file.lean_version {
+                        Some(version) => format!("（Lean {version}）"),
+                        None => String::new(),
+                    };
+                    lines.push(format!(
+                        "    {}{lean} {} 字节 {}\n      {}",
+                        file.role, file.size, file.sha256, file.url
+                    ));
+                }
             }
         }
     }
@@ -581,7 +600,7 @@ fn extend(embedded: Embedded, previous: Option<Feed>, added: Vec<Envelope>) -> R
         payloads: vec![embedded.payload],
         manifest: None,
     };
-    let feed_text = |e: signed::DocError| format!("当前更新源：{e}");
+    let feed_text = |e: DocError| format!("当前更新源：{e}");
     if let Some(feed) = previous {
         history.push_roots(feed.roots)?;
         history
@@ -632,10 +651,48 @@ fn describe(target: &str, bytes: &[u8], url: &str, roots: &[String]) -> Result<A
     }
     Ok(ArtifactDoc {
         target: target.into(),
+        files: vec![describe_file(target, WORKER_ROLE, bytes, url)?],
+    })
+}
+
+fn describe_file(target: &str, role: &str, bytes: &[u8], url: &str) -> Result<FileDoc> {
+    // 拿错平台的文件只有到了用户机器上才会发现。
+    let magic: &[u8] = match target {
+        _ if target.contains("linux") => b"\x7fELF",
+        _ if target.contains("windows") => b"MZ",
+        _ => b"",
+    };
+    if !bytes.starts_with(magic) {
+        return Err(format!("{target}: {role} 不是这个平台的程序"));
+    }
+    Ok(FileDoc {
+        role: role.into(),
         url: url.into(),
         size: bytes.len() as u64,
         sha256: hex::encode(Sha256::digest(bytes)),
+        lean_version: None,
     })
+}
+
+fn add_component(
+    artifacts: &mut [ArtifactDoc],
+    target: &str,
+    role: &str,
+    lean: &str,
+    bytes: &[u8],
+    url: &str,
+) -> Result<()> {
+    if !COMPONENT_ROLES.contains(&role) {
+        return Err(format!("未知附件 {role}"));
+    }
+    let artifact = artifacts
+        .iter_mut()
+        .find(|artifact| artifact.target == target)
+        .ok_or_else(|| format!("{target}: 附件要与同目标的 --artifact 一起给出"))?;
+    let mut file = describe_file(target, role, bytes, url)?;
+    file.lean_version = Some(lean.into());
+    artifact.files.push(file);
+    Ok(())
 }
 
 fn check_artifacts(doc: &ManifestDoc) -> Result<()> {
@@ -646,8 +703,7 @@ fn check_artifacts(doc: &ManifestDoc) -> Result<()> {
         if !TARGETS.contains(&artifact.target.as_str()) {
             return Err(format!("未知目标 {}", artifact.target));
         }
-        check_url(&artifact.url, false).map_err(|e| format!("{}: {e}", artifact.target))?;
-        doc.artifact(&artifact.target, false)
+        doc.files(&artifact.target, false)
             .map_err(|e| format!("{}: {e}", artifact.target))?;
     }
     Ok(())
@@ -670,13 +726,7 @@ fn check_succession(last: Option<&ManifestDoc>, next: &ManifestDoc) -> Result<()
         return Err("签发时间早于当前清单，请检查本机时钟".into());
     }
     let order = version.cmp_precedence(&parse(&last.version)?);
-    let same = |a: &ManifestDoc, b: &ManifestDoc| {
-        let hashes = |doc: &ManifestDoc| -> BTreeMap<String, String> {
-            let entry = |a: &ArtifactDoc| (a.target.clone(), a.sha256.to_ascii_lowercase());
-            doc.artifacts.iter().map(entry).collect()
-        };
-        hashes(a) == hashes(b)
-    };
+    let same = |a: &ManifestDoc, b: &ManifestDoc| contents(a) == contents(b);
     if order.is_lt() {
         return Err(format!(
             "不能从 {} 降到 {}；要撤回版本请发布更高的版本号",
@@ -686,7 +736,30 @@ fn check_succession(last: Option<&ManifestDoc>, next: &ManifestDoc) -> Result<()
     if order.is_eq() && !same(last, next) {
         return Err(format!("{} 已发布，不能再换制品", next.version));
     }
+    // 少了附件，已有的节点会因为做不了正式档而退回旧版。
+    let files = contents(next);
+    for (target, role) in contents(last).into_keys() {
+        let target_kept = next.artifacts.iter().any(|a| a.target == target);
+        if target_kept && !files.contains_key(&(target.clone(), role.clone())) {
+            return Err(format!("{target}: 上一版带有 {role}，这一版缺少"));
+        }
+    }
     Ok(())
+}
+
+/// 按目标和角色列出哈希与 Lean 版本。
+fn contents(doc: &ManifestDoc) -> BTreeMap<(String, String), (String, Option<String>)> {
+    let mut contents = BTreeMap::new();
+    for artifact in &doc.artifacts {
+        for file in &artifact.files {
+            let hash = file.sha256.to_ascii_lowercase();
+            contents.insert(
+                (artifact.target.clone(), file.role.clone()),
+                (hash, file.lean_version.clone()),
+            );
+        }
+    }
+    contents
 }
 
 fn draft_manifest(
@@ -753,7 +826,7 @@ fn installer(template: &str, manifest: &ManifestDoc) -> Result<String> {
     let mut text = template.to_owned();
     let mut set = |name: &str, value: &str| -> Result<()> {
         // 值会进入 shell 双引号字符串。
-        let safe = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@&'()*+,;=%".contains(c);
+        let safe = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@&'()*+,;=% ".contains(c);
         if !value.chars().all(safe) {
             return Err(format!("{name} 含有不能写进脚本的字符"));
         }
@@ -774,8 +847,27 @@ fn installer(template: &str, manifest: &ManifestDoc) -> Result<String> {
         });
         if let Some(artifact) = artifact {
             found = true;
-            set(&format!("RELEASE_URL_{suffix}"), &artifact.url)?;
-            set(&format!("RELEASE_SHA256_{suffix}"), &artifact.sha256)?;
+            let mut total = 0u64;
+            let mut components = Vec::new();
+            for file in &artifact.files {
+                total = total.saturating_add(file.size);
+                // 空格用来分隔各附件。
+                if file.url.contains(' ') {
+                    return Err("下载地址含有不能写进脚本的字符".into());
+                }
+                if file.role == WORKER_ROLE {
+                    set(&format!("RELEASE_URL_{suffix}"), &file.url)?;
+                    set(&format!("RELEASE_SHA256_{suffix}"), &file.sha256)?;
+                    continue;
+                }
+                let lean = file.lean_version.as_deref().unwrap_or_default();
+                components.push(format!("{},{lean},{},{}", file.role, file.sha256, file.url));
+            }
+            set(&format!("RELEASE_BYTES_{suffix}"), &total.to_string())?;
+            set(
+                &format!("RELEASE_COMPONENTS_{suffix}"),
+                &components.join(" "),
+            )?;
         }
     }
     if !found {

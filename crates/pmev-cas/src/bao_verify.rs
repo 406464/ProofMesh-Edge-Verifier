@@ -95,7 +95,7 @@ fn write_tree(leaves: &[ChainingValue], is_root: bool, out: &mut Vec<u8>) -> Cha
 
 /// 前序读取内部节点，逐个对照父节点给出的哈希。递归深度不超过 log2(组数)。
 fn read_tree(
-    nodes: &mut std::slice::ChunksExact<'_, u8>,
+    nodes: &mut std::slice::Iter<'_, [u8; NODE_LEN]>,
     expected: ChainingValue,
     is_root: bool,
     count: usize,
@@ -105,10 +105,7 @@ fn read_tree(
         leaves.push(expected);
         return Ok(());
     }
-    let node: &[u8; NODE_LEN] = nodes
-        .next()
-        .and_then(|node| node.try_into().ok())
-        .ok_or(BaoError::OutboardMismatch)?;
+    let node = nodes.next().ok_or(BaoError::OutboardMismatch)?;
     if merge(node, is_root) != expected {
         return Err(BaoError::OutboardMismatch);
     }
@@ -149,7 +146,7 @@ impl Outboard {
         }
         let count = encoded.len() / NODE_LEN + 1;
         let mut leaves = Vec::with_capacity(count);
-        let mut nodes = encoded.chunks_exact(NODE_LEN);
+        let mut nodes = encoded.as_chunks().0.iter();
         read_tree(&mut nodes, *root.as_bytes(), true, count, &mut leaves)?;
         Ok(Self { root, len, leaves })
     }

@@ -59,6 +59,8 @@ const SWEEP_INTERVAL_MS: u64 = 1_000;
 const CUSTODY_DEADLINE_MS: u64 = 35_000;
 /// A job the store did not give to a worker is not planned for it again for this long.
 const REFUSAL_MS: u64 = 3_000;
+/// How long a job that ran out of memory is kept for a larger node.
+const HOLD_MS: u64 = 30_000;
 const CHALLENGE_INTERVAL_MS: u64 = 5 * 60_000;
 /// After a failure the node may win its affinity back, but not at once.
 const CHALLENGE_RETRY_MS: u64 = 10 * 60_000;
@@ -126,6 +128,9 @@ struct State {
     central: HashMap<String, Vec<String>>,
     /// `(lane, request)` to workers and the time until which they are left out.
     refused: HashMap<(String, String), Vec<(String, u64)>>,
+    /// Until when a job that ran out of memory waits for a larger node that is online but
+    /// not asking for work. Lost in a restart, which only ends the wait.
+    held_back: HashMap<(String, String), u64>,
     evicted_ms: u64,
     swept_ms: u64,
 }
@@ -278,6 +283,7 @@ impl State {
                     self.next_challenge.remove(&worker);
                 }
             }
+            self.held_back.retain(|_, until| *until > now_ms);
             self.refused.retain(|_, workers| {
                 workers.retain(|(_, until)| *until > now_ms);
                 !workers.is_empty()
@@ -312,6 +318,7 @@ impl State {
             .unwrap_or(&scheduler.no_closure);
         let mut barred_workers = job.backing_off.clone();
         let key = (lane_id.to_owned(), job.request_id.clone());
+        let hold_until_ms = self.held_back.get(&key).copied().unwrap_or(0);
         if let Some(refused) = self.refused.get(&key) {
             barred_workers.extend(refused.iter().map(|(worker, _)| worker.clone()));
         }
@@ -325,6 +332,8 @@ impl State {
             // Only jobs the Host waits on have a priority.
             urgent: job.priority > 0,
             queued_at_ms: job.created_at_ms,
+            preferred_tier: job.preferred_tier,
+            hold_until_ms,
             ..JobDemand::new(closure.clone(), job.min_tier)
         }
     }
@@ -815,6 +824,12 @@ impl Scheduler {
             .push((pick.worker_id.clone(), until));
     }
 
+    /// Whether a machine of the center that asked for work lately could run such a job.
+    /// Right after a restart the answer is no until one asks again.
+    pub fn center_can_run(&self, environment_id: &str, tier: MemoryTier) -> bool {
+        self.state().central_can_run(environment_id, tier)
+    }
+
     // ---------------------------------------------------------- escalation
 
     /// Decide what follows a report of too little memory. Nothing is kept here: the store
@@ -834,15 +849,16 @@ impl Scheduler {
             .ok_or(StoreError::UnknownWorker)?;
         let member_id = record.profile.member_id;
         let before = self.store.escalation(&lease.lane_id, request_id)?;
-        let (min_tier, escalations, allowed, trusted_only) = match &before {
+        let (min_tier, preferred_tier, escalations, allowed, trusted_only) = match &before {
             Some(b) => (
                 b.min_tier,
+                b.preferred_tier,
                 b.escalations,
                 b.escalation_allowed,
                 b.trusted_only,
             ),
             // The answer must not tell a canary from a job.
-            None => (MemoryTier::T1_16G, 0, true, false),
+            None => (MemoryTier::T1_16G, MemoryTier::T1_16G, 0, true, false),
         };
         let saved = before.as_ref().and_then(|b| b.state.as_deref());
         let mut state = saved
@@ -889,7 +905,12 @@ impl Scheduler {
             let mut shared = self.state();
             let central = environment
                 .is_some_and(|id| shared.central_can_run(&id, lease.worker_tier.max(min_tier)));
-            state.observe(&mut shared.budget, &numbers, central, now_ms)
+            let decision = state.observe(&mut shared.budget, &numbers, central, now_ms);
+            if matches!(decision, Decision::Retry { escalated, .. } if escalated) {
+                let key = (lease.lane_id.clone(), request_id.clone());
+                shared.held_back.insert(key, now_ms.saturating_add(HOLD_MS));
+            }
+            decision
         };
         let mut detail = format!(
             "{} peak_rss_mb={} peak_zram_mb={} limit_mb={}",
@@ -904,10 +925,12 @@ impl Scheduler {
         let next = match decision {
             Decision::Retry {
                 min_tier,
+                preferred_tier,
                 trusted_only,
                 ..
             } => ResourceDecision::Retry {
                 min_tier,
+                preferred_tier,
                 trusted_only,
             },
             Decision::Finish(terminal) => {
@@ -917,6 +940,7 @@ impl Scheduler {
             // The job has moved up while this node was running it.
             Decision::Stale => ResourceDecision::Retry {
                 min_tier,
+                preferred_tier,
                 trusted_only,
             },
         };

@@ -246,13 +246,14 @@ pub fn failed() -> WorkerReport {
     }
 }
 
-/// The usual decision on an untrusted report: the next tier, without this member.
+/// The usual decision on an untrusted report: without this member, better a tier up.
 pub fn oom(next: Option<MemoryTier>) -> WorkerReport {
     WorkerReport::OomExceededTier {
         detail: "oom".into(),
-        next: next.map_or(ResourceDecision::Finish, |min_tier| {
+        next: next.map_or(ResourceDecision::Finish, |preferred_tier| {
             ResourceDecision::Retry {
-                min_tier,
+                min_tier: MemoryTier::T1_16G,
+                preferred_tier,
                 trusted_only: false,
             }
         }),

@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 13e7e92..96918d3 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2376,7 +2376,7 @@ fn apply_report(
+             let confirmed = held.is_draft()
+                 || small(others) + 1 >= *confirmations
+                 || held.trusted && held.center_only;
+-            if confirmed && !held.failure_needs_center(conn)? {
++            if confirmed {
+                 return conclude(conn, ctx, held, &reported, now);
+             }
+             if confirmed {

@@ -336,6 +336,7 @@ fn the_largest_progress_fits_the_store() {
     let progress = sealed(&plan);
     assert!(progress.awaits_closure());
     let text = progress.to_json();
+    // 失败说明最多再占几十 KiB：条数、长度都有上限，也不含需要长转义的控制字符。
     assert!(text.len() > 1_000_000 && text.len() < 2 * 1_024 * 1_024);
     assert_eq!(Progress::from_json(&plan, &text).unwrap(), progress);
 
@@ -578,7 +579,7 @@ fn forged_dependencies_are_refused() {
     other.theorems.insert("Big.B.main".into(), kind("other"));
     assert_eq!(progress.seal(&plan, &other), Err(E::Conflict));
     assert_eq!(
-        progress.fail(&plan, "Big.B", FailureClass::ProofRejected),
+        progress.fail(&plan, "Big.B", FailureClass::ProofRejected, ""),
         Err(E::Conflict)
     );
 }
@@ -593,7 +594,7 @@ fn sealing_needs_a_started_module() {
         Err(ProgressError::NotRunning)
     );
     assert_eq!(
-        progress.fail(&plan, "Big.Defs", FailureClass::Timeout),
+        progress.fail(&plan, "Big.Defs", FailureClass::Timeout, ""),
         Err(ProgressError::NotRunning)
     );
 }
@@ -707,8 +708,8 @@ fn a_failure_stops_new_work_and_the_order_of_reports_does_not_matter() {
             reports.reverse();
         }
         for (i, (name, class)) in reports.into_iter().enumerate() {
-            progress.fail(&plan, name, class).unwrap();
-            progress.fail(&plan, name, class).unwrap();
+            progress.fail(&plan, name, class, "").unwrap();
+            progress.fail(&plan, name, class, "").unwrap();
             assert!(progress.ready(&plan).is_empty());
             if i == 0 && class == FailureClass::Timeout {
                 // Side 可能还会被拒，先不下结论。
@@ -730,7 +731,7 @@ fn a_failure_stops_new_work_and_the_order_of_reports_does_not_matter() {
     // 在途模块可以正常收尾，但救不回整体。
     let mut progress = start;
     progress
-        .fail(&plan, "Big.A", FailureClass::ResourceLimit)
+        .fail(&plan, "Big.A", FailureClass::ResourceLimit, "")
         .unwrap();
     let late = certificate(&plan, &progress, "Big.Side");
     progress.seal(&plan, &late).unwrap();
@@ -742,9 +743,116 @@ fn a_failure_stops_new_work_and_the_order_of_reports_does_not_matter() {
         })
     );
     assert_eq!(
-        progress.fail(&plan, "Big.A", FailureClass::Timeout),
+        progress.fail(&plan, "Big.A", FailureClass::Timeout, ""),
         Err(ProgressError::Conflict)
     );
+}
+
+#[test]
+fn an_expired_dag_waits_for_nothing_but_keeps_what_was_decided() {
+    let plan = plan();
+    let mut start = Progress::new(&plan);
+    assert_eq!(start.started_at_ms(), None);
+    start.start_clock(7);
+    start.start_clock(9);
+    assert_eq!(start.started_at_ms(), Some(7));
+    seal(&plan, &mut start, "Big.Defs");
+    start.start(&plan, "Big.A").unwrap();
+    let timeout = Some(DagOutcome::Fault {
+        module: None,
+        class: FailureClass::Timeout,
+    });
+
+    let mut late = start.clone();
+    late.expire(&plan);
+    late = Progress::from_json(&plan, &late.to_json()).unwrap();
+    assert_eq!(late.outcome(&plan), timeout);
+    assert!(late.ready(&plan).is_empty());
+    assert_eq!(late.running(&plan), ["Big.A"]);
+    assert_eq!(late.start(&plan, "Big.Side"), Err(ProgressError::NotReady));
+
+    // 已知的故障比“到期”更具体；已定的结局到期后不变。
+    let mut fault = start.clone();
+    fault.start(&plan, "Big.Side").unwrap();
+    let class = FailureClass::ResourceLimit;
+    fault.fail(&plan, "Big.A", class, "").unwrap();
+    assert_eq!(fault.outcome(&plan), None);
+    fault.expire(&plan);
+    let module = Some("Big.A".into());
+    assert_eq!(
+        fault.outcome(&plan),
+        Some(DagOutcome::Fault { module, class })
+    );
+    let mut rejected = start;
+    rejected
+        .fail(&plan, "Big.A", FailureClass::ProofRejected, "")
+        .unwrap();
+    let mut complete = sealed(&plan);
+    let mut unreviewed = complete.clone();
+    complete.close(&plan, &closure(&plan)).unwrap();
+    for progress in [&mut rejected, &mut complete] {
+        let before = progress.clone();
+        progress.expire(&plan);
+        assert_eq!(*progress, before);
+    }
+    unreviewed.expire(&plan);
+    assert_eq!(unreviewed.outcome(&plan), timeout);
+    assert!(!unreviewed.awaits_closure());
+}
+
+#[test]
+fn central_attempts_are_limited_across_restarts() {
+    let plan = plan();
+    let mut progress = Progress::new(&plan);
+    assert_eq!(
+        progress.begin_compile(&plan, "Big.Defs"),
+        Err(ProgressError::NotRunning)
+    );
+    progress.start(&plan, "Big.Defs").unwrap();
+    for more in [true, true, true, false, false] {
+        assert_eq!(progress.begin_compile(&plan, "Big.Defs"), Ok(more));
+        progress = Progress::from_json(&plan, &progress.to_json()).unwrap();
+    }
+    assert_eq!(progress.begin_closure(), Err(ProgressError::NotReady));
+    let mut progress = sealed(&plan);
+    for more in [true, true, true, false] {
+        assert_eq!(progress.begin_closure(), Ok(more));
+        progress = Progress::from_json(&plan, &progress.to_json()).unwrap();
+    }
+}
+
+#[test]
+fn failure_details_are_bounded() {
+    let names: Vec<String> = (0..200).map(|i| format!("Big.M{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut modules = vec![proof("Big.Root", &names)];
+    modules.extend(names.iter().map(|name| proof(name, &[])));
+    let manifest = Manifest {
+        modules,
+        ..manifest()
+    };
+    let plan = parse(&manifest).unwrap();
+    let mut progress = Progress::new(&plan);
+    let detail = "\u{1}坏".repeat(200);
+    assert_eq!(progress.ready(&plan).len(), names.len());
+    for name in &names {
+        progress.start(&plan, name).unwrap();
+    }
+    for name in &names {
+        progress
+            .fail(&plan, name, FailureClass::Timeout, &detail)
+            .unwrap();
+    }
+    let kept: Vec<_> = names
+        .iter()
+        .filter_map(|name| progress.detail(&plan, name))
+        .collect();
+    assert_eq!(kept.len(), 64);
+    assert!(kept
+        .iter()
+        .all(|d| d.len() == 256 && d.starts_with(" 坏 坏")));
+    let text = progress.to_json();
+    assert_eq!(Progress::from_json(&plan, &text), Ok(progress));
 }
 
 #[test]
@@ -791,6 +899,9 @@ fn corrupt_progress_never_counts_as_sealed() {
     bad(&|v| v["modules"][1]["sealed"]["artifact"] = "x".into());
     bad(&|v| v["modules"][1]["sealed"]["theorems"] = serde_json::json!({}));
     bad(&|v| v["modules"][1]["sealed"]["theorems"]["Big.B.main"] = "x".into());
+    bad(&|v| v["central_attempts"] = serde_json::json!([]));
+    bad(&|v| v["details"]["1"] = "of a sealed module".into());
+    bad(&|v| v["details"]["9"] = "of no module".into());
     for text in ["", "{}", "null"] {
         assert_eq!(
             Progress::from_json(&plan, text),
@@ -847,6 +958,7 @@ fn module_jobs_are_bound_to_the_sealed_inputs() {
     assert_eq!(job.request.content_sha256, sha(&job.source));
     assert_eq!(job.target_module.as_deref(), Some("Big.A"));
     assert_eq!(job.submitter_member_id, parent.submitter_member_id);
+    assert_eq!(job.request.request_id, module_task_id(&parent, &order));
     assert_eq!(
         module_payload(&plan, &parent, &order, &source),
         Some(job.clone())
@@ -943,7 +1055,9 @@ fn random_graphs_agree_with_a_naive_model() {
             }
             let module = running[below(running.len() as u64) as usize];
             if below(12) == 0 {
-                progress.fail(&plan, module, FailureClass::Timeout).unwrap();
+                progress
+                    .fail(&plan, module, FailureClass::Timeout, "")
+                    .unwrap();
             } else {
                 seal(&plan, &mut progress, module);
                 done.insert(module.to_owned());

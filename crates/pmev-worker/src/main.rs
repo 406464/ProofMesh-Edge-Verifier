@@ -7,6 +7,7 @@ mod host;
 mod kproof_exporter;
 mod lean_engine;
 mod loop_runner;
+mod preload;
 mod self_updater;
 mod verdict;
 
@@ -30,7 +31,9 @@ use host::{Sandbox, SandboxRunner, SystemHost};
 use kproof_exporter::ExportTool;
 use lean_engine::{EngineConfig, LeanEngine, Toolchain};
 use loop_runner::{Runner, Settings};
-use self_updater::{ActivityGate, Check, Startup, UpdateError, Updater, UpdaterConfig};
+use self_updater::{
+    installed_component, ActivityGate, Check, Startup, UpdateError, Updater, UpdaterConfig,
+};
 
 const USAGE: &str = "\
 用法：pmev-worker <命令> [--config 文件]
@@ -155,7 +158,12 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     std::env::remove_var(TOKEN_ENV);
     config::create_private_dir(&dirs.state).map_err(|error| format!("state directory: {error}"))?;
 
-    // 要在程序可能被替换之前取得自己的路径。
+    // 都要在程序可能被替换之前取得。
+    let bundled = config
+        .kproof_export
+        .is_none()
+        .then(bundled_export)
+        .flatten();
     let updater = config.update_feed_url.as_ref().and_then(|feed| {
         make_updater(feed, dirs)
             .map_err(|error| log!("self-update is disabled: {error}"))
@@ -205,21 +213,29 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     )
     .map_err(|error| format!("job directory: {error}"))?;
     let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
-    match &config.kproof_export {
+    let export = config.kproof_export.as_ref().or(bundled.as_ref());
+    match export {
         Some(_) if idle => {}
         Some(export) => {
             if let Err(error) = enable_export(&mut engine, export) {
                 log!("certificate export is unusable, accepting drafts only: {error}");
             }
         }
-        None => log!("no kproof_export: accepting drafts only"),
+        None => log!("no certificate export program: accepting drafts only"),
     }
-    let regressed = idle && probation && could_work_before(&dirs.state.join("status.json"));
+    // 工具链被主人删掉时，干不了活不是新版的错。
+    let regressed = probation
+        && !config.toolchains.is_empty()
+        && lost_ability(
+            &recorded_capabilities(&dirs.state.join("status.json")),
+            &loop_runner::JobEngine::capabilities(&engine),
+            export.is_some_and(|export| fits_toolchains(export, config)),
+        );
     if let (true, Some(updater)) = (regressed, &updater) {
-        // 旧版能干活而新版不能时，首次心跳会误确认新版，所以在此之前换回去。
+        // 旧版能做的事新版做不了时，首次心跳会误确认新版，所以在此之前换回去。
         match updater.rollback() {
             Ok(_) => {
-                log!("the new version cannot run jobs; restored the old one, restarting");
+                log!("the new version can do less than the old one, which is restored; restarting");
                 return Ok(());
             }
             Err(error) => log!("cannot restore the old version: {error}"),
@@ -279,13 +295,51 @@ fn fetch_config(client: &EdgeClient) -> FetchConfig {
     }
 }
 
-/// 上一个在线版本是否声明过能力。读不出就当作没有，按正常流程确认新版。
-fn could_work_before(status: &Path) -> bool {
+/// 随本程序一起发布的导出程序，由已签名的清单给出哈希。
+fn bundled_export() -> Option<KproofExport> {
+    let found = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|error| error.to_string())
+        .and_then(|executable| {
+            installed_component(&executable, "kproof-export").map_err(|error| error.to_string())
+        });
+    let component = found
+        .map_err(|error| log!("cannot look up the certificate export program: {error}"))
+        .ok()??;
+    let Some(lean_version) = component.lean_version else {
+        log!("the installed certificate export program names no Lean version");
+        return None;
+    };
+    Some(KproofExport {
+        program: component.program,
+        sha256: component.sha256,
+        lean_version,
+    })
+}
+
+fn fits_toolchains(export: &KproofExport, config: &Config) -> bool {
+    let suffix = format!(":v{}", export.lean_version);
+    config.toolchains.keys().all(|name| name.ends_with(&suffix))
+}
+
+/// 上一个在线版本声明过的能力。读不出就当作没有，按正常流程确认新版。
+fn recorded_capabilities(status: &Path) -> BTreeSet<String> {
     std::fs::read(status)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| Some(!value.get("capabilities")?.as_array()?.is_empty()))
-        .unwrap_or(false)
+        .and_then(|mut value| serde_json::from_value(value.get_mut("capabilities")?.take()).ok())
+        .unwrap_or_default()
+}
+
+/// 完全不能干活，或导出程序本该可用却做不了正式档，才算新版的问题。`export_expected` 为假是
+/// 主人没装对应版本的工具链或自己改了配置，此时换回旧版会让这台机器再也升不上来。
+fn lost_ability(before: &BTreeSet<String>, now: &BTreeSet<String>, export_expected: bool) -> bool {
+    let lost: Vec<_> = before.difference(now).collect();
+    let regressed = !lost.is_empty() && (now.is_empty() || export_expected);
+    if regressed {
+        log!("the new version cannot do {lost:?} any more");
+    }
+    regressed
 }
 
 fn install_signal_handler() -> Outcome {
@@ -334,7 +388,11 @@ fn ready_toolchains(
 ) -> (Box<dyn SandboxRunner>, BTreeMap<String, Toolchain>) {
     let mut ready = BTreeMap::new();
     let sandbox: Box<dyn SandboxRunner> = match Sandbox::new() {
-        Ok(sandbox) => Box::new(sandbox),
+        Ok(sandbox) => preload::with_mmap_lock(
+            Box::new(sandbox),
+            config.mmap_lock,
+            &dirs.cache.join("preload"),
+        ),
         Err(error) => {
             log!("sandbox unavailable: {error}");
             return (Box::new(NoSandbox), ready);
@@ -432,7 +490,7 @@ fn update_loop(
         let artifact = match updater.check() {
             Ok(Check::Available(release)) => {
                 log!("version {} is available", release.version());
-                updater.download(&release)
+                updater.download(&release, &|| SHUTDOWN.load(Ordering::SeqCst))
             }
             Ok(_) => continue,
             Err(error) => Err(error),
@@ -495,7 +553,7 @@ fn upgrade(dirs: &Dirs, config: &Config) -> Outcome {
         Check::Available(release) => {
             let size = release.size() / MIB;
             println!("正在下载 {}（{size} MiB）", release.version());
-            let artifact = updater.download(&release).map_err(text)?;
+            let artifact = updater.download(&release, &|| false).map_err(text)?;
             let activated = updater.activate(&artifact).map_err(text)?;
             println!("已安装 {}，重启 worker 后生效", activated.version);
         }
@@ -570,19 +628,58 @@ mod tests {
     }
 
     #[test]
-    fn only_a_node_that_could_work_counts_as_regressed() {
+    fn recorded_capabilities_tolerate_damaged_files() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("status.json");
-        assert!(!could_work_before(&file));
+        assert!(recorded_capabilities(&file).is_empty());
         for (text, expected) in [
-            (r#"{"capabilities":["lean4:l1-draft"]}"#, true),
-            (r#"{"capabilities":[]}"#, false),
-            (r#"{"capabilities":"x"}"#, false),
-            ("{", false),
+            (r#"{"capabilities":["lean4:l1-draft"]}"#, 1),
+            (r#"{"capabilities":[]}"#, 0),
+            (r#"{"capabilities":"x"}"#, 0),
+            ("{}", 0),
+            ("{", 0),
         ] {
             std::fs::write(&file, text).unwrap();
-            assert_eq!(could_work_before(&file), expected, "{text}");
+            assert_eq!(recorded_capabilities(&file).len(), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn a_new_version_must_keep_the_abilities_of_the_old_one() {
+        let set = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        let (none, draft, formal) = (set(&[]), set(&["draft"]), set(&["draft", "formal"]));
+        for (before, now, export_expected, lost) in [
+            (&formal, &draft, true, true),
+            (&draft, &none, true, true),
+            (&draft, &formal, true, false),
+            (&none, &none, true, false),
+            (&formal, &draft, false, false),
+            (&formal, &none, false, true),
+        ] {
+            let result = lost_ability(before, now, export_expected);
+            assert_eq!(result, lost, "{before:?} {now:?}");
+        }
+    }
+
+    #[test]
+    fn the_export_program_has_to_match_every_toolchain() {
+        let root = if cfg!(windows) { "C:/t" } else { "/t" };
+        let config = |names: &[&str]| {
+            let toolchains: BTreeMap<_, _> = names
+                .iter()
+                .map(|v| (format!("leanprover/lean4:v{v}"), root))
+                .collect();
+            let text = serde_json::json!({"server_url": "https://e.org", "toolchains": toolchains});
+            Config::parse(text.to_string().as_bytes()).unwrap()
+        };
+        let export = KproofExport {
+            program: root.into(),
+            sha256: String::new(),
+            lean_version: "4.36.0".into(),
+        };
+        assert!(fits_toolchains(&export, &config(&["4.36.0"])));
+        assert!(!fits_toolchains(&export, &config(&["4.36.0", "4.37.0"])));
+        assert!(!fits_toolchains(&export, &config(&["4.36.0-rc1"])));
     }
 
     #[test]

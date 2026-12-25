@@ -38,8 +38,9 @@ impl HostMemory {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatchdogLimits {
     pub interval: Duration,
-    /// Growth of private memory between two samples, per second.
-    pub max_growth_bytes_per_sec: u64,
+    /// Growth of private memory between two samples, per second. Off by default: loading
+    /// Mathlib alone can exceed 2 GB/s (docs/DECISIONS.md D43).
+    pub max_growth_bytes_per_sec: Option<u64>,
     /// `None` disables the pressure check explicitly. When set, a platform that
     /// cannot measure pressure must refuse to run.
     pub pressure: Option<PressureLimit>,
@@ -81,7 +82,7 @@ impl Limits {
             max_stream_bytes: MIB as usize,
             watchdog: WatchdogLimits {
                 interval: Duration::from_millis(500),
-                max_growth_bytes_per_sec: 2_000_000_000,
+                max_growth_bytes_per_sec: None,
                 pressure: Some(PressureLimit {
                     percent: 20.0,
                     sustained: Duration::from_secs(60),
@@ -111,7 +112,7 @@ impl Limits {
             && self.max_stream_bytes <= MAX_STREAM_BYTES
             && w.interval >= Duration::from_millis(10)
             && w.interval <= Duration::from_secs(5)
-            && w.max_growth_bytes_per_sec > 0
+            && w.max_growth_bytes_per_sec != Some(0)
             && w.pressure
                 .is_none_or(|p| p.percent > 0.0 && p.percent <= 100.0);
         if ok {
@@ -229,7 +230,8 @@ impl Watchdog {
                 return None;
             }
             let grown = u128::from(private_bytes.saturating_sub(before)) * 1_000_000_000;
-            if grown > u128::from(self.limits.max_growth_bytes_per_sec) * nanos {
+            let limit = self.limits.max_growth_bytes_per_sec;
+            if limit.is_some_and(|limit| grown > u128::from(limit) * nanos) {
                 return Some(KillReason::MemoryGrowth);
             }
         }
@@ -289,13 +291,14 @@ mod tests {
     fn limits_reject_degenerate_values() {
         let good = Limits::new(GIB, Duration::from_secs(1));
         good.validate().unwrap();
-        let bad: [fn(&mut Limits); 7] = [
+        let bad: [fn(&mut Limits); 8] = [
             |l| l.max_processes = 0,
             |l| l.wall_time = Duration::ZERO,
             |l| l.scratch_bytes = 0,
             |l| l.max_file_bytes = 0,
             |l| l.max_stream_bytes = usize::MAX,
             |l| l.watchdog.interval = Duration::ZERO,
+            |l| l.watchdog.max_growth_bytes_per_sec = Some(0),
             |l| {
                 l.watchdog.pressure = Some(PressureLimit {
                     percent: f64::NAN,
@@ -357,6 +360,11 @@ mod tests {
     #[test]
     fn growth_uses_the_real_interval() {
         let ms = Duration::from_millis;
+        let watchdog = || {
+            let mut limits = watchdog().limits;
+            limits.max_growth_bytes_per_sec = Some(2_000_000_000);
+            Watchdog::new(limits)
+        };
         let mut dog = watchdog();
         assert_eq!(dog.observe(ms(0), 0, None), None);
         assert_eq!(dog.observe(ms(500), 1_000_000_000, None), None);
@@ -373,6 +381,16 @@ mod tests {
         assert_eq!(
             dog.observe(ms(2000), u64::MAX, None),
             Some(KillReason::MemoryGrowth)
+        );
+    }
+
+    #[test]
+    fn growth_alone_kills_nothing_by_default() {
+        let mut dog = watchdog();
+        assert_eq!(dog.observe(Duration::ZERO, 0, None), None);
+        assert_eq!(
+            dog.observe(Duration::from_millis(500), u64::MAX, None),
+            None
         );
     }
 

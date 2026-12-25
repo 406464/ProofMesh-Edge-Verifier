@@ -3,17 +3,17 @@
 use super::*;
 use crate::config::Token;
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
-use pmev_contract::tier::MemoryTier;
 use sha2::Digest as _;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::SystemTime;
 
 pub(crate) const TOKEN: &str = "pmt_loop_test_token";
 pub(crate) const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
-const PATIENCE: Duration = Duration::from_secs(20);
+/// 这么久没有任何进展才算卡住。
+const PATIENCE: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------- 假中心
 
@@ -47,6 +47,10 @@ pub(crate) struct Inner {
     pub drop_chunks: bool,
     /// 声称收齐，提交时却丢了第 0 块，发生这么多次。
     pub lose_at_submit: usize,
+    /// 凭证解压后超过服务端上限。
+    pub too_large_at_submit: bool,
+    /// 收到的请求数，不含心跳、领单和续租：它们不管任务有没有进展都会来。
+    pub progress: usize,
     /// 每一块都对，但拼起来与声明不符。
     pub reject_whole: bool,
     started: HashSet<String>,
@@ -106,7 +110,17 @@ impl Center {
 
     #[track_caller]
     pub fn wait(&self, what: &str, ready: impl Fn(&Inner) -> bool) {
-        wait_until(what, PATIENCE, || self.with(|inner| ready(inner)));
+        let mut seen = self.with(|inner| inner.progress);
+        let mut until = Instant::now() + PATIENCE;
+        while !self.with(|inner| ready(inner)) {
+            let progress = self.with(|inner| inner.progress);
+            if progress != seen {
+                seen = progress;
+                until = Instant::now() + PATIENCE;
+            }
+            assert!(Instant::now() < until, "stuck waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn client(&self) -> Arc<EdgeClient> {
@@ -177,6 +191,9 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
         return;
     }
     assert_eq!(authorization, format!("Bearer {TOKEN}"));
+    if ![PATH_HEARTBEAT, PATH_CLAIM, PATH_RENEW].contains(&path.as_str()) {
+        lock(inner).progress += 1;
+    }
     let (status, reply) = match answer(&path, &body, inner) {
         Ok(Some(reply)) => (200, reply),
         Ok(None) => (204, Vec::new()),
@@ -324,6 +341,9 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 _ => SubmitDisposition::Accepted,
             };
             if let EdgeResult::KproofUploaded(report) = &meta.result {
+                if state.too_large_at_submit {
+                    return Err(EdgeErrorCode::PayloadTooLarge);
+                }
                 if report.is_chunked() {
                     if state.lose_at_submit > 0 {
                         state.lose_at_submit -= 1;
@@ -454,16 +474,27 @@ impl JobEngine for FakeEngine {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct FakeHost {
     pub hold: Mutex<Option<Hold>>,
+    pub total_mb: u64,
+    pub free_mb: AtomicU64,
+}
+
+impl Default for FakeHost {
+    fn default() -> Self {
+        Self {
+            hold: Mutex::default(),
+            total_mb: 32_768,
+            free_mb: AtomicU64::new(20_000),
+        }
+    }
 }
 
 impl HostProbe for FakeHost {
     fn memory(&self) -> Option<HostMemory> {
         Some(HostMemory {
-            total_bytes: 32_768 * MIB,
-            available_bytes: 20_000 * MIB,
+            total_bytes: self.total_mb * MIB,
+            available_bytes: self.free_mb.load(Ordering::SeqCst) * MIB,
         })
     }
     fn hold(&self, _: bool) -> Option<Hold> {
@@ -579,10 +610,9 @@ fn a_job_runs_from_claim_to_submission() {
 fn slots_run_in_parallel_within_the_memory_budget() {
     let center = Center::new();
     center.with(|inner| {
-        for number in 1..=3 {
+        for number in 1..=2 {
             let mut job = job(number);
-            // 空闲 20000 MiB 的六成是 12000，两个 7000 放不下。
-            job.execution_spec.memory_cap_mb = if number == 3 { 7_000 } else { 3_000 };
+            job.execution_spec.memory_cap_mb = 3_000;
             inner.jobs.push_back(job);
         }
     });
@@ -593,12 +623,78 @@ fn slots_run_in_parallel_within_the_memory_budget() {
         ..quick()
     };
     drive(&center, &engine, &FakeHost::default(), settings, |_| {
-        center.wait("two starts and a refusal", |inner| {
-            inner.starts.len() == 2 && !inner.declines.is_empty()
-        });
+        center.wait("two starts", |inner| inner.starts.len() == 2);
+        // 两个都占着内存时才派第三个，它单独运行是放得下的。
+        let mut third = job(3);
+        third.execution_spec.memory_cap_mb = 7_000;
+        center.with(|inner| inner.jobs.push_back(third));
+        center.wait("a refusal", |inner| !inner.declines.is_empty());
     });
     center.with(|inner| assert_eq!(inner.declines, [DeclineReason::InsufficientMemory]));
     assert_eq!(engine.executed(), 2);
+}
+
+/// 与 `pmev-server` 的 `edge_api/assign.rs` 用同一条规则。
+fn center_cap(profile: &NodeProfile, free_ram_mb: u32) -> u32 {
+    let now = if profile.memory_tier == MemoryTier::T4_128G {
+        free_ram_mb
+    } else {
+        home_sandbox_cap_mb(profile.total_ram_mb, free_ram_mb)
+    };
+    now.min(profile.sandbox_cap_ram_mb)
+        .min(profile.memory_tier.sandbox_ram_mb())
+}
+
+#[test]
+fn a_cap_derived_from_the_claim_still_fits_when_the_job_arrives() {
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let shutdown = AtomicBool::new(false);
+    for (total, free, max) in [
+        (32_768, 6_200, None),
+        (32_768, 30_000, None),
+        (32_768, 30_000, Some(8_000)),
+        (262_144, 200_000, None),
+        (262_144, 20_000, None),
+    ] {
+        let case = format!("total {total}, free {free}, max {max:?}");
+        let host = FakeHost {
+            total_mb: total.into(),
+            free_mb: AtomicU64::new(free),
+            ..FakeHost::default()
+        };
+        let profile = NodeProfile {
+            memory_tier: MemoryTier::from_total_ram_mb(total).unwrap(),
+            total_ram_mb: total,
+            sandbox_cap_ram_mb: (total / 2).min(max.unwrap_or(u32::MAX)),
+            ..profile()
+        };
+        let settings = Settings {
+            max_memory_mb: max,
+            ..quick()
+        };
+        let runner = Runner::new(
+            center.client(),
+            &engine,
+            &host,
+            profile.clone(),
+            settings,
+            &shutdown,
+        );
+        // 第一个任务占用一部分后，第二个槽位的上报值也要对得上。
+        let first = center_cap(&profile, runner.claimable_memory_mb());
+        assert!(first >= 2_048, "{case}: {first}");
+        host.free_mb.store(free * 9 / 10, Ordering::SeqCst);
+        let half = runner.reserve(first / 2).expect(&case);
+        let second = center_cap(&profile, runner.claimable_memory_mb());
+        host.free_mb.store(free * 8 / 10, Ordering::SeqCst);
+        let rest = runner.reserve(second).expect(&case);
+        drop((half, rest));
+
+        // 余量用完后仍按当时的内存拒绝。
+        host.free_mb.store(u64::from(first), Ordering::SeqCst);
+        assert!(runner.reserve(first).is_none(), "{case}");
+    }
 }
 
 // ---------------------------------------------------------------- 断网
@@ -730,13 +826,21 @@ fn a_stale_lease_at_start_runs_nothing() {
 
 const LARGE: usize = 2 * KPROOF_CHUNK_BYTES as usize + 1;
 
-fn large_certificate() -> Vec<u8> {
+fn certificate(len: usize) -> Vec<u8> {
     // 每一块内容都不同，送错次序会被发现。
-    (0..LARGE).map(|at| (at / 65_521) as u8).collect()
+    let mut bytes = vec![0; len];
+    for (at, part) in bytes.chunks_mut(65_521).enumerate() {
+        part.fill(at as u8);
+    }
+    bytes
 }
 
 /// 让引擎交出一份要分三块的凭证，运行到 `body` 返回。
 fn upload_large(center: &Center, body: impl FnOnce(&AtomicBool)) {
+    upload(center, LARGE, body);
+}
+
+fn upload(center: &Center, len: usize, body: impl FnOnce(&AtomicBool)) {
     center.with(|inner| {
         let mut job = job(1);
         job.execution_spec.capability = "lean4:l1".into();
@@ -744,14 +848,14 @@ fn upload_large(center: &Center, body: impl FnOnce(&AtomicBool)) {
         job.target_payload.target_constants = vec!["t".into()];
         inner.jobs.push_back(job);
     });
-    let mut engine = FakeEngine::new(|_, _| {
-        let certificate = large_certificate();
+    let mut engine = FakeEngine::new(move |_, _| {
+        let certificate = certificate(len);
         Submission {
             result: Box::new(EdgeResult::KproofUploaded(KproofReport {
                 kproof_sha256: hex::encode(sha2::Sha256::digest(&certificate)),
-                kproof_size_bytes: LARGE as u64,
+                kproof_size_bytes: len as u64,
                 encoding: BlobEncoding::Identity,
-                encoded_size_bytes: LARGE as u64,
+                encoded_size_bytes: len as u64,
             })),
             attachments: vec![(PART_KPROOF, certificate)],
         }
@@ -780,7 +884,7 @@ fn a_large_certificate_is_sent_in_chunks_and_resumed() {
         let stored: Vec<u8> = (0..3)
             .flat_map(|index| inner.chunks[&index].clone())
             .collect();
-        assert!(stored == large_certificate());
+        assert!(stored == certificate(LARGE));
         // 前两次的答复丢了；补发时先问进度，只发缺的第 0 块。
         assert_eq!(
             inner.chunk_requests,
@@ -850,6 +954,23 @@ fn an_upload_that_cannot_finish_is_an_infrastructure_fault() {
         assert_eq!(fault.failure_class, class);
         center.with(|inner| assert!(inner.chunk_requests.len() <= 12));
     }
+}
+
+#[test]
+fn a_direct_certificate_the_center_finds_too_large_becomes_a_resource_fault() {
+    let center = Center::new();
+    center.with(|inner| inner.too_large_at_submit = true);
+    upload(&center, 1000, |_| {
+        center.wait("submission", |inner| !inner.submissions.is_empty());
+    });
+    let results = center.results();
+    assert_eq!(results.len(), 1);
+    let EdgeResult::InfraFault(fault) = &results[0] else {
+        panic!("{results:?}");
+    };
+    assert_eq!(fault.failure_class, FailureClass::ResourceLimit);
+    assert!(fault_detail(&results[0]).contains("too large"));
+    center.with(|inner| assert!(inner.chunk_requests.is_empty()));
 }
 
 #[test]

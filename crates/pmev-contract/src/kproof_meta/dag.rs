@@ -340,6 +340,16 @@ impl<'a> KproofDag<'a> {
         self.module
     }
 
+    /// Every entry refers only to earlier ones.
+    pub fn names(&self) -> &[Name<'a>] {
+        &self.names
+    }
+
+    /// Every entry refers only to earlier ones.
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
+    }
+
     pub fn expr_count(&self) -> usize {
         self.exprs.len()
     }
@@ -561,6 +571,16 @@ impl Digests<'_, '_> {
             .iter()
             .map(|constant| self.constant(constant, &exprs))
             .collect()
+    }
+
+    /// Digest of the name, the universe parameters and the type. A theorem and an axiom that
+    /// states it have the same one.
+    pub fn signature(&self, constant: &Constant) -> Digest {
+        let axiom = Constant {
+            kind: ConstantKind::Axiom { is_unsafe: false },
+            ..constant.clone()
+        };
+        self.constants(&[&axiom])[0]
     }
 
     fn exprs(&self, roots: impl Iterator<Item = u32>) -> HashMap<u32, Digest> {
@@ -975,7 +995,7 @@ impl Table {
     }
 }
 
-fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
         value >>= 7;
@@ -983,14 +1003,14 @@ fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-fn put_list(out: &mut Vec<u8>, values: &[u64]) {
+pub fn put_list(out: &mut Vec<u8>, values: &[u64]) {
     put_varint(out, values.len() as u64);
     for value in values {
         put_varint(out, *value);
     }
 }
 
-fn put_string(out: &mut Vec<u8>, text: &str) {
+pub fn put_string(out: &mut Vec<u8>, text: &str) {
     put_varint(out, text.len() as u64);
     out.extend_from_slice(text.as_bytes());
 }

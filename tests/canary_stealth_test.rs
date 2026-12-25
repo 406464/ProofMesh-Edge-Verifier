@@ -771,6 +771,8 @@ fn slack_samples() -> Vec<TaskSnapshot> {
     .collect()
 }
 
+/// `PMEV_LEAN_BIN` 指向 Lean 4.36.0 的 `lean` 可执行文件，可从
+/// <https://github.com/leanprover/lean4/releases/tag/v4.36.0> 获取。
 #[test]
 #[ignore = "需要本机 Lean，由 PMEV_LEAN_BIN 指定"]
 fn lean_measures_mutation_failure_rate() {

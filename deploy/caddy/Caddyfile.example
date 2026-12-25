@@ -25,6 +25,23 @@ edge.example.org {
 		}
 	}
 
+	# 超过 16 MiB 的 KProof 先分块上传，每块 8 MiB。
+	@chunk {
+		method POST
+		path /edge/v2/kproof-chunk
+	}
+	handle @chunk {
+		request_body {
+			max_size 9MiB
+		}
+		reverse_proxy 127.0.0.1:8792 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 60s
+			}
+		}
+	}
+
 	@edge {
 		method POST
 		path /edge/v2/heartbeat /edge/v2/claim /edge/v2/start /edge/v2/renew /edge/v2/decline

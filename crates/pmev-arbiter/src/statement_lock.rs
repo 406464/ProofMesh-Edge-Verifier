@@ -67,39 +67,72 @@ impl Frozen {
     /// `central` is the export of the center's own compilation of the frozen source. The
     /// result is only as trustworthy as that file.
     pub fn from_kproof(central: &[u8], targets: &[FrozenTarget]) -> Result<Self, LockError> {
+        Self::from_kproofs(central, &[], targets)
+    }
+
+    /// As [`Self::from_kproof`], for a statement that builds on definition modules. Each of
+    /// those must be given as the center's own export too, not as part of a merged file: the
+    /// lock is what makes a faulty merge harmless.
+    pub fn from_kproofs(
+        statement: &[u8],
+        definitions: &[&[u8]],
+        targets: &[FrozenTarget],
+    ) -> Result<Self, LockError> {
         let unconfirmed = |why: String| LockError::Unconfirmed(why);
         if targets.is_empty() {
             return Err(unconfirmed("there are no targets".into()));
         }
-        let dag = KproofDag::parse(central).map_err(|e| unconfirmed(e.to_string()))?;
-        check_declarations(&dag).map_err(unconfirmed)?;
-        let mut start = Vec::new();
-        for target in targets {
-            let name = find_expected(&dag, target)
-                .ok_or_else(|| unconfirmed(format!("{} is missing", target.expected_type)))?;
-            start.push(name);
+        let mut dags = Vec::with_capacity(1 + definitions.len());
+        for file in std::iter::once(&statement).chain(definitions) {
+            let dag = KproofDag::parse(file).map_err(|e| unconfirmed(e.to_string()))?;
+            check_declarations(&dag).map_err(unconfirmed)?;
+            dags.push(dag);
         }
-        let digests = dag.digests();
-        let all: Vec<&Constant> = dag.constants().iter().collect();
-        let declared: HashMap<Digest, Digest> = all
-            .iter()
-            .map(|constant| digests.name(constant.name))
-            .zip(digests.constants(&all))
-            .collect();
-        let (needed, external): (Vec<u32>, Vec<u32>) = reachable(&dag, start)
-            .into_iter()
-            .partition(|name| declared.contains_key(&digests.name(*name)));
-        let mut needed: Vec<(Digest, String)> = needed
-            .into_iter()
-            .map(|name| (digests.name(name), dag.display(name)))
-            .collect();
+        let digests: Vec<_> = dags.iter().map(KproofDag::digests).collect();
+        let mut declared = HashMap::new();
+        let mut home: HashMap<Digest, (usize, u32)> = HashMap::new();
+        for (file, (dag, digests)) in dags.iter().zip(&digests).enumerate() {
+            let all: Vec<&Constant> = dag.constants().iter().collect();
+            for (constant, digest) in all.iter().zip(digests.constants(&all)) {
+                let name = digests.name(constant.name);
+                if *declared.entry(name).or_insert(digest) != digest {
+                    let name = dag.display(constant.name);
+                    return Err(unconfirmed(format!("{name} is defined in two ways")));
+                }
+                home.entry(name).or_insert((file, constant.name));
+            }
+        }
+
+        let mut pending = Vec::new();
+        for target in targets {
+            let name = find_expected(&dags[0], target)
+                .ok_or_else(|| unconfirmed(format!("{} is missing", target.expected_type)))?;
+            pending.push(digests[0].name(name));
+        }
+        let mut reaches: Vec<_> = dags.iter().map(Reach::new).collect();
+        let (mut needed, mut external) = (HashMap::new(), HashSet::new());
+        while let Some(name) = pending.pop() {
+            if needed.contains_key(&name) {
+                continue;
+            }
+            let Some((file, index)) = home.get(&name).copied() else {
+                external.insert(name);
+                continue;
+            };
+            for found in reaches[file].extend(vec![index]) {
+                let name = digests[file].name(found);
+                if reaches[file].declaration(found).is_some() {
+                    needed.insert(name, dags[file].display(found));
+                } else {
+                    pending.push(name);
+                }
+            }
+        }
+        let mut needed: Vec<(Digest, String)> = needed.into_iter().collect();
         needed.sort_by(|a, b| a.1.cmp(&b.1));
         Ok(Self {
             needed,
-            external: external
-                .into_iter()
-                .map(|name| digests.name(name))
-                .collect(),
+            external,
             declared,
             targets: targets.to_vec(),
         })
@@ -256,52 +289,77 @@ fn find_expected(dag: &KproofDag<'_>, target: &FrozenTarget) -> Option<u32> {
     declared.then_some(name)
 }
 
-/// `start` and every name its declarations lead to, declared in the file or not.
-fn reachable(dag: &KproofDag<'_>, start: Vec<u32>) -> HashSet<u32> {
-    let by_name: HashMap<u32, &Constant> = dag.constants().iter().map(|c| (c.name, c)).collect();
-    // A recursor names its types, but nothing names the recursor of an inductive type.
-    let mut recursors: HashMap<u32, Vec<u32>> = HashMap::new();
-    for constant in dag.constants() {
-        if let ConstantKind::Recursor { all, .. } = &constant.kind {
-            for name in all {
-                recursors.entry(*name).or_default().push(constant.name);
+/// Follows references from name to name inside one file.
+pub(crate) struct Reach<'d, 'a> {
+    dag: &'d KproofDag<'a>,
+    by_name: HashMap<u32, &'d Constant>,
+    /// A recursor names its types, but nothing names the recursor of an inductive type.
+    recursors: HashMap<u32, Vec<u32>>,
+    seen: HashSet<u32>,
+    visited: Vec<bool>,
+}
+
+impl<'d, 'a> Reach<'d, 'a> {
+    pub(crate) fn new(dag: &'d KproofDag<'a>) -> Self {
+        let mut recursors: HashMap<u32, Vec<u32>> = HashMap::new();
+        for constant in dag.constants() {
+            if let ConstantKind::Recursor { all, .. } = &constant.kind {
+                for name in all {
+                    recursors.entry(*name).or_default().push(constant.name);
+                }
             }
+        }
+        Self {
+            dag,
+            by_name: dag.constants().iter().map(|c| (c.name, c)).collect(),
+            recursors,
+            seen: HashSet::new(),
+            visited: vec![false; dag.expr_count()],
         }
     }
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut visited = vec![false; dag.expr_count()];
-    let mut names = start;
-    while let Some(name) = names.pop() {
-        if !seen.insert(name) {
-            continue;
-        }
-        let Some(constant) = by_name.get(&name) else {
-            continue;
-        };
-        match &constant.kind {
-            ConstantKind::Inductive { all, ctors, .. } => {
-                names.extend(all.iter().chain(ctors));
-                names.extend(recursors.get(&name).into_iter().flatten());
-            }
-            ConstantKind::Constructor { inductive, .. } => names.push(*inductive),
-            ConstantKind::Recursor { all, rules, .. } => {
-                names.extend(all.iter().chain(rules.iter().map(|rule| &rule.ctor)));
-            }
-            _ => {}
-        }
-        let mut exprs = constant.exprs();
-        while let Some(index) = exprs.pop() {
-            if std::mem::replace(&mut visited[index as usize], true) {
+
+    pub(crate) fn declaration(&self, name: u32) -> Option<&'d Constant> {
+        self.by_name.get(&name).copied()
+    }
+
+    /// `start` and every name its declarations lead to, declared in the file or not, except
+    /// what an earlier call returned.
+    pub(crate) fn extend(&mut self, start: Vec<u32>) -> Vec<u32> {
+        let mut new = Vec::new();
+        let mut names = start;
+        while let Some(name) = names.pop() {
+            if !self.seen.insert(name) {
                 continue;
             }
-            let expr = dag.expr(index);
-            if let Expr::Const { name, .. } | Expr::Proj { name, .. } = &expr {
-                names.push(*name);
+            new.push(name);
+            let Some(constant) = self.declaration(name) else {
+                continue;
+            };
+            match &constant.kind {
+                ConstantKind::Inductive { all, ctors, .. } => {
+                    names.extend(all.iter().chain(ctors));
+                    names.extend(self.recursors.get(&name).into_iter().flatten());
+                }
+                ConstantKind::Constructor { inductive, .. } => names.push(*inductive),
+                ConstantKind::Recursor { all, rules, .. } => {
+                    names.extend(all.iter().chain(rules.iter().map(|rule| &rule.ctor)));
+                }
+                _ => {}
             }
-            exprs.extend(expr.children());
+            let mut exprs = constant.exprs();
+            while let Some(index) = exprs.pop() {
+                if std::mem::replace(&mut self.visited[index as usize], true) {
+                    continue;
+                }
+                let expr = self.dag.expr(index);
+                if let Expr::Const { name, .. } | Expr::Proj { name, .. } = &expr {
+                    names.push(*name);
+                }
+                exprs.extend(expr.children());
+            }
         }
+        new
     }
-    seen
 }
 
 fn sorted(names: &[u32]) -> Vec<u32> {
@@ -311,4 +369,4 @@ fn sorted(names: &[u32]) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

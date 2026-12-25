@@ -1,7 +1,9 @@
 //! From the submission by the Host to the answer it believes, with the real server
 //! process, its real database and, in the ignored test, the real `pmev-worker` process
-//! with sandbox and Lean. Answers go through the unmodified judge of the Host.
+//! with sandbox and Lean and the real central review with its compiler and both kernels.
+//! Answers go through the unmodified judge of the Host.
 
+mod central_files;
 mod common;
 #[allow(dead_code)] // The judge is copied whole.
 #[path = "../../../tests/pm_host_judge.rs"]
@@ -24,15 +26,14 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use central_files::{install, setting, sha256};
 use common::*;
 use ed25519_dalek::SigningKey;
 use pm_host_judge::{verify_signed_status, TrustedJobStatus, VerifierRequestEnvelope};
-use pmev_cas::local_store::LocalStore;
 use pmev_cas::packfile::{
-    build_pack, sign_manifest, FileInput, FileKind, ModuleInput, ModuleLayout, PackSpec, TrustRoot,
-    TrustRootSpec, TrustStore, BASE_NAMESPACES, BASE_WINDOW,
+    build_pack, sign_manifest, FileInput, FileKind, ModuleInput, ModuleLayout, PackSpec,
+    BASE_WINDOW,
 };
-use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_cas::relocator::relocate_group;
 use pmev_contract::edge_v2::*;
 use pmev_contract::kproof_meta::KPROOF_MAGIC;
@@ -172,18 +173,22 @@ impl Node {
 
     /// Claim the job and hand in a certificate that proves nothing.
     async fn claim_success(&self) -> Vec<u8> {
-        let lease = self.begin().await;
         let mut certificate = KPROOF_MAGIC.to_vec();
         certificate.extend_from_slice(&[1, 1, 1]);
         certificate.resize(4_096, 7);
+        self.deliver(&certificate).await;
+        certificate
+    }
+
+    async fn deliver(&self, certificate: &[u8]) {
+        let lease = self.begin().await;
         let result = EdgeResult::KproofUploaded(KproofReport {
-            kproof_sha256: hex::encode(Sha256::digest(&certificate)),
+            kproof_sha256: hex::encode(Sha256::digest(certificate)),
             kproof_size_bytes: certificate.len() as u64,
             encoding: BlobEncoding::Identity,
             encoded_size_bytes: certificate.len() as u64,
         });
-        self.submit(lease, result, Some(&certificate)).await;
-        certificate
+        self.submit(lease, result, Some(certificate)).await;
     }
 
     async fn claim_fault(&self) {
@@ -204,7 +209,7 @@ impl Node {
     }
 }
 
-/// No central review is attached yet, so a delivered certificate has to wait for one.
+/// No central review is configured here, so a delivered certificate has to wait for one.
 async fn assert_waits_for_review(host: &Host, job: &Value, time: Duration) {
     let end = Instant::now() + time;
     while Instant::now() < end {
@@ -277,12 +282,14 @@ async fn other_members_finish_what_the_first_one_could_not() {
 
 // ------------------------------------------------------- crashes of the center
 
-/// Let every deadline of the stopped server pass, as a long downtime would.
+/// What an hour of downtime does to the leases of the stopped server. No lease of a
+/// node lasts that long, and one that never ends stays that way.
 fn outlast_all_leases(state: &Path) {
     let database = rusqlite::Connection::open(state.join("store").join(DATABASE)).unwrap();
     let changed = database
         .execute(
-            "UPDATE job_leases SET expires_at_ms = acquired_at_ms + 1 WHERE released_at_ms IS NULL",
+            "UPDATE job_leases SET expires_at_ms = expires_at_ms - 3600000
+             WHERE released_at_ms IS NULL",
             [],
         )
         .unwrap();
@@ -309,6 +316,20 @@ fn contains_file(dir: &Path, content: &[u8]) -> bool {
             contains_file(&path, content)
         } else {
             std::fs::read(path).unwrap() == content
+        }
+    })
+}
+
+/// The first certificate below `dir`.
+fn find_certificate(dir: &Path) -> Option<Vec<u8>> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            find_certificate(&path)
+        } else {
+            std::fs::read(path)
+                .ok()
+                .filter(|bytes| bytes.starts_with(KPROOF_MAGIC))
         }
     })
 }
@@ -400,13 +421,6 @@ async fn a_verdict_is_signed_once_whenever_the_center_crashes() {
 
 // ------------------------------------------------------------- the real worker
 
-/// `None` without the variable, so that a missing toolchain is never taken for success.
-fn lean_root() -> PathBuf {
-    std::env::var_os("PMEV_TEST_LEAN")
-        .expect("PMEV_TEST_LEAN")
-        .into()
-}
-
 /// Built beside the server unless `PMEV_TEST_WORKER` names another one.
 fn worker_binary() -> PathBuf {
     std::env::var_os("PMEV_TEST_WORKER").map_or_else(
@@ -428,7 +442,7 @@ fn compile(module: &str, source: &str) -> Vec<u8> {
     std::fs::write(&file, source).unwrap();
     let output = dir.path().join("out.olean");
     let lean = format!("lean{}", std::env::consts::EXE_SUFFIX);
-    let status = Command::new(lean_root().join("bin").join(lean))
+    let status = Command::new(setting("PMEV_TEST_LEAN").join("bin").join(lean))
         .current_dir(dir.path())
         .arg("-R")
         .arg(dir.path())
@@ -468,14 +482,16 @@ async fn file(
 
 struct Published {
     pack: PackRef,
-    /// `pack_trust_root` of the worker configuration.
+    /// `pack_trust_root` of the worker configuration, and the trust file of the server.
     root: Value,
-    trust: TrustStore,
+    key: SigningKey,
+    /// The only module in it.
+    object: Vec<u8>,
 }
 
 /// A signed pack with one module compiled by the real Lean, behind HTTP.
 async fn publish() -> Published {
-    let object = compile("Chain.Aux", "def Chain.two : Nat := 2\n");
+    let object = compile("Chain.Base", "def Chain.two : Nat := 2\n");
     let (moved, _) = relocate_group(&[&object], BASE_WINDOW.start).unwrap();
     let key = SigningKey::from_bytes(&[1; 32]);
     let online = SigningKey::from_bytes(&[3; 32]);
@@ -486,7 +502,7 @@ async fn publish() -> Published {
         zstd_level: 3,
     };
     let module = ModuleInput {
-        name: "Chain.Aux",
+        name: "Chain.Base",
         layout: ModuleLayout::Plain,
         files: vec![FileInput {
             kind: FileKind::Olean,
@@ -496,17 +512,6 @@ async fn publish() -> Published {
     let built = build_pack(&spec, &[module], None).unwrap();
     let manifest = sign_manifest(&built.manifest, std::slice::from_ref(&key)).unwrap();
     let public = |key: &SigningKey| key.verifying_key().to_bytes();
-    let trust = TrustStore::new(
-        TrustRoot::new(TrustRootSpec {
-            version: 1,
-            base_keys: vec![public(&key)],
-            base_threshold: 1,
-            extension_keys: vec![public(&online)],
-            extension_threshold: 1,
-            reserved_namespaces: BASE_NAMESPACES.iter().map(|n| (*n).into()).collect(),
-        })
-        .unwrap(),
-    );
     let root = json!({
         "version": 1,
         "base_keys": [hex::encode(public(&key))],
@@ -536,40 +541,28 @@ async fn publish() -> Published {
         .route("/{name}", axum::routing::get(file))
         .with_state(files);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Published { pack, root, trust }
-}
-
-/// The worker refuses packs over plain HTTP, even from the loopback interface. Put the
-/// pack into its cache with the code it would use itself.
-fn install(cache: &Path, published: &Published) {
-    std::fs::create_dir_all(cache).unwrap();
-    let store = LocalStore::open(cache.join("cas"), 1 << 30).unwrap();
-    let fetcher = HttpFetcher::new(FetchConfig {
-        allow_loopback_http: true,
-        ..FetchConfig::default()
-    });
-    let modules = ["Chain.Aux"];
-    fetcher
-        .install_pack(
-            &published.pack,
-            TOOLCHAIN,
-            &modules,
-            &published.trust,
-            &store,
-        )
-        .unwrap();
+    Published {
+        pack,
+        root,
+        key,
+        object: moved.concat(),
+    }
 }
 
 /// On Linux in a scope of its own, as the sandbox needs a delegated cgroup.
+fn sandboxing(program: &Path) -> Command {
+    if !cfg!(target_os = "linux") {
+        return Command::new(program);
+    }
+    let mut command = Command::new("systemd-run");
+    command
+        .args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"])
+        .arg(program);
+    command
+}
+
 fn start_worker(home: &Path, config: &Path) -> Process {
-    let mut command = if cfg!(target_os = "linux") {
-        let mut command = Command::new("systemd-run");
-        command.args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"]);
-        command.arg(worker_binary());
-        command
-    } else {
-        Command::new(worker_binary())
-    };
+    let mut command = sandboxing(&worker_binary());
     command
         .args(["start", "--config"])
         .arg(config)
@@ -579,94 +572,147 @@ fn start_worker(home: &Path, config: &Path) -> Process {
     Process::spawn(command)
 }
 
+/// Polls until `done` returns something. The logs tell why it did not.
+async fn until<T>(
+    seconds: u64,
+    what: &str,
+    processes: [&Process; 2],
+    mut done: impl AsyncFnMut() -> Option<T>,
+) -> T {
+    let end = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(value) = done().await {
+            return value;
+        }
+        assert!(
+            Instant::now() < end,
+            "{what}; server:\n{}\nworker:\n{}",
+            processes[0].log(),
+            processes[1].log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs pmev-worker, a sandbox and PMEV_TEST_LEAN, a private copy of Lean 4.36.0"]
+#[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN (a private copy of Lean 4.36.0), \
+            PMEV_KPROOF_EXPORT, PMEV_SIEVE and PMEV_REPLAY"]
 async fn real_worker_real_lean_real_server() {
     let published = publish().await;
     let dir = tempfile::tempdir().unwrap();
     let origin = identity_host().await;
+    // Next to the test program, on the disk that holds the build: about 600 MB.
+    let program = std::env::current_exe().unwrap();
+    let central = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+    let modules = [("Chain.Base", &published.object[..])];
+    let review = install(
+        central.path(),
+        "env-v1",
+        TOOLCHAIN,
+        &modules,
+        &published.key,
+    );
+    let trust = dir.path().join("trust.json");
+    std::fs::write(&trust, published.root.to_string()).unwrap();
     let pack = serde_json::to_value(&published.pack).unwrap();
-    let server = Process::server(&edge_vars(dir.path(), &origin, &pack));
+    let mut vars = edge_vars(dir.path(), &origin, &pack);
+    for (name, file) in [
+        ("PM_VERIFY_EDGE_PACK_TRUST_ROOT", &trust),
+        ("PM_VERIFY_CENTRAL_REVIEW", &review),
+    ] {
+        vars.insert(name.into(), file.to_str().unwrap().into());
+    }
+    let mut command = sandboxing(Path::new(env!("CARGO_BIN_EXE_pmev-server")));
+    command.envs(&vars);
+    let server = Process::spawn(command);
     let host = Host::new(server.address("L1"), SUBMIT);
 
     let home = tempfile::tempdir().unwrap();
-    let cache = if cfg!(windows) {
-        home.path().join("pmev-worker").join("cache")
-    } else {
-        home.path().join(".cache/pmev-worker")
-    };
     let config = home.path().join("worker.json");
+    let exporter = setting("PMEV_KPROOF_EXPORT");
     let text = json!({
         "server_url": format!("http://{}", server.address("edge")),
-        "toolchains": { TOOLCHAIN: lean_root() },
+        "toolchains": { TOOLCHAIN: setting("PMEV_TEST_LEAN") },
         "pack_trust_root": published.root,
         "disk_reserve_gb": 1,
         "yield": { "when_active": false, "pause_on_battery": false, "min_battery_percent": 0 },
+        "kproof_export": {
+            "program": exporter,
+            "sha256": sha256(&exporter),
+            "lean_version": "4.36.0",
+        },
     });
     std::fs::write(&config, text.to_string()).unwrap();
-    tokio::task::spawn_blocking({
-        let cache = cache.clone();
-        move || install(&cache, &published)
-    })
-    .await
-    .unwrap();
 
     let two = "theorem Demo.ok : Chain.two + Chain.two = 4";
     let five = "theorem Demo.bad : Chain.two + Chain.two = 5";
-    let aux = ["Chain.Aux"];
-    let good_draft = job("good-draft", DRAFT, two, "rfl", &aux);
-    let bad_draft = job("bad-draft", DRAFT, five, "rfl", &aux);
-    let hollow_draft = job("hollow-draft", DRAFT, five, "sorry", &aux);
-    let good = job("good", FORMAL, two, "rfl", &aux);
-    let bad = job("bad", FORMAL, five, "rfl", &aux);
+    let base = ["Chain.Base"];
+    let good_draft = job("good-draft", DRAFT, two, "rfl", &base);
+    let bad_draft = job("bad-draft", DRAFT, five, "rfl", &base);
+    let hollow_draft = job("hollow-draft", DRAFT, five, "sorry", &base);
+    let good = job("good", FORMAL, two, "rfl", &base);
+    let bad = job("bad", FORMAL, five, "rfl", &base);
     for job in [&good_draft, &bad_draft, &hollow_draft, &good, &bad] {
         assert_eq!(host.enqueue(job).await.0, 200);
     }
 
-    let mut worker = start_worker(home.path(), &config);
-    let end = Instant::now() + Duration::from_secs(240);
-    let mut drafts = Vec::new();
-    for job in [&good_draft, &bad_draft, &hollow_draft] {
-        let verdict = loop {
+    let worker = start_worker(home.path(), &config);
+    let both = [&server, &worker];
+    for (job, expected) in [
+        (&good_draft, "passed"),
+        (&bad_draft, "failed"),
+        (&hollow_draft, "failed"),
+    ] {
+        let status = until(240, "no verdict on a draft", both, async || {
             let status = judged(&host, job).await;
-            if !matches!(status, TrustedJobStatus::Pending { .. }) {
-                break status;
-            }
-            let ended = worker.child.try_wait().unwrap().is_some();
-            assert!(
-                !ended && Instant::now() < end,
-                "no verdict; server:\n{}\nworker:\n{}",
-                server.log(),
-                worker.log()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        println!("{verdict:?}");
-        drafts.push(verdict);
-    }
-    let logs = format!("server:\n{}\nworker:\n{}", server.log(), worker.log());
-    for (status, expected) in drafts.iter().zip(["passed", "failed", "failed"]) {
+            (!matches!(status, TrustedJobStatus::Pending { .. })).then_some(status)
+        })
+        .await;
         let TrustedJobStatus::DraftCompleted {
             outcome, worker_id, ..
-        } = status
+        } = &status
         else {
-            panic!("{status:?}\n{logs}");
+            panic!("{status:?}");
         };
-        assert_eq!(outcome, expected, "{status:?}\n{logs}");
+        assert_eq!(outcome, expected, "{status:?}\n{}", worker.log());
         assert_eq!(worker_id.as_deref(), Some(&*edge_worker_id(WORKER_TOKEN)));
     }
 
-    // The worker cannot export certificates and no central review is attached yet, so
-    // formal jobs wait. Once both exist, `good` has to end as a signed pass here.
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        for job in [&good, &bad] {
-            let status = judged(&host, job).await;
-            assert!(!says_passed(&status), "{status:?}");
-            let waiting = matches!(status, TrustedJobStatus::Pending { .. });
-            assert!(waiting, "{status:?}\n{logs}");
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // The certificate of the worker, seen on its way through the center.
+    let attachments = dir.path().join("edge").join("attachments");
+    let certificate = until(180, "no certificate", both, async || {
+        find_certificate(&attachments)
+    })
+    .await;
+    let status = until(400, "no verdict on a good proof", both, async || {
+        assert!(!says_passed(&judged(&host, &bad).await));
+        let status = judged(&host, &good).await;
+        (!matches!(status, TrustedJobStatus::Pending { .. })).then_some(status)
+    })
+    .await;
+    assert!(
+        matches!(&status, TrustedJobStatus::Completed { outcome, .. } if outcome == "passed"),
+        "{status:?}\n{}",
+        server.log()
+    );
+
+    // A second member presents that valid certificate as proof of the false statement.
+    Node::new(&server, OTHER_TOKEN).deliver(&certificate).await;
+    let admin = Host::new(server.address("admin"), ADMIN);
+    until(120, "the center did not refuse it", both, async || {
+        let (status, metrics) = admin.get("/metrics").await;
+        assert_eq!(status, 200);
+        metrics
+            .contains("pmev_central_reviews_total{result=\"invalid\"} 1\n")
+            .then_some(())
+    })
+    .await;
+    let status = judged(&host, &bad).await;
+    assert!(
+        matches!(status, TrustedJobStatus::Pending { .. }),
+        "{status:?}\n{}",
+        server.log()
+    );
+    println!("server:\n{}\nworker:\n{}", server.log(), worker.log());
     assert!(!server.log().contains(WORKER_TOKEN) && !worker.log().contains(WORKER_TOKEN));
 }

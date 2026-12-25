@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 13e7e92..34c48c9 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2745,7 +2745,7 @@ impl Store {
+                 conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
+                     .execute([held.job_id])?;
+             }
+-            requeue(conn, &held, Charge::GiveBack, now).map(drop)
++            requeue(conn, &held, Charge::Keep, now).map(drop)
+         })
+     }
+ 

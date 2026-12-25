@@ -1518,12 +1518,14 @@ mod tests {
                 data,
                 "{name}"
             );
-            // 忙的对端会再问几次，其余只问一次。
-            let hits = rogue.hits();
-            assert!(
-                hits == 1 || (name == "always busy" && hits < 25),
-                "{name} {hits}"
-            );
+            // 忙的对端在等待期内会反复询问，其余只问一次。
+            let hits = rogue.hits() as u128;
+            let most = if name == "always busy" {
+                BUSY_PATIENCE.as_millis() / BUSY_RETRY.as_millis() + 2
+            } else {
+                1
+            };
+            assert!((1..=most).contains(&hits), "{name} {hits}");
             assert_eq!(server.ranges(), [0..G * 6], "{name}");
         }
     }
@@ -1857,16 +1859,17 @@ mod tests {
     }
 
     /// 多节点压力测试：`PMEV_SWARM_NODES`（默认 100）个节点同时拉取同一个包，
-    /// `PMEV_SWARM_SEEDS`（默认 50）个节点已有该包，每个节点只认识其中 16 个。
+    /// `PMEV_SWARM_SEEDS`（默认 100）个节点已有该包，每个节点只认识其中 16 个。
+    /// 每个来源最多上传 2 MB/s。来源少于下载者时，一部分节点等不到名额，会按设计改走 HTTPS。
     #[test]
-    #[ignore = "starts 150 nodes and moves 1 GB over loopback"]
+    #[ignore = "starts 200 nodes and moves 1 GB over loopback"]
     fn many_nodes_fetch_concurrently() {
         let env = |name, default: usize| {
             let value = std::env::var(name).ok();
             value.map_or(default, |value| value.parse().unwrap())
         };
         let count = env("PMEV_SWARM_NODES", 100);
-        let seeds = env("PMEV_SWARM_SEEDS", 50);
+        let seeds = env("PMEV_SWARM_SEEDS", 100);
         let pack = big_pack(env("PMEV_SWARM_PACK_MIB", 10) * MIB);
         let server = http_server(&pack.lcas);
         let seeds: Vec<_> = (0..seeds).map(|_| Node::seeding(&pack)).collect();

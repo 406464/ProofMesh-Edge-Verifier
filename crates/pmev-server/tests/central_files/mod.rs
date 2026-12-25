@@ -1,0 +1,202 @@
+//! The files of a central review as an operator would lay them out: a Lean installation
+//! reduced to its programs and `Init`, both kernels, signed manifests and the JSON file
+//! that names them all.
+
+use ed25519_dalek::SigningKey;
+use pmev_cas::packfile::{
+    sign_manifest, Codec, FileEntry, FileKind, Manifest, ModuleEntry, ModuleLayout,
+};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MIB: u64 = 1 << 20;
+/// Only needed by clang.
+const UNUSED: [&str; 3] = ["libLLVM", "libclang", "zlib"];
+
+/// A path from the environment. Missing tools must never look like success.
+pub fn setting(name: &str) -> PathBuf {
+    std::env::var_os(name).expect(name).into()
+}
+
+pub fn sha256(path: &Path) -> String {
+    hex::encode(Sha256::digest(fs::read(path).unwrap()))
+}
+
+/// Files below `root` by relative path with `/`, sorted.
+fn files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let mut open = vec![(String::new(), root.to_owned())];
+    while let Some((prefix, dir)) = open.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{prefix}{}", entry.file_name().to_str().unwrap());
+            if entry.path().is_dir() {
+                open.push((format!("{name}/"), entry.path()));
+            } else {
+                found.push((name, entry.path()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn is_native(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap();
+    relative.starts_with("bin/")
+        || [".exe", ".dll", ".so", ".dylib"]
+            .iter()
+            .any(|end| name.ends_with(end))
+        || name.contains(".so.")
+}
+
+fn needed(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap();
+    if is_native(relative) {
+        let program = name.starts_with("lean") && name.ends_with(std::env::consts::EXE_SUFFIX);
+        return (program || name.ends_with(".dll") || name.contains(".so"))
+            && !UNUSED.iter().any(|unused| name.starts_with(unused));
+    }
+    relative.strip_prefix("lib/lean/Init").is_some_and(|rest| {
+        rest.starts_with(['/', '.'])
+            && FileKind::ALL
+                .iter()
+                .any(|kind| name.ends_with(kind.extension()))
+    })
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::copy(from, to).unwrap();
+}
+
+/// Signs all modules below `dir` and returns its entry for `library`.
+fn sign_library(dir: &Path, name: &str, toolchain: &str, key: &SigningKey, out: &Path) -> Value {
+    let mut manifests = Vec::new();
+    let mut modules = Vec::new();
+    let mut offset = 0u64;
+    let mut seal = |modules: Vec<ModuleEntry>, size: u64| {
+        let pack_id = format!("{name}-{}", manifests.len());
+        let manifest = Manifest {
+            pack_id: pack_id.clone(),
+            toolchain: toolchain.into(),
+            epoch: 1,
+            lcas_len: size,
+            // The content lies unpacked in `dir` and is checked file by file.
+            lcas_root: blake3::hash(pack_id.as_bytes()),
+            dictionary: None,
+            modules,
+        };
+        let file = out.join(format!("{pack_id}.ltoc"));
+        fs::write(
+            &file,
+            sign_manifest(&manifest, std::slice::from_ref(key)).unwrap(),
+        )
+        .unwrap();
+        manifests.push(json!({
+            "file": file,
+            "pack_id": pack_id,
+            "bao_root": manifest.lcas_root.to_hex().to_string(),
+            "size": size,
+        }));
+    };
+    for (relative, _) in files(dir) {
+        let Some(module) = relative.strip_suffix(".olean") else {
+            continue;
+        };
+        // A pack holds at most 512 MiB.
+        if offset > 350 * MIB {
+            seal(std::mem::take(&mut modules), offset);
+            offset = 0;
+        }
+        let mut parts = Vec::new();
+        for kind in FileKind::ALL {
+            let Ok(data) = fs::read(dir.join(format!("{module}{}", kind.extension()))) else {
+                continue;
+            };
+            let len = data.len() as u64;
+            parts.push(FileEntry {
+                kind,
+                codec: Codec::Raw,
+                offset,
+                stored_len: len,
+                raw_len: len,
+                hash: blake3::hash(&data),
+                target_base_addr: 0x10_0000_0000 + offset * 16,
+            });
+            offset += len.next_multiple_of(4096);
+        }
+        let sidecars = parts.iter().any(|file| file.kind == FileKind::OleanServer);
+        modules.push(ModuleEntry {
+            name: module.replace('/', "."),
+            layout: if sidecars {
+                ModuleLayout::WithSidecars
+            } else {
+                ModuleLayout::Plain
+            },
+            files: parts,
+        });
+    }
+    seal(modules, offset);
+    json!({ "dir": dir, "manifests": manifests })
+}
+
+/// Lays everything out below `dir` and returns the path for `PM_VERIFY_CENTRAL_REVIEW`.
+/// `extra` holds the modules of the environment outside of Lean itself.
+pub fn install(
+    dir: &Path,
+    environment_id: &str,
+    toolchain: &str,
+    extra: &[(&str, &[u8])],
+    key: &SigningKey,
+) -> PathBuf {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let lean = dir.join("lean");
+    for (relative, path) in files(&setting("PMEV_TEST_LEAN")) {
+        if needed(&relative) {
+            copy(&path, &lean.join(relative));
+        }
+    }
+    let program = |variable: &str, name: &str| {
+        let target = dir.join(name).join(format!("{name}{suffix}"));
+        copy(&setting(variable), &target);
+        json!({ "program": target, "sha256": sha256(&target) })
+    };
+    let modules = dir.join("modules");
+    for (name, object) in extra {
+        let file = modules.join(format!("{}.olean", name.replace('.', "/")));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, object).unwrap();
+    }
+    let native: Map<String, Value> = files(&lean)
+        .into_iter()
+        .filter(|(relative, _)| is_native(relative))
+        .map(|(relative, path)| (relative, sha256(&path).into()))
+        .collect();
+    let config = json!({
+        environment_id: {
+            "lean": lean,
+            "native": native,
+            "exporter": program("PMEV_KPROOF_EXPORT", "kproof-export"),
+            "library": [
+                sign_library(&lean.join("lib").join("lean"), "lean", toolchain, key, dir),
+                sign_library(&modules, "modules", toolchain, key, dir),
+            ],
+            "sieve": program("PMEV_SIEVE", "fast-lean-kernel"),
+            "replay": program("PMEV_REPLAY", "kproof-replay"),
+            "preload": ["Init"],
+            "resources": {
+                "kernel_threads": 2,
+                "kernel_memory_mb": 4096,
+                "compiler_memory_mb": 2048,
+                "startup_secs": 120,
+                "check_secs": 120,
+            },
+        },
+    });
+    let file = dir.join("central.json");
+    fs::write(&file, config.to_string()).unwrap();
+    file
+}

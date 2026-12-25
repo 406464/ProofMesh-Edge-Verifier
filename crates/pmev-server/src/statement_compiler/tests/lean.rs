@@ -15,13 +15,13 @@ use super::*;
 
 const EXPECTED: &str = "_private._stdin.0.proofMeshExecutorExpectedType_0";
 /// Only needed by clang.
-const UNUSED: [&str; 3] = ["libLLVM", "libclang", "zlib"];
+pub const UNUSED: [&str; 3] = ["libLLVM", "libclang", "zlib"];
 
-fn setting(name: &str) -> PathBuf {
+pub fn setting(name: &str) -> PathBuf {
     std::env::var_os(name).expect(name).into()
 }
 
-fn copy(from: &Path, to: &Path, keep: &dyn Fn(&str) -> bool) {
+pub fn copy(from: &Path, to: &Path, keep: &dyn Fn(&str) -> bool) {
     walk(from, "", 0, &mut |relative, path| {
         if keep(relative) {
             let target = to.join(relative);

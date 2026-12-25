@@ -86,7 +86,7 @@ impl Drop for Offer {
             let _: Result<(), ApiError> = gate
                 .run(move || {
                     if !trouble {
-                        let _ = store.decline(&lease, &worker, Some(pause_ms), now_ms());
+                        let _ = store.give_back(&lease, &worker, pause_ms, now_ms());
                     } else if store.postpone(&lease, &worker, pause_ms, now_ms())
                         == Ok(Postponed::Isolated)
                     {

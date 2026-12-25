@@ -23,7 +23,7 @@
 use crate::{
     canary_repo::end_canary,
     convert::{after, check, enum_text, int, parse_enum, small, uint},
-    dag_repo::DAG_CAPABILITY,
+    dag_repo::{DAG_CAPABILITY, DAG_MODULE_CAPABILITY},
     db::{Durability, Store, WriterCtx},
     error::{Result, StoreError},
     payload::{relative_path, sha256_hex, MAX_PAYLOAD_BYTES},
@@ -225,7 +225,7 @@ pub struct JobCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerReport {
     /// The source does not compile. A formal job needs `confirmations` different
-    /// members to say so.
+    /// members to say so, see also [`Store::let_center_confirm_failure`].
     Failed {
         detail: String,
         confirmations: u32,
@@ -255,10 +255,15 @@ pub enum WorkerReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceDecision {
-    /// Run again under the same attempt number. Neither value may be relaxed, and the
-    /// tier can rise to at most one above that of the reporting worker.
+    /// Run again under the same attempt number. No value may be relaxed, and neither
+    /// tier can rise to more than one above that of the reporting worker.
     Retry {
+        /// Smaller nodes may not run the job. Rises only on the word of a trusted node or
+        /// when another member ran out of memory as well, see decision D35.
         min_tier: MemoryTier,
+        /// Where the job should go if a node is there, at least `min_tier`. Kept for the
+        /// scheduler; claims do not look at it. Counted as an escalation when it rises.
+        preferred_tier: MemoryTier,
         trusted_only: bool,
     },
     /// The job ends as `infra_fault/resource_limit`.
@@ -269,6 +274,7 @@ pub enum ResourceDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobEscalation {
     pub min_tier: MemoryTier,
+    pub preferred_tier: MemoryTier,
     pub escalations: u32,
     pub escalation_allowed: bool,
     pub trusted_only: bool,
@@ -304,6 +310,8 @@ pub struct WaitingJob {
     /// End of the run budget. `None` before the first start.
     pub deadline_ms: Option<u64>,
     pub min_tier: MemoryTier,
+    /// See [`ResourceDecision::Retry`].
+    pub preferred_tier: MemoryTier,
     pub oom_escalations: u32,
     pub escalation_allowed: bool,
     pub trusted_only: bool,
@@ -409,7 +417,7 @@ pub struct MemberFaults {
 pub enum CentralAttempt {
     /// Go ahead. Counts from 1.
     Begun { number: u32 },
-    /// Do not check it again. The job needs an `infra_fault/environment` receipt now.
+    /// Do not check it again, call `dispute_evidence`.
     GaveUp,
 }
 
@@ -529,6 +537,7 @@ pub(crate) struct Held {
     attempts: u32,
     max_attempts: u32,
     min_tier: MemoryTier,
+    preferred_tier: MemoryTier,
     pub escalation_allowed: bool,
     trusted_only: bool,
     run_budget_ms: Option<i64>,
@@ -549,6 +558,11 @@ pub(crate) struct Held {
     submission: Option<(String, String)>,
     acquired_at_ms: i64,
     started_at_ms: Option<i64>,
+    center_confirms: bool,
+    /// Only machines of the center may run the job by now.
+    center_only: bool,
+    /// Granted once for a large certificate.
+    upload_extension_ms: Option<i64>,
     timeout_secs: u32,
     expires_at_ms: i64,
     released: bool,
@@ -577,7 +591,8 @@ impl Held {
                     l.submission_reply, l.acquired_at_ms, l.expires_at_ms,
                     l.released_at_ms IS NOT NULL, l.started_at_ms, j.timeout_secs, j.trusted_only,
                     j.run_budget_ms, l.trusted, l.central_attempts,
-                    j.transient_failures, j.created_at_ms, j.give_up_at_ms
+                    j.transient_failures, j.created_at_ms, j.give_up_at_ms, j.preferred_tier,
+                    l.upload_extension_ms, j.center_confirms, j.center_only
              FROM job_leases l JOIN jobs j USING (job_id) WHERE l.lease_id = ?1",
         )?;
         let mut rows = stmt.query([lease_id])?;
@@ -596,6 +611,7 @@ impl Held {
             attempts: small(r.get(8)?),
             max_attempts: small(r.get(9)?),
             min_tier: tier(r.get(10)?)?,
+            preferred_tier: tier(r.get(35)?)?,
             escalation_allowed: r.get(11)?,
             deadline_ms: r.get(12)?,
             run_budget_ms: r.get(29)?,
@@ -616,6 +632,9 @@ impl Held {
             expires_at_ms: r.get(24)?,
             released: r.get(25)?,
             started_at_ms: r.get(26)?,
+            upload_extension_ms: r.get(36)?,
+            center_confirms: r.get(37)?,
+            center_only: r.get(38)?,
             timeout_secs: small(r.get(27)?),
             trusted_only: r.get(28)?,
             trusted: r.get(30)?,
@@ -648,6 +667,36 @@ impl Held {
         Ok(held)
     }
 
+    /// Load a lease of a real job whose certificate the center has not judged yet.
+    fn with_certificate(conn: &Connection, lease: &LeaseRef, worker_id: &str) -> Result<Self> {
+        let held = Self::awaiting_verdict(conn, lease, worker_id)?;
+        if held.reported_outcome != Some(Outcome::Passed) {
+            return Err(StoreError::VerdictNotPermitted(
+                "no certificate was submitted",
+            ));
+        }
+        Ok(held)
+    }
+
+    fn set_central_attempts(&self, conn: &Connection, count: u32) -> Result<()> {
+        conn.prepare_cached("UPDATE job_leases SET central_attempts = ?2 WHERE lease_id = ?1")?
+            .execute(params![self.lease.lease_id, count])?;
+        Ok(())
+    }
+
+    /// Whether the members agree on a failure but no machine of the center ran the job yet.
+    fn failure_needs_center(&self, conn: &Connection) -> Result<bool> {
+        if !self.center_confirms || self.trusted || self.is_draft() {
+            return Ok(false);
+        }
+        Ok(conn
+            .prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1 AND trusted
+                    AND reported_outcome = 'failed')",
+            )?
+            .query_row([self.job_id], |r| r.get(0))?)
+    }
+
     fn live(&self, now: i64) -> Result<()> {
         if self.released {
             return Err(StoreError::StaleLease("lease is over"));
@@ -670,7 +719,10 @@ impl Held {
     /// Latest possible expiry of a run that began at `started_at`.
     fn run_cap(&self, started_at: i64, ctx: &WriterCtx) -> Result<i64> {
         let run_ms = u64::from(self.timeout_secs) * 1_000;
-        after(uint(started_at), run_ms.saturating_add(ctx.run_grace_ms))
+        let run_ms = run_ms
+            .saturating_add(ctx.run_grace_ms)
+            .saturating_add(uint(self.upload_extension_ms.unwrap_or(0)));
+        after(uint(started_at), run_ms)
     }
 
     pub fn is_draft(&self) -> bool {
@@ -708,6 +760,47 @@ impl Held {
         } else {
             Charge::Keep
         })
+    }
+
+    /// Whether another member ran out of memory on the tier below `tier` or a larger one.
+    fn confirmed_below(&self, conn: &Connection, tier: MemoryTier) -> Result<bool> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1
+                    AND lease_state = 'oom_escalated' AND worker_tier + 1 >= ?2
+                    AND member_id <> ?3 COLLATE NOCASE)",
+            )?
+            .query_row(params![self.job_id, tier.as_u8(), self.member_id], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Call when the worker lets go of a lease it never started. The first time may be bad
+    /// luck of one machine. After that the whole member has to wait, or its machines would
+    /// take turns and nobody else would get the job. Returns whether that is the case.
+    fn mark_hoarded(&self, conn: &Connection) -> Result<bool> {
+        if self.trusted {
+            return Ok(false);
+        }
+        let hoarded = conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1
+                    AND lease_state IN ('expired', 'declined') AND started_at_ms IS NULL
+                    AND NOT given_back AND member_id = ?2 COLLATE NOCASE)",
+            )?
+            .query_row(params![self.job_id, self.member_id], |r| r.get(0))?;
+        if hoarded {
+            conn.prepare_cached("UPDATE job_leases SET hoarded = 1 WHERE lease_id = ?1")?
+                .execute([&self.lease.lease_id])?;
+        }
+        Ok(hoarded)
+    }
+
+    /// The center ends the lease, so `mark_hoarded` does not look at it.
+    fn mark_given_back(&self, conn: &Connection) -> Result<()> {
+        conn.prepare_cached("UPDATE job_leases SET given_back = 1 WHERE lease_id = ?1")?
+            .execute([&self.lease.lease_id])?;
+        Ok(())
     }
 
     pub fn job_lease(&self) -> JobLease {
@@ -749,6 +842,10 @@ pub(crate) enum Bar {
     Worker(i64),
     /// All workers of the member, so that a new worker ID is no way around it.
     Member(i64),
+    Both {
+        worker: i64,
+        member: i64,
+    },
 }
 
 impl Bar {
@@ -775,6 +872,7 @@ pub(crate) fn release_lease(
         Bar::Nobody => (0, 0),
         Bar::Worker(at) => (at, 0),
         Bar::Member(at) => (0, at),
+        Bar::Both { worker, member } => (worker, member),
     };
     conn.prepare_cached(
         "UPDATE job_leases SET lease_state = ?2, released_at_ms = ?3, retry_at_ms = ?4,
@@ -796,30 +894,16 @@ pub(crate) fn release_lease(
 }
 
 /// Put the job back into the queue. The lease is released already.
-fn requeue(
-    conn: &Connection,
-    held: &Held,
-    charge: Charge,
-    min_tier: MemoryTier,
-    now: i64,
-) -> Result<u32> {
+fn requeue(conn: &Connection, held: &Held, charge: Charge, now: i64) -> Result<u32> {
     let attempts = match charge {
         Charge::Keep => held.attempts,
         Charge::GiveBack => held.attempts.saturating_sub(u32::from(held.charged)),
     };
-    let escalated = min_tier > held.min_tier;
     conn.prepare_cached(
-        "UPDATE jobs SET state = 'queued', authoritative_attempts = ?2, min_memory_tier = ?3,
-                infra_oom_escalations = infra_oom_escalations + ?4, updated_at_ms = ?5
+        "UPDATE jobs SET state = 'queued', authoritative_attempts = ?2, updated_at_ms = ?3
          WHERE job_id = ?1",
     )?
-    .execute(params![
-        held.job_id,
-        attempts,
-        min_tier.as_u8(),
-        escalated,
-        now
-    ])?;
+    .execute(params![held.job_id, attempts, now])?;
     Ok(held.max_attempts.saturating_sub(attempts))
 }
 
@@ -1109,9 +1193,9 @@ pub(crate) fn insert_job(
             submitter_member_id, allow_sorry, canary_kind, required_closure_id, minhash_a1,
             minhash_a2, minhash_a3, priority, min_memory_tier, est_peak_ram_mb, timeout_secs,
             verification_mode, escalation_allowed, run_budget_ms, max_attempts, created_at_ms,
-            updated_at_ms)
+            updated_at_ms, preferred_tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?32)",
+            ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?32, ?25)",
     )?
     .execute(params![
         job.lane_id,
@@ -1400,7 +1484,7 @@ impl Store {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT job_id, min_memory_tier, infra_oom_escalations, escalation_allowed,
-                        trusted_only, escalation_state, first_started_at_ms
+                        trusted_only, escalation_state, first_started_at_ms, preferred_tier
                  FROM jobs WHERE lane_id = ?1 AND request_id = ?2 AND canary_kind IS NULL",
             )?;
             let mut rows = stmt.query([lane_id, request_id])?;
@@ -1410,6 +1494,7 @@ impl Store {
             Ok(Some(JobEscalation {
                 excluded_members: texts(conn, EXCLUDED_MEMBERS, [r.get::<_, i64>(0)?])?,
                 min_tier: tier(r.get(1)?)?,
+                preferred_tier: tier(r.get(7)?)?,
                 escalations: small(r.get(2)?),
                 escalation_allowed: r.get(3)?,
                 trusted_only: r.get(4)?,
@@ -1466,6 +1551,7 @@ impl Store {
                     created_at_ms: uint(cursor.created_at_ms),
                     deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
                     min_tier: tier(r.get(12)?)?,
+                    preferred_tier: tier(r.get(18)?)?,
                     oom_escalations: small(r.get(13)?),
                     escalation_allowed: r.get(14)?,
                     trusted_only: r.get(15)?,
@@ -1626,7 +1712,8 @@ fn candidate_sql(named: bool) -> String {
            AND (j.submitter_member_id IS NULL
                 OR j.submitter_member_id <> :member COLLATE NOCASE)
            AND j.isolated = 0 AND j.hold_until_ms <= :now
-           AND (:trusted OR NOT j.trusted_only AND j.authoritative_attempts < j.max_attempts)
+           AND (:trusted OR NOT j.trusted_only AND NOT j.center_only
+                AND j.authoritative_attempts < j.max_attempts)
            AND j.environment_id IN (SELECT value FROM json_each(:environments))
            AND NOT EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = j.job_id AND (
                 (l.worker_id = :worker AND l.retry_at_ms > :now)
@@ -1640,8 +1727,8 @@ const WAITING_SQL: &str =
     "SELECT job_id, priority, created_at_ms, request_id, capability, environment_id,
             required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
             min_memory_tier, infra_oom_escalations, escalation_allowed,
-            trusted_only OR authoritative_attempts >= max_attempts,
-            submitter_member_id, first_started_at_ms
+            trusted_only OR center_only OR authoritative_attempts >= max_attempts,
+            submitter_member_id, first_started_at_ms, preferred_tier
      FROM jobs INDEXED BY idx_jobs_waiting
      WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
        AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
@@ -1846,6 +1933,36 @@ impl Store {
         })
     }
 
+    /// Let a started lease be renewed for longer, because its worker began to upload a
+    /// large certificate, see decision D36. Compute `extension_ms` from the checked size.
+    /// Works once per lease: the first value stands and later calls change nothing.
+    /// Returns the latest time the lease can be renewed to. This does not renew it.
+    pub fn extend_for_upload(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        extension_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64> {
+        check_lease(lease, worker_id)?;
+        check(extension_ms <= MAX_TTL_MS, "invalid extension_ms")?;
+        let (now, extension) = (int(now_ms)?, int(extension_ms)?);
+        let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
+        self.write(Durability::Normal, move |conn, ctx| {
+            let mut held = Held::fenced(conn, &lease, &worker_id)?;
+            held.running(now)?;
+            let started_at = held.started_at_ms.ok_or(StoreError::NotStarted)?;
+            if held.upload_extension_ms.is_none() {
+                conn.prepare_cached(
+                    "UPDATE job_leases SET upload_extension_ms = ?2 WHERE lease_id = ?1",
+                )?
+                .execute(params![held.lease.lease_id, extension])?;
+                held.upload_extension_ms = Some(extension);
+            }
+            Ok(uint(held.run_cap(started_at, ctx)?))
+        })
+    }
+
     /// Extend a lease to `now + ttl`, but not beyond `max_unstarted_ms` after the
     /// claim or, once started, the job's timeout plus `run_grace_ms` after the start
     /// (both in [`StoreOptions`](crate::StoreOptions)). Returns the time it expires.
@@ -1875,14 +1992,40 @@ impl Store {
         })
     }
 
-    /// Give a lease back before `start`. Costs no attempt. The worker may not claim
-    /// this job again before `retry_after_ms` has passed; `None` means never.
+    /// The node gives a lease back before `start`. Costs no attempt. The worker may not
+    /// claim this job again before `retry_after_ms` has passed; `None` means never.
+    /// Counts like a lease that expired unstarted: from the second one for this job on,
+    /// the whole member waits and it adds to `member_faults`, see decision D35.
     /// Repeating the call succeeds.
     pub fn decline(
         &self,
         lease: &LeaseRef,
         worker_id: &str,
         retry_after_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.hand_back(lease, worker_id, retry_after_ms, false, now_ms)
+    }
+
+    /// The center takes an unstarted lease back for reasons of its own, for example
+    /// because it could not be delivered. Like `decline`, but never held against the
+    /// member. See `postpone` for trouble with the job itself.
+    pub fn give_back(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        retry_after_ms: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.hand_back(lease, worker_id, Some(retry_after_ms), true, now_ms)
+    }
+
+    fn hand_back(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        retry_after_ms: Option<u64>,
+        by_center: bool,
         now_ms: u64,
     ) -> Result<()> {
         check_lease(lease, worker_id)?;
@@ -1892,7 +2035,7 @@ impl Store {
             None => NEVER,
         };
         let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
-        self.write(Durability::Normal, move |conn, _| {
+        self.write(Durability::Normal, move |conn, ctx| {
             let held = Held::fenced(conn, &lease, &worker_id)?;
             if held.lease_state == LeaseState::Declined {
                 return Ok(());
@@ -1901,20 +2044,24 @@ impl Store {
             if held.lease_state != LeaseState::Claimed {
                 return Err(StoreError::AlreadyStarted);
             }
+            let bar = if by_center {
+                held.mark_given_back(conn)?;
+                Bar::Worker(retry_at)
+            } else if held.mark_hoarded(conn)? {
+                Bar::Both {
+                    worker: retry_at,
+                    member: after(now_ms, ctx.member_backoff_ms)?,
+                }
+            } else {
+                Bar::Worker(retry_at)
+            };
             let none = Reported::default();
-            release_lease(
-                conn,
-                &held,
-                LeaseState::Declined,
-                Bar::Worker(retry_at),
-                &none,
-                now,
-            )?;
+            release_lease(conn, &held, LeaseState::Declined, bar, &none, now)?;
             if held.canary && retry_at == NEVER {
                 // No other worker may take it.
                 return end_canary(conn, held.job_id, now);
             }
-            requeue(conn, &held, Charge::Keep, held.min_tier, now).map(drop)
+            requeue(conn, &held, Charge::Keep, now).map(drop)
         })
     }
 }
@@ -2029,13 +2176,14 @@ impl Store {
                 return Err(StoreError::AlreadyStarted);
             }
             let none = Reported::default();
+            held.mark_given_back(conn)?;
             release_lease(conn, &held, LeaseState::Declined, Bar::Nobody, &none, now)?;
             let count = held.transient_failures.saturating_add(1);
             let isolated = answer(count) == Postponed::Isolated;
             if isolated && held.canary {
                 end_canary(conn, held.job_id, now)?;
             } else {
-                requeue(conn, &held, Charge::Keep, held.min_tier, now)?;
+                requeue(conn, &held, Charge::Keep, now)?;
             }
             conn.prepare_cached(
                 "UPDATE jobs SET transient_failures = ?2, hold_until_ms = ?3, isolated = ?4
@@ -2096,23 +2244,31 @@ impl Store {
             let (runs, faults) = conn
                 .prepare_cached(
                     "SELECT COUNT(*), COALESCE(SUM(
-                        l.fault AND l.reported_failure_class <> 'resource_limit'), 0)
+                        l.fault AND l.reported_failure_class IS NOT 'resource_limit'), 0)
                      FROM job_leases l JOIN jobs j USING (job_id)
                      WHERE l.member_id = ?1 COLLATE NOCASE AND l.started_at_ms >= ?2
                        AND l.ip_prefix_16 <> 'center'
                        AND j.capability <> 'lean4:l1-draft'",
                 )?
                 .query_row(params![member_id, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let hoarded: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM job_leases l JOIN jobs j USING (job_id)
+                     WHERE l.hoarded AND l.member_id = ?1 COLLATE NOCASE
+                       AND l.released_at_ms >= ?2 AND j.capability <> 'lean4:l1-draft'",
+                )?
+                .query_row(params![member_id, since], |r| r.get(0))?;
             Ok(MemberFaults {
-                runs: small(runs),
-                faults: small(faults),
+                runs: small(runs).saturating_add(small(hoarded)),
+                faults: small(faults).saturating_add(small(hoarded)),
             })
         })
     }
 
     /// End a job that can never be served, for example because its payload is missing or
     /// damaged. It is not dispatched again. A formal job then needs an `infra_fault`
-    /// receipt through `complete`. After an error that may pass, use `decline` instead.
+    /// receipt through `complete`. Also works while a certificate waits for the center.
+    /// After an error that may pass, use `postpone` or `postpone_verification` instead.
     pub fn abandon(
         &self,
         lease: &LeaseRef,
@@ -2167,7 +2323,11 @@ impl Store {
         let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
             let mut held = Held::fenced(conn, &lease, &worker_id)?;
-            held.running(now)?;
+            if outcome == Outcome::InfraFault && held.lease_state == LeaseState::Submitted {
+                Held::with_certificate(conn, &lease, &worker_id)?;
+            } else {
+                held.running(now)?;
+            }
             if held.canary && outcome != Outcome::InfraFault {
                 return Err(StoreError::VerdictNotPermitted("job is a canary"));
             }
@@ -2213,8 +2373,15 @@ fn apply_report(
                        AND member_id <> ?2 COLLATE NOCASE",
                 )?
                 .query_row(params![held.job_id, held.member_id], |r| r.get(0))?;
-            if held.is_draft() || small(others) + 1 >= *confirmations {
+            let confirmed = held.is_draft()
+                || small(others) + 1 >= *confirmations
+                || held.trusted && held.center_only;
+            if confirmed && !held.failure_needs_center(conn)? {
                 return conclude(conn, ctx, held, &reported, now);
+            }
+            if confirmed {
+                conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
+                    .execute([held.job_id])?;
             }
             release_lease(
                 conn,
@@ -2224,7 +2391,7 @@ fn apply_report(
                 &reported,
                 now,
             )?;
-            requeue(conn, held, Charge::GiveBack, held.min_tier, now)?;
+            requeue(conn, held, Charge::GiveBack, now)?;
             Ok(SubmitOutcome::AwaitingConfirmation)
         }
         WorkerReport::OomExceededTier {
@@ -2240,31 +2407,41 @@ fn apply_report(
             };
             let ResourceDecision::Retry {
                 min_tier,
+                preferred_tier,
                 trusted_only,
             } = *next
             else {
                 return conclude(conn, ctx, held, &reported, now);
             };
-            let rises = min_tier > held.min_tier;
-            let highest = held.min_tier.max(held.worker_tier).next();
+            let escalated = preferred_tier > held.preferred_tier;
+            let may_become = |new: MemoryTier, old| {
+                let highest = held.worker_tier.next();
+                new == old
+                    || new > old && held.escalation_allowed && highest.is_some_and(|t| new <= t)
+            };
             check(
-                min_tier >= held.min_tier
-                    && (!rises
-                        || held.escalation_allowed && highest.is_some_and(|t| min_tier <= t))
-                    && (trusted_only || !held.trusted_only),
+                may_become(min_tier, held.min_tier)
+                    && may_become(preferred_tier, held.preferred_tier)
+                    && min_tier <= preferred_tier
+                    && (trusted_only || !held.trusted_only)
+                    && (min_tier == held.min_tier
+                        || held.trusted
+                        || held.confirmed_below(conn, min_tier)?),
                 "escalation not permitted",
             )?;
             if held.is_draft() && held.is_final(now) {
                 return conclude(conn, ctx, held, &reported, now);
             }
-            let outcome = SubmitOutcome::Escalated { tier: min_tier };
+            let outcome = SubmitOutcome::Escalated {
+                tier: preferred_tier,
+            };
             if held.canary {
                 // Its only worker is too small or excluded now.
                 conclude(conn, ctx, held, &reported, now)?;
                 return Ok(outcome);
             }
-            // A larger tier keeps this worker away already.
-            let bar = if rises {
+            // Too small from now on, or it has to wait for its next try.
+            let bar = if min_tier > held.worker_tier {
                 Bar::Nobody
             } else {
                 Bar::Worker(after(uint(now), ctx.retry_backoff_ms)?)
@@ -2273,10 +2450,19 @@ fn apply_report(
             conn.prepare_cached("UPDATE job_leases SET member_excluded = ?2 WHERE lease_id = ?1")?
                 .execute(params![held.lease.lease_id, exclude_member])?;
             conn.prepare_cached(
-                "UPDATE jobs SET trusted_only = ?2, escalation_state = ?3 WHERE job_id = ?1",
+                "UPDATE jobs SET trusted_only = ?2, escalation_state = ?3, min_memory_tier = ?4,
+                        preferred_tier = ?5, infra_oom_escalations = infra_oom_escalations + ?6
+                 WHERE job_id = ?1",
             )?
-            .execute(params![held.job_id, trusted_only, state])?;
-            requeue(conn, held, Charge::GiveBack, min_tier, now)?;
+            .execute(params![
+                held.job_id,
+                trusted_only,
+                state,
+                min_tier.as_u8(),
+                preferred_tier.as_u8(),
+                escalated
+            ])?;
+            requeue(conn, held, Charge::GiveBack, now)?;
             Ok(outcome)
         }
         WorkerReport::InfraFault {
@@ -2300,7 +2486,7 @@ fn apply_report(
                 &reported,
                 now,
             )?;
-            let remaining_attempts = requeue(conn, held, charge, held.min_tier, now)?;
+            let remaining_attempts = requeue(conn, held, charge, now)?;
             Ok(SubmitOutcome::Requeued { remaining_attempts })
         }
         WorkerReport::DraftPassed { detail } => {
@@ -2360,7 +2546,8 @@ impl Store {
     ///
     /// `worker_id` is the worker holding the lease. The receipt may name another one,
     /// because specialized lanes report a canonical worker. Once a quorum was opened on
-    /// the lease, only `infra_fault` is accepted.
+    /// the lease, only `infra_fault` is accepted. Nothing is accepted for `lean4:dag-module`
+    /// until the DAG lanes are enabled.
     pub fn complete(
         &self,
         lease: &LeaseRef,
@@ -2393,6 +2580,11 @@ impl Store {
                 return Err(StoreError::VerdictNotPermitted("job is a canary"));
             }
             let receipt = check_receipt(&held, &signed)?;
+            if receipt.capability == DAG_MODULE_CAPABILITY {
+                return Err(StoreError::VerdictNotPermitted(
+                    "modules of a dag are not signed yet",
+                ));
+            }
             let result = DraftResult {
                 outcome: receipt.outcome,
                 failure_class: receipt.failure_class,
@@ -2428,6 +2620,69 @@ impl Store {
         })
     }
 
+    /// Members must not refute this job on their own, see decision D41. Call before
+    /// `submit` of a failure if a machine of the center is there that can run the job.
+    /// Once enough members agree, only such a machine (`ClaimFilter::trusted`) can claim
+    /// it, and its result decides. Not undone when that machine goes away: the job then
+    /// waits until its limit and ends as `infra_fault/environment`.
+    pub fn let_center_confirm_failure(&self, lane_id: &str, request_id: &str) -> Result<()> {
+        let (lane_id, request_id) = (lane_id.to_owned(), request_id.to_owned());
+        self.write(Durability::Normal, move |conn, _| {
+            let found = conn
+                .prepare_cached(
+                    "UPDATE jobs SET center_confirms = 1 WHERE lane_id = ?1 AND request_id = ?2",
+                )?
+                .execute(params![lane_id, request_id])?;
+            if found == 0 {
+                return Err(StoreError::UnknownJob);
+            }
+            Ok(())
+        })
+    }
+
+    /// The center cannot decide about a certificate, or its kernels disagree, see
+    /// decisions D34 and D40. Counts as a fault of the node, so its member has to wait and
+    /// pays one attempt at most, but is not barred for good. The job goes on with others.
+    /// It ends, and the answer is `NeedsReceipt`, only if that happened to a certificate of
+    /// another member as well, or on the last try of a machine of the center.
+    pub fn dispute_evidence(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<SubmitOutcome> {
+        check_lease(lease, worker_id)?;
+        check_detail(Some(detail))?;
+        let now = int(now_ms)?;
+        let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
+        self.write(Durability::Full, move |conn, ctx| {
+            let held = Held::with_certificate(conn, &lease, &worker_id)?;
+            conn.prepare_cached("UPDATE job_leases SET disputed = 1 WHERE lease_id = ?1")?
+                .execute([&held.lease.lease_id])?;
+            let others: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM job_leases WHERE job_id = ?1 AND disputed
+                        AND member_id <> ?2 COLLATE NOCASE)",
+                )?
+                .query_row(params![held.job_id, held.member_id], |r| r.get(0))?;
+            if others {
+                held.blame(conn)?;
+                let reported = Reported {
+                    outcome: Some(Outcome::InfraFault),
+                    failure_class: Some(FailureClass::Environment),
+                    detail: Some(&detail),
+                };
+                return conclude(conn, ctx, &held, &reported, now);
+            }
+            let report = WorkerReport::InfraFault {
+                failure_class: FailureClass::Environment,
+                detail: Some(detail),
+            };
+            apply_report(conn, ctx, &held, &report, now)
+        })
+    }
+
     /// The certificate of a job in `verifying_central` proves nothing: it is damaged or
     /// forged. That does not refute the statement, so the job goes back to the queue at
     /// no cost, and this member never gets it again. Not for trouble of the center
@@ -2437,6 +2692,30 @@ impl Store {
         lease: &LeaseRef,
         worker_id: &str,
         detail: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.reject_certificate(lease, worker_id, detail, false, now_ms)
+    }
+
+    /// Like `reject_evidence`, and from now on only a machine of the center
+    /// (`ClaimFilter::trusted`) can claim the job, whose result decides. For the second
+    /// member with a worthless certificate, if such a machine is there, see decision D41.
+    pub fn reject_evidence_for_center(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.reject_certificate(lease, worker_id, detail, true, now_ms)
+    }
+
+    fn reject_certificate(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        detail: &str,
+        for_center: bool,
         now_ms: u64,
     ) -> Result<()> {
         check_lease(lease, worker_id)?;
@@ -2462,15 +2741,18 @@ impl Store {
                 "UPDATE job_leases SET evidence_rejected_at_ms = ?2 WHERE lease_id = ?1",
             )?
             .execute(params![held.lease.lease_id, now])?;
-            requeue(conn, &held, Charge::GiveBack, held.min_tier, now).map(drop)
+            if for_center {
+                conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
+                    .execute([held.job_id])?;
+            }
+            requeue(conn, &held, Charge::GiveBack, now).map(drop)
         })
     }
 
     /// Call right before each check of a submitted certificate, when the kernel is ready
     /// to take it. Counted before the work, so a certificate that brings the center down
-    /// is counted too. After `max_central_attempts` the job gets `GaveUp`: its report
-    /// becomes `infra_fault/environment` and waits for a receipt like any other. That
-    /// is no fault of the worker.
+    /// is counted too. After `max_central_attempts` the answer is `GaveUp` and nothing
+    /// changes: hand the job to another member with `dispute_evidence`.
     pub fn begin_verification(
         &self,
         lease: &LeaseRef,
@@ -2478,46 +2760,47 @@ impl Store {
         now_ms: u64,
     ) -> Result<CentralAttempt> {
         check_lease(lease, worker_id)?;
-        let now = int(now_ms)?;
+        int(now_ms)?;
         let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
-            let held = Held::awaiting_verdict(conn, &lease, &worker_id)?;
-            match held.reported_outcome {
-                Some(Outcome::Passed) => {}
-                Some(Outcome::InfraFault) => return Ok(CentralAttempt::GaveUp),
-                _ => {
-                    return Err(StoreError::VerdictNotPermitted(
-                        "no certificate was submitted",
-                    ))
-                }
+            let held = Held::with_certificate(conn, &lease, &worker_id)?;
+            if held.central_attempts >= ctx.max_central_attempts {
+                return Ok(CentralAttempt::GaveUp);
             }
-            if held.central_attempts < ctx.max_central_attempts {
-                let number = held.central_attempts + 1;
-                conn.prepare_cached(
-                    "UPDATE job_leases SET central_attempts = ?2 WHERE lease_id = ?1",
-                )?
-                .execute(params![held.lease.lease_id, number])?;
-                return Ok(CentralAttempt::Begun { number });
+            let number = held.central_attempts + 1;
+            held.set_central_attempts(conn, number)?;
+            Ok(CentralAttempt::Begun { number })
+        })
+    }
+
+    /// The center could not check a certificate for reasons of its own. Takes back the
+    /// count of the last `begin_verification`. The certificate stays where it is, for
+    /// another try, and the answer is `None`. Past the limit for the whole job, the job
+    /// ends as `infra_fault/environment` instead and needs a receipt. Neither is held
+    /// against the member.
+    pub fn postpone_verification(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<Option<SubmitOutcome>> {
+        check_lease(lease, worker_id)?;
+        check_detail(Some(detail))?;
+        let now = int(now_ms)?;
+        let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
+        self.write(Durability::Full, move |conn, ctx| {
+            let held = Held::with_certificate(conn, &lease, &worker_id)?;
+            held.set_central_attempts(conn, held.central_attempts.saturating_sub(1))?;
+            if held.give_up_at_ms.is_none_or(|at| now < at) {
+                return Ok(None);
             }
             let reported = Reported {
                 outcome: Some(Outcome::InfraFault),
                 failure_class: Some(FailureClass::Environment),
-                detail: Some("central_verification_failed"),
+                detail: Some(&detail),
             };
-            conn.prepare_cached(
-                "UPDATE job_leases SET reported_outcome = ?2, reported_failure_class = ?3,
-                        reported_detail = ?4
-                 WHERE lease_id = ?1",
-            )?
-            .execute(params![
-                held.lease.lease_id,
-                reported.outcome.as_ref().map(enum_text).transpose()?,
-                reported.failure_class.as_ref().map(enum_text).transpose()?,
-                reported.detail,
-            ])?;
-            conn.prepare_cached("UPDATE jobs SET updated_at_ms = ?2 WHERE job_id = ?1")?
-                .execute([held.job_id, now])?;
-            Ok(CentralAttempt::GaveUp)
+            conclude(conn, ctx, &held, &reported, now).map(Some)
         })
     }
 
@@ -2653,7 +2936,7 @@ fn expire(conn: &Connection, ctx: &mut WriterCtx, held: Held, now: i64) -> Resul
         failure_class: Some(FailureClass::Timeout),
         detail: Some(detail),
     };
-    let bar = if started {
+    let bar = if started || held.mark_hoarded(conn)? {
         Bar::after_fault(&held, ctx, now)?
     } else {
         Bar::Worker(after(uint(now), ctx.retry_backoff_ms)?)
@@ -2677,7 +2960,7 @@ fn expire(conn: &Connection, ctx: &mut WriterCtx, held: Held, now: i64) -> Resul
         )?;
         return Ok(Expired::Exhausted);
     }
-    requeue(conn, &held, charge, held.min_tier, now)?;
+    requeue(conn, &held, charge, now)?;
     Ok(Expired::Requeued)
 }
 
@@ -2716,10 +2999,10 @@ fn overdue(conn: &Connection, now: i64, limit: u32) -> Result<Vec<Overdue>> {
     })?;
     collect(
         "AND j.deadline_ms <= ?1 AND j.give_up_at_ms > ?1
-         AND (j.capability = 'lean4:l1-draft' OR NOT j.trusted_only AND 2 <= (
+         AND (j.capability = 'lean4:l1-draft' OR NOT j.trusted_only AND NOT j.center_only AND 2 <= (
             SELECT COUNT(DISTINCT o.member_id COLLATE NOCASE) FROM job_leases o
             WHERE o.job_id = j.job_id AND o.member_excluded
-              AND o.worker_tier >= j.min_memory_tier))
+              AND o.worker_tier >= j.preferred_tier))
          ORDER BY j.deadline_ms",
         |capability| {
             if capability == DRAFT_CAPABILITY {
@@ -2802,7 +3085,7 @@ pub(crate) fn take_back(conn: &Connection, job_id: i64, now: i64) -> Result<()> 
         &none,
         now,
     )?;
-    requeue(conn, &held, Charge::GiveBack, held.min_tier, now).map(drop)
+    requeue(conn, &held, Charge::GiveBack, now).map(drop)
 }
 
 /// Take all running leases away from a worker. The jobs lose no attempt, so a
@@ -2830,7 +3113,7 @@ pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64)
         if held.canary {
             end_canary(conn, held.job_id, now)?;
         } else {
-            requeue(conn, &held, Charge::GiveBack, held.min_tier, now)?;
+            requeue(conn, &held, Charge::GiveBack, now)?;
         }
         revoked += 1;
     }

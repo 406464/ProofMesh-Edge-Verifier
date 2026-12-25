@@ -11,6 +11,7 @@ use pmev_sandbox::outcome::Captured;
 use super::*;
 
 mod lean;
+mod mathlib;
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 /// `theorem t : 1 = 2`, which only looks like a finished export.

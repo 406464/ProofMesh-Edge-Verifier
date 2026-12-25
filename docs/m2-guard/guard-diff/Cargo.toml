@@ -1,0 +1,15 @@
+# 临时工具，不属于工作区。用法见上一级的 README.md。
+[package]
+name = "guard-diff"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+pmev-contract = { path = "../../../crates/pmev-contract" }
+# 旧仓须放在本仓同级目录；放在本仓里面时，cargo 会误用本仓的工作区清单。
+pm-executor = { path = "../../../../pm-verifier-42d4ff0/rust/crates/pm-executor" }
+pm-domain = { path = "../../../../pm-verifier-42d4ff0/rust/crates/pm-domain" }
+sha2 = "0.10"

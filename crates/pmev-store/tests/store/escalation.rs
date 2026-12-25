@@ -2,22 +2,27 @@ use crate::common::*;
 use pmev_contract::tier::MemoryTier::{self, T1_16G as T1, T2_32G as T2, T3_64G as T3};
 use pmev_store::*;
 
-fn report(min_tier: MemoryTier, trusted_only: bool, exclude: bool, state: &str) -> WorkerReport {
+/// What the scheduler decides after one untrusted report.
+fn report(preferred: MemoryTier, trusted_only: bool, exclude: bool, state: &str) -> WorkerReport {
+    decide(T1, preferred, trusted_only, exclude, state)
+}
+
+fn decide(
+    min_tier: MemoryTier,
+    preferred_tier: MemoryTier,
+    trusted_only: bool,
+    exclude: bool,
+    state: &str,
+) -> WorkerReport {
     WorkerReport::OomExceededTier {
         detail: "oom".into(),
         next: ResourceDecision::Retry {
             min_tier,
+            preferred_tier,
             trusted_only,
         },
         exclude_member: exclude,
         state: state.into(),
-    }
-}
-
-fn trusted(worker: &str) -> ClaimFilter {
-    ClaimFilter {
-        trusted: true,
-        ..filter(worker)
     }
 }
 
@@ -47,7 +52,8 @@ fn exclusion_and_trusted_only_survive_a_restart() {
         after,
         JobEscalation {
             first_started_at_ms: Some(T0),
-            min_tier: T2,
+            min_tier: T1,
+            preferred_tier: T2,
             escalations: 1,
             escalation_allowed: true,
             trusted_only: false,
@@ -84,28 +90,79 @@ fn decisions_can_only_tighten() {
     let f = Fixture::new();
     f.store.register_worker(profile("t2", T2), T0).unwrap();
     f.enqueue("r");
-    let lease = f.run("a", T0);
+    let tiers = || {
+        let state = f.store.escalation(LANE, "r").unwrap().unwrap();
+        (state.min_tier, state.preferred_tier, state.escalations)
+    };
     let refused = |lease: &JobLease, report| {
         let result = f.submit(lease, report, T0);
         assert!(matches!(result, Err(StoreError::Invalid(_))), "{result:?}");
     };
+    let lease = f.run("a", T0);
     refused(&lease, report(T3, false, true, "s"));
     refused(&lease, report(T2, false, true, ""));
     refused(&lease, report(T2, false, true, &"s".repeat(16 * 1_024 + 1)));
+    refused(&lease, decide(T2, T2, false, true, "s"));
     f.submit(&lease, report(T2, true, false, "s"), T0).unwrap();
-    let lease = f.store.claim(trusted("t2"), T0).unwrap().unwrap().lease;
-    f.store.start(&lease.lease_ref(), "t2", TTL, T0).unwrap();
+    assert_eq!(tiers(), (T1, T2, 1));
+
+    let lease = f.run_trusted("t2", T0);
     refused(&lease, report(T1, true, false, "s"));
     refused(&lease, report(T3, false, false, "s"));
-    let state = f.store.escalation(LANE, "r").unwrap().unwrap();
-    assert_eq!((state.min_tier, state.escalations), (T2, 1));
-    // The same tier again: free, but not at once for the same worker.
+    refused(&lease, decide(T3, T2, true, false, "s"));
+    // The same again: free, but not at once for the same worker.
     f.submit(&lease, report(T2, true, false, "s2"), T0).unwrap();
     assert_eq!(f.store.claim(trusted("t2"), T0), Ok(None), "backing off");
+    assert_eq!(tiers(), (T1, T2, 1));
+
+    // A trusted node needs nobody to confirm it.
+    let lease = f.run_trusted("t2", T0 + TTL);
+    f.submit(&lease, decide(T3, T3, true, false, "s3"), T0 + TTL)
+        .unwrap();
+    assert_eq!(tiers(), (T3, T3, 2));
     let state = f.store.escalation(LANE, "r").unwrap().unwrap();
-    assert_eq!((state.min_tier, state.escalations), (T2, 1));
     assert_eq!(state.excluded_members, [""; 0]);
     assert_eq!(f.attempts("r"), 0);
+}
+
+/// Decision D35. One false report used to take the job from everybody of that tier.
+#[test]
+fn one_member_cannot_move_a_job_out_of_reach() {
+    let f = Fixture::new();
+    let mut twin = profile("a2", T1);
+    twin.member_id = "MEMBER-A".into();
+    f.store.register_worker(twin, T0).unwrap();
+    f.enqueue("r");
+    let lease = f.run("a", T0);
+    let answer = f.submit(&lease, report(T2, false, true, "s"), T0);
+    assert_eq!(answer, Ok(SubmitOutcome::Escalated { tier: T2 }));
+    let f = f.reopen();
+    let job = &waiting(&f, T0)[0];
+    assert_eq!((job.min_tier, job.preferred_tier), (T1, T2));
+    assert_eq!(f.try_claim("a2", T0 + 1_000 * TTL), None, "excluded");
+
+    // Another honest node of the same size may try, and confirm.
+    let lease = f.run("b", T0);
+    f.submit(&lease, decide(T2, T2, false, true, "s"), T0)
+        .unwrap();
+    let job = &waiting(&f, T0)[0];
+    assert_eq!((job.min_tier, job.preferred_tier), (T2, T2));
+    assert_eq!(job.oom_escalations, 1, "it is the same step");
+    assert_eq!(f.try_claim("c", T0), None);
+}
+
+#[test]
+fn a_member_does_not_confirm_itself() {
+    let f = Fixture::new();
+    let mut twin = profile("a2", T1);
+    twin.member_id = "MEMBER-A".into();
+    f.store.register_worker(twin, T0).unwrap();
+    f.enqueue("r");
+    let lease = f.run("a", T0);
+    f.submit(&lease, report(T2, false, false, "s"), T0).unwrap();
+    let lease = f.run("a2", T0);
+    let answer = f.submit(&lease, decide(T2, T2, false, true, "s"), T0);
+    assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
 }
 
 #[test]

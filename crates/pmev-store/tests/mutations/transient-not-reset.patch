@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..19bc500 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -967,7 +967,7 @@ fn charge_start(
+     conn.prepare_cached(
+         "UPDATE jobs SET authoritative_attempts = ?2, updated_at_ms = ?3, deadline_ms = ?4,
+                 first_started_at_ms = COALESCE(first_started_at_ms, ?3), give_up_at_ms = ?5,
+-                transient_failures = 0
++                transient_failures = transient_failures
+          WHERE job_id = ?1",
+     )?
+     .execute(params![

@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index ba4aae3..872b0b8 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -2753,7 +2753,7 @@ impl Store {
+         self.write(Durability::Full, move |conn, ctx| {
+             let held = Held::with_certificate(conn, &lease, &worker_id)?;
+             held.set_central_attempts(conn, held.central_attempts.saturating_sub(1))?;
+-            if held.give_up_at_ms.is_none_or(|at| now < at) {
++            if true || held.give_up_at_ms.is_none_or(|at| now < at) {
+                 return Ok(None);
+             }
+             let reported = Reported {

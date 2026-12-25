@@ -16,8 +16,8 @@
 //! diverging verdicts:
 //!
 //! 1. Comments that Lean and the old text mask delimit differently are
-//!    `proof_rejected`. The old mask starts a comment inside the tokens `<-`, `//`
-//!    and `\/` when `-` follows, reads the character after `/-` that Lean skips, and
+//!    `proof_rejected`. The old mask starts a comment inside the tokens of
+//!    [`ABSORBING_TOKENS`] when `-` follows, reads the character after `/-` that Lean skips, and
 //!    treats `/--/` as closed. Code hidden that way escaped every scope check.
 //! 2. The reserved name `proofMeshExecutorExpectedType` is refused anywhere in the
 //!    source, comments included. The old guard searched only the masked text.
@@ -447,9 +447,27 @@ fn mask_comments(source: &str) -> Option<String> {
     (depth == 0).then_some(visible)
 }
 
+/// Tokens that can swallow the first character of a comment delimiter: all of Lean
+/// 4.36.0 and Mathlib v4.36.0 (`fc4f59e5`), scoped notation included. A test in
+/// `lean_tests` compares the list with these libraries; run it for every upgrade.
+/// Other libraries of a base may add more, which only the kernels make up for.
+const ABSORBING_TOKENS: [&str; 6] = ["//", "\\/", "<-", "</", "D-", "D/"];
+
+/// Length of the ASCII identifier at the start of `text`, 0 if there is none.
+fn ascii_identifier(text: &str) -> usize {
+    let first = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if !first(text.chars().next()) {
+        return 0;
+    }
+    text.char_indices()
+        .find(|&(at, c)| match c {
+            '.' => !first(text[at + 1..].chars().next()),
+            _ => !ascii_word(c) && !matches!(c, '\'' | '!' | '?'),
+        })
+        .map_or(text.len(), |(at, _)| at)
+}
+
 /// The same mask with the delimiters found the way Lean 4.36's lexer finds them.
-/// The multi-character tokens listed are the only ones, in Lean core and in Mathlib,
-/// that can absorb the first character of a delimiter.
 fn mask_comments_like_lean(source: &str) -> Option<String> {
     fn blank(visible: &mut String, text: &str) {
         visible.extend(text.chars().map(|c| if c == '\n' { c } else { ' ' }));
@@ -482,10 +500,10 @@ fn mask_comments_like_lean(source: &str) -> Option<String> {
         } else if rest.starts_with("-/") {
             return None;
         } else {
-            len = if ["//", "\\/", "<-"].iter().any(|t| rest.starts_with(t)) {
-                2
-            } else {
-                c.len_utf8()
+            // `D-` is a token of its own, but not at the end of `BAD-`.
+            len = match ABSORBING_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+                Some(token) => token.len(),
+                None => ascii_identifier(rest).max(c.len_utf8()),
             };
             visible.push_str(&rest[..len]);
         }

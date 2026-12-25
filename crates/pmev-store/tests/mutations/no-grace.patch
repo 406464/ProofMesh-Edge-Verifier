@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..730f9a5 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -956,7 +956,7 @@ fn charge_start(
+         // Whoever takes a job that waited all day must not end it with one fault.
+         let limit = after(uint(held.created_at_ms), ctx.job_limit_ms)?;
+         let grace = after(uint(now), MIN_JOB_LIMIT_MS)?;
+-        held.give_up_at_ms = Some(limit.max(grace));
++        let _ = grace; held.give_up_at_ms = Some(limit);
+     }
+     conn.prepare_cached(
+         "UPDATE job_leases SET lease_state = 'started', charged = 1, expires_at_ms = ?2,

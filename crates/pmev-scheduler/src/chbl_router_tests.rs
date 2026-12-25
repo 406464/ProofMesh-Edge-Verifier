@@ -387,6 +387,34 @@ fn smaller_tier_is_preferred_until_the_data_saving_is_large() {
     assert_eq!((p.worker_id.as_str(), p.missing_bytes), ("large", 0));
 }
 
+/// After one report of too little memory, see decision D35.
+#[test]
+fn a_preferred_tier_is_tried_first_but_binds_nobody() {
+    let mut r = Router::new();
+    add(&mut r, "small", T1, 1);
+    add(&mut r, "large", T3, 1);
+    let j = JobDemand {
+        preferred_tier: T2,
+        hold_until_ms: 30_000,
+        ..job(closure(0..4, 100))
+    };
+    // The saved download does not outweigh another run out of memory.
+    cache(&mut r, "small", 1, &j.closure);
+    assert_eq!(chosen(&mut r, &j, 0), "large");
+    // Online, but not asking for work: wait a little.
+    r.set_waiting("large", false);
+    assert_eq!(r.route(&j, 29_999), Route::NoCapacity);
+    assert_eq!(chosen(&mut r, &j, 30_000), "small");
+    // A larger node that may not run the job is no reason to wait.
+    let excluded = JobDemand {
+        excluded_members: vec!["m-large".into()],
+        ..j.clone()
+    };
+    assert_eq!(chosen(&mut r, &excluded, 0), "small");
+    r.remove("large");
+    assert_eq!(chosen(&mut r, &j, 0), "small");
+}
+
 #[test]
 fn bounded_load_holds_for_a_single_hot_closure() {
     let mut r = Router::new();

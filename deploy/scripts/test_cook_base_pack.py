@@ -8,8 +8,11 @@ pmev-pack needs `--features publisher`. The pack test is skipped without it.
 """
 
 import os
+import secrets
+import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -118,7 +121,7 @@ class CookTest(unittest.TestCase):
         seeds, public = [], []
         for index in range(3):  # test keys, never used elsewhere
             seeds.append(self.dir / f"key{index}")
-            seeds[-1].write_text(f"{index + 1:02x}" * 32 + "\n")
+            seeds[-1].write_text(secrets.token_hex(32) + "\n")
             run = subprocess.run([PACK, "public", str(seeds[-1])], capture_output=True, text=True, check=True)
             public.append(run.stdout.strip())
 
@@ -154,6 +157,66 @@ class CookTest(unittest.TestCase):
             self.assertNotEqual(unpack(f"bad{suffix}", 2, public).returncode, 0, suffix)
             self.assertFalse((self.dir / f"bad{suffix}" / "A.olean").exists(), suffix)
             target.write_bytes(good)
+
+    @unittest.skipUnless(PACK, "set PMEV_PACK")
+    def test_drafts_become_usable_only_after_enough_separate_signatures(self):
+        self.compile("L", LEGACY)
+        script = Path(__file__).with_name("cook_base_pack.py")
+        run = subprocess.run([sys.executable, str(script), "--lib", str(self.lib), "--out", str(self.dir / "out"),
+                              "--relocator", RELOCATE, "--packer", PACK, "--epoch", "7", "--level", "3"],
+                             capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("NOT SIGNED", run.stdout.splitlines()[-1])
+        self.assertFalse((self.dir / "out/packs").exists())
+        drafts = self.dir / "out/packs.draft"
+        name = "base-e7-0000.ltoc"
+        self.assertEqual({p.name for p in drafts.iterdir()},
+                         {"packs.tsv", "base-e7-0000.lcas", "base-e7-0000.obao", name + ".draft"})
+
+        def tool(*args, code: int = 0) -> subprocess.CompletedProcess:
+            run = subprocess.run([PACK, *map(str, args)], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+            return run
+
+        keys = [self.dir / f"key{index}" for index in range(3)]
+        for key in keys:
+            key.write_text(f"pmev-release-key-v1\n{secrets.token_hex(32)}\n")
+        public = [tool("public", key).stdout.strip() for key in keys]
+        tool("root", self.dir / "root1.draft", 1, 2, 2, *(f"base={key}" for key in public))
+        for index in (0, 1):
+            tool("sign", "--yes", keys[index], self.dir / f"r{index}", self.dir / "root1.draft")
+        tool("merge", self.dir, "-", self.dir / "r0", self.dir / "r1")
+        root = self.dir / "root1"
+
+        shown = tool("show", drafts).stdout
+        row = (drafts / "packs.tsv").read_text().split("\t")
+        for text in (name, row[1], row[3], "signed by  nobody", "combined BLAKE3"):
+            self.assertIn(text, shown)
+        for index in (0, 2):
+            tool("sign", "--yes", keys[index], self.dir / f"p{index}", drafts)
+
+        def unpack(toc: Path, out: str, code: int) -> str:
+            # What a worker does with this manifest, whatever the file was called.
+            packs = self.dir / f"{out}.packs"
+            shutil.copytree(drafts, packs)
+            shutil.copyfile(toc, packs / name)
+            return tool("unpack", packs, self.dir / out, 2, *public, code=code).stderr
+
+        self.assertIn("valid trusted signatures", unpack(drafts / f"{name}.draft", "none", 1))
+        self.assertIn("valid trusted signatures", unpack(self.dir / "p0" / f"{name}.part", "one", 1))
+        for parts in (["p0"], ["p0", "p0"]):
+            tool("merge", self.dir / "release", root, *(self.dir / part for part in parts), code=1)
+            self.assertFalse((self.dir / "release").exists())
+        merged = tool("merge", self.dir / "release", root, self.dir / "p0", self.dir / "p2").stdout
+        self.assertEqual(merged.splitlines()[-1], shown.splitlines()[-1])
+        signed, draft = (self.dir / "release" / name).read_bytes(), (drafts / f"{name}.draft").read_bytes()
+        # Signing only adds two 96-byte signatures; the manifest itself keeps every byte.
+        self.assertEqual(len(signed), len(draft) + 2 * 96)
+        body = tool("message", self.dir / "before", drafts / f"{name}.draft") and (self.dir / "before").read_bytes()
+        tool("message", self.dir / "after", self.dir / "release" / name)
+        self.assertEqual((self.dir / "after").read_bytes(), body)
+        unpack(self.dir / "release" / name, "good", 0)
+        self.assertEqual((self.dir / "good/L.olean").read_bytes(), (self.dir / "out/lib/lean/L.olean").read_bytes())
 
     def test_stripped_module_hides_a_forged_proof(self):
         """Why sidecars are mandatory: records the behaviour of the official tools."""

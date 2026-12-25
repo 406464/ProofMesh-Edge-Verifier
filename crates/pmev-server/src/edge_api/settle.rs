@@ -9,7 +9,8 @@ use crate::config::LaneConfig;
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::now_ms;
 use pmev_arbiter::receipt_signer::{receipt_worker_id, ReceiptSigner, SignerError};
-use pmev_contract::pm_v1::{FailureClass, Outcome, Receipt};
+use pmev_contract::lane::LeanLane;
+use pmev_contract::pm_v1::{FailureClass, Outcome, Receipt, Request};
 use pmev_store::{PendingVerification, Store, StoreError, Verdict};
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,31 +26,42 @@ const RECOVERY_RETRY: Duration = Duration::from_secs(1);
 /// recorded, and `run` tries again.
 const RECOVERY_ROUNDS: u32 = 10;
 
-struct LaneKeys {
-    signer: ReceiptSigner,
-    canonical_worker: Option<String>,
+pub(crate) struct LaneKeys {
+    pub signer: ReceiptSigner,
+    pub canonical_worker: Option<String>,
+    pub environment: String,
+}
+
+pub(crate) fn lane_keys(
+    state_dir: &Path,
+    lanes: &[LaneConfig],
+) -> Result<HashMap<String, LaneKeys>, SignerError> {
+    let load = |lane: &LaneConfig| {
+        let keys = LaneKeys {
+            signer: lane_signer(state_dir, lane)?,
+            canonical_worker: lane.canonical_worker_id.clone(),
+            environment: lane.environment.clone(),
+        };
+        Ok((lane.id.clone(), keys))
+    };
+    lanes.iter().map(load).collect()
+}
+
+/// Nothing may be signed for these jobs before the DAG lanes are enabled.
+pub(crate) fn is_dag(request: &Request) -> bool {
+    LeanLane::from_scope(&request.capability, &request.environment_id).is_some_and(LeanLane::is_dag)
 }
 
 pub struct Settler {
     store: Store,
-    lanes: Arc<HashMap<String, LaneKeys>>,
+    lanes: HashMap<String, LaneKeys>,
 }
 
 impl Settler {
     pub fn new(store: Store, state_dir: &Path, lanes: &[LaneConfig]) -> Result<Self, SignerError> {
-        let lanes = lanes
-            .iter()
-            .map(|lane| {
-                let keys = LaneKeys {
-                    signer: lane_signer(state_dir, lane)?,
-                    canonical_worker: lane.canonical_worker_id.clone(),
-                };
-                Ok((lane.id.clone(), keys))
-            })
-            .collect::<Result<_, SignerError>>()?;
         Ok(Self {
             store,
-            lanes: Arc::new(lanes),
+            lanes: lane_keys(state_dir, lanes)?,
         })
     }
 
@@ -141,6 +153,9 @@ impl Settler {
             .store
             .job(&item.lane_id, &item.lease.request_id)?
             .ok_or(StoreError::UnknownJob)?;
+        if is_dag(&job.request) {
+            return Err(StoreError::Invalid("dag verdicts are not signed yet"));
+        }
         let mut lease = item.lease.execution_lease();
         if let Some(canonical) = &keys.canonical_worker {
             lease.worker_id =
@@ -187,8 +202,14 @@ mod tests {
             ("PM_VERIFY_STATE", state.to_str().unwrap()),
             ("PM_VERIFY_BIND", "127.0.0.1:0"),
             ("PM_VERIFY_ENVIRONMENT", "env-v1"),
-            ("PM_VERIFY_SUBMIT_TOKEN", "unit-submit-token-0123456789abcdef-01"),
-            ("PM_VERIFY_RECEIPT_KEY", "unit-receipt-key-0123456789abcdef-001"),
+            (
+                "PM_VERIFY_SUBMIT_TOKEN",
+                "unit-submit-token-0123456789abcdef-01",
+            ),
+            (
+                "PM_VERIFY_RECEIPT_KEY",
+                "unit-receipt-key-0123456789abcdef-001",
+            ),
             ("PM_VERIFY_RECEIPT_KEY_ID", "k1"),
         ];
         let get = |name: &str| {
@@ -200,15 +221,19 @@ mod tests {
 
     /// A job whose worker reported, waiting for a receipt.
     fn reported(store: &Store, id: &str, report: WorkerReport) {
+        reported_as("lean4:l1", store, id, report);
+    }
+
+    fn reported_as(capability: &str, store: &Store, id: &str, report: WorkerReport) {
         let payload = json!({
             "request": {
                 "schema_version": 1, "request_id": id, "project_id": "p", "bench_id": "lean4",
                 "manifest_version": "m1", "work_id": "w", "work_version": 1, "delivery_id": "d",
-                "capability": "lean4:l1", "environment_id": "env-v1",
+                "capability": capability, "environment_id": "env-v1",
                 "content_sha256": super::super::sha256_hex(b"x"),
             },
             "source": "x", "signatures": ["theorem T : True"], "allowed_imports": [],
-            "submitter_member_id": "submitter",
+            "submitter_member_id": "submitter", "target_module": "T",
         });
         let job = NewJob {
             lane_id: "L1".into(),
@@ -220,7 +245,7 @@ mod tests {
         let filter = ClaimFilter {
             lane_id: "L1".into(),
             worker_id: "worker".into(),
-            capabilities: vec!["lean4:l1".into()],
+            capabilities: vec![capability.into()],
             ip_prefix_16: "203.0".into(),
             start_ttl_ms: 30_000,
             trusted: true,
@@ -229,7 +254,9 @@ mod tests {
             environment_ids: vec!["env-v1".into()],
         };
         let lease = store.claim(filter, now_ms()).unwrap().unwrap().lease;
-        store.start(&lease.lease_ref(), "worker", 60_000, now_ms()).unwrap();
+        store
+            .start(&lease.lease_ref(), "worker", 60_000, now_ms())
+            .unwrap();
         let submission = Submission {
             lease: lease.lease_ref(),
             worker_id: "worker".into(),
@@ -239,10 +266,8 @@ mod tests {
         store.submit(submission, now_ms()).unwrap();
     }
 
-    #[test]
-    fn a_pass_goes_beyond_a_batch_of_waiting_certificates() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+    fn store_in(dir: &Path) -> Store {
+        let store = Store::open(&dir.join("store"), StoreOptions::default()).unwrap();
         let profile = WorkerProfile {
             worker_id: "worker".into(),
             member_id: "member".into(),
@@ -258,6 +283,32 @@ mod tests {
             iroh_node_id: None,
         };
         store.register_worker(profile, now_ms()).unwrap();
+        store
+    }
+
+    #[test]
+    fn nothing_is_signed_for_a_module_of_a_dag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let failed = WorkerReport::Failed {
+            detail: "error: no".into(),
+            confirmations: 1,
+        };
+        reported_as("lean4:dag-module", &store, "module", failed.clone());
+        reported(&store, "leaf", failed);
+        let settler = Settler::new(store.clone(), dir.path(), &lanes(dir.path())).unwrap();
+        assert_eq!(settler.pass(), Ok(1));
+        let signed = |id: &str| {
+            let status = store.job_status("L1", id).unwrap().unwrap();
+            status.view.signed.is_some()
+        };
+        assert!(!signed("module") && signed("leaf"));
+    }
+
+    #[test]
+    fn a_pass_goes_beyond_a_batch_of_waiting_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
         // More than one batch that only the central review can end comes first.
         let waiting = 2 * BATCH + 1;
         for n in 0..waiting {

@@ -241,3 +241,43 @@ fn sources_live_as_long_as_a_dag_uses_them() {
         );
     }
 }
+
+/// The module itself would be easy to verify. Its receipt must wait for the whole lane.
+#[test]
+fn no_receipt_is_accepted_for_a_module() {
+    let f = Fixture::new();
+    let mut wants = filter("a");
+    wants.capabilities = vec!["lean4:dag-module".into()];
+    let rejected = Some(FailureClass::ProofRejected);
+    let broken = Some(FailureClass::Environment);
+    for (id, report, outcome, class) in [
+        ("passed", kproof(), Outcome::Passed, None),
+        ("failed", failed_alone(), Outcome::Failed, rejected),
+        ("faulty", kproof(), Outcome::InfraFault, broken),
+    ] {
+        let mut new = job(id, "lean4:dag-module");
+        new.payload.target_module = Some("Main".into());
+        f.store.enqueue(new, T0).unwrap();
+        let lease = f.store.claim(wants.clone(), T0).unwrap().unwrap().lease;
+        f.store.start(&lease.lease_ref(), "a", TTL, T0).unwrap();
+        f.submit(&lease, report, T0).unwrap();
+        assert_eq!(
+            f.settle(&lease, outcome, class, T0),
+            Err(StoreError::VerdictNotPermitted(
+                "modules of a dag are not signed yet"
+            )),
+            "{id}"
+        );
+        let job = f.store.job(LANE, id).unwrap().unwrap();
+        assert_eq!(job.state, InternalJobState::VerifyingCentral);
+        let view = f.store.job_status(LANE, id).unwrap().unwrap().view;
+        assert_eq!(view.signed, None);
+    }
+}
+
+fn failed_alone() -> WorkerReport {
+    WorkerReport::Failed {
+        detail: "error: no".into(),
+        confirmations: 1,
+    }
+}

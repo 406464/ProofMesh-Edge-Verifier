@@ -26,6 +26,9 @@ impl Counter {
 #[derive(Default)]
 pub struct Metrics {
     requests: Mutex<BTreeMap<(String, &'static str, u16), u64>>,
+    reviews: Mutex<BTreeMap<&'static str, u64>>,
+    central: Mutex<(BTreeMap<String, bool>, u64)>,
+    pub kernel_disagreements: Counter,
     pub callback_delivered: Counter,
     pub callback_demoted_zero: Counter,
     pub callback_failed: Counter,
@@ -124,6 +127,26 @@ impl Metrics {
         }
     }
 
+    /// Whether certificates of the environment can be reviewed.
+    pub fn central_review(&self, environment: &str, attached: bool) {
+        let mut central = self.central.lock().unwrap_or_else(PoisonError::into_inner);
+        central.0.insert(environment.to_owned(), attached);
+    }
+
+    /// Delivered certificates without a verdict, those under review included.
+    pub fn certificates_waiting(&self, count: u64) {
+        self.central
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = count;
+    }
+
+    /// `result` is a constant.
+    pub fn reviewed(&self, result: &'static str) {
+        let mut reviews = self.reviews.lock().unwrap_or_else(PoisonError::into_inner);
+        *reviews.entry(result).or_default() += 1;
+    }
+
     /// Prometheus text format.
     pub fn render(&self, out: &mut String) {
         header(
@@ -140,7 +163,48 @@ impl Metrics {
             );
         }
         drop(requests);
+        header(
+            out,
+            "pmev_central_reviews_total",
+            "counter",
+            "Central reviews by result.",
+        );
+        let reviews = self.reviews.lock().unwrap_or_else(PoisonError::into_inner);
+        for (result, count) in reviews.iter() {
+            let _ = writeln!(
+                out,
+                "pmev_central_reviews_total{{result=\"{result}\"}} {count}"
+            );
+        }
+        drop(reviews);
+        let central = self.central.lock().unwrap_or_else(PoisonError::into_inner);
+        header(
+            out,
+            "pmev_central_review_attached",
+            "gauge",
+            "0 means that proofs of the environment wait and none is signed as passed.",
+        );
+        for (environment, attached) in &central.0 {
+            let _ = writeln!(
+                out,
+                "pmev_central_review_attached{{environment=\"{environment}\"}} {}",
+                u8::from(*attached)
+            );
+        }
+        header(
+            out,
+            "pmev_certificates_waiting",
+            "gauge",
+            "Delivered certificates without a verdict.",
+        );
+        let _ = writeln!(out, "pmev_certificates_waiting {}", central.1);
+        drop(central);
         for (name, help, counter) in [
+            (
+                "pmev_kernel_disagreements_total",
+                "Proofs that one kernel accepts and the other refuses. Look at each.",
+                &self.kernel_disagreements,
+            ),
             (
                 "pmev_quarantine_callbacks_delivered_total",
                 "Quarantine notices the Host confirmed.",

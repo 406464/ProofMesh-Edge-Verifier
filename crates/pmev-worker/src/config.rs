@@ -250,7 +250,19 @@ impl Default for YieldPolicy {
     }
 }
 
-/// `kproof-export` 程序。没有它就只接草稿任务。
+/// 是否在沙箱里加载 olean 地址锁，见 `preload.rs`。只在 Linux 上有作用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MmapLockMode {
+    /// 只在 39 位及更小的地址空间启用。
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// 自行构建的 `kproof-export` 程序，会取代随发布安装的那一个。正常安装不需要填写：
+/// 发布清单已签名给出哈希，升级时与 worker 一起切换。两者都没有就只接草稿任务。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KproofExport {
@@ -291,6 +303,8 @@ pub struct Config {
     pub disk_reserve_gb: u32,
     #[serde(default, rename = "yield")]
     pub yield_policy: YieldPolicy,
+    #[serde(default)]
+    pub mmap_lock: MmapLockMode,
     #[serde(default)]
     pub pack_trust_root: Option<PackTrustRoot>,
     #[serde(default)]
@@ -408,6 +422,9 @@ mod tests {
         assert_eq!(config.slots, 1);
         assert!(config.yield_policy.when_active && config.yield_policy.pause_on_battery);
         assert!(config.max_memory_mb.is_none() && config.update_feed_url.is_none());
+        assert_eq!(config.mmap_lock, MmapLockMode::Auto);
+        let on = parse(r#","mmap_lock":"on""#).unwrap();
+        assert_eq!(on.mmap_lock, MmapLockMode::On);
     }
 
     #[test]

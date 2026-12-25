@@ -43,8 +43,10 @@ fn parse_groups(input: &str) -> Result<Vec<Group>> {
                 olean: fields[0] == "olean",
                 name: fields[1].to_owned(),
                 paths: fields[2..]
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0].into(), pair[1].into()))
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|[input, output]| (input.into(), output.into()))
                     .collect(),
             })
         })

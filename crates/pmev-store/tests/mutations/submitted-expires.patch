@@ -1,0 +1,13 @@
+diff --git a/src/job_repo.rs b/src/job_repo.rs
+index 89b86dd..02b7b71 100644
+--- a/src/job_repo.rs
++++ b/src/job_repo.rs
+@@ -927,7 +927,7 @@ fn hand_to_center(
+     )?
+     .execute(params![
+         held.lease.lease_id,
+-        NEVER,
++        held.expires_at_ms,
+         reported.outcome.as_ref().map(enum_text).transpose()?,
+         reported.failure_class.as_ref().map(enum_text).transpose()?,
+         reported.detail,

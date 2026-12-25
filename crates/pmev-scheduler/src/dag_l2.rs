@@ -39,6 +39,10 @@ pub const MAX_EDGES: usize = 8_192;
 pub const MAX_THEOREMS: usize = 4_096;
 pub const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1_024 * 1_024;
 
+/// 中心自己的崩溃或断电不该立即断送整份提交，也不能让一份输入反复压垮中心。
+const MAX_CENTRAL_ATTEMPTS: u32 = 3;
+const MAX_DETAIL_BYTES: usize = 256;
+const MAX_DETAILS: usize = 64;
 const SCHEMA_VERSION: u32 = 1;
 const KERNEL_AXIOMS: [&str; 3] = ["Classical.choice", "Quot.sound", "propext"];
 const SEAL_CONTEXT: &str = "pm-aegis dag-l2 v1 module seal";
@@ -634,7 +638,7 @@ pub enum DagOutcome {
     Complete,
     /// 某个模块的证明被拒，整份提交不成立。
     Rejected { module: String },
-    /// 没有数学结论。`module` 为空表示故障出在闭包复核。
+    /// 没有数学结论。`module` 为空表示故障出在闭包复核，或整体到期。
     Fault {
         module: Option<String>,
         class: FailureClass,
@@ -657,6 +661,14 @@ pub struct Progress {
     /// 与清单同序。
     modules: Vec<State>,
     closure: Closure,
+    /// 中心对各模块开工的次数，与清单同序。只计中心自己编译的定义模块。
+    central_attempts: Vec<u32>,
+    closure_attempts: u32,
+    /// 第一个模块实际开始执行的时刻，整体期限从此算起（决策 D29）。
+    started_at_ms: Option<u64>,
+    expired: bool,
+    /// 失败模块的说明，按清单中的序号。只留前若干条，进度不会因此超出存储上限。
+    details: BTreeMap<usize, String>,
 }
 
 impl Progress {
@@ -666,6 +678,11 @@ impl Progress {
             manifest_sha256: plan.sha256.clone(),
             modules: vec![State::Waiting; plan.manifest.modules.len()],
             closure: Closure::Pending,
+            central_attempts: vec![0; plan.manifest.modules.len()],
+            closure_attempts: 0,
+            started_at_ms: None,
+            expired: false,
+            details: BTreeMap::new(),
         }
     }
 
@@ -680,6 +697,12 @@ impl Progress {
         let valid = progress.schema_version == SCHEMA_VERSION
             && progress.manifest_sha256 == plan.sha256
             && progress.modules.len() == plan.manifest.modules.len()
+            && progress.central_attempts.len() == progress.modules.len()
+            && progress.details.len() <= MAX_DETAILS
+            && progress.details.iter().all(|(&i, detail)| {
+                matches!(progress.modules.get(i), Some(State::Failed(_)))
+                    && detail.len() <= MAX_DETAIL_BYTES
+            })
             && (progress.closure == Closure::Pending || progress.all_sealed())
             && progress
                 .modules
@@ -709,8 +732,9 @@ impl Progress {
             .all(|s| matches!(s, State::Sealed { .. }))
     }
 
-    fn has_failure(&self) -> bool {
-        self.modules.iter().any(|s| matches!(s, State::Failed(_)))
+    /// 不再开始新的模块。
+    fn stopped(&self) -> bool {
+        self.expired || self.modules.iter().any(|s| matches!(s, State::Failed(_)))
     }
 
     fn find(plan: &Plan, name: &str) -> Result<usize, ProgressError> {
@@ -741,9 +765,9 @@ impl Progress {
             .collect()
     }
 
-    /// 可以派发的模块，按拓扑序。出现任何失败后为空。
+    /// 可以派发的模块，按拓扑序。出现任何失败或到期后为空。
     pub fn ready<'a>(&self, plan: &'a Plan) -> Vec<&'a str> {
-        let failed = self.has_failure();
+        let failed = self.stopped();
         self.names(plan, |i| {
             !failed && self.modules[i] == State::Waiting && self.upstream_sealed(plan, i)
         })
@@ -789,12 +813,44 @@ impl Progress {
         let i = Self::find(plan, name)?;
         match self.modules[i] {
             State::Building => Ok(()),
-            State::Waiting if !self.has_failure() && self.upstream_sealed(plan, i) => {
+            State::Waiting if !self.stopped() && self.upstream_sealed(plan, i) => {
                 self.modules[i] = State::Building;
                 Ok(())
             }
             _ => Err(ProgressError::NotReady),
         }
+    }
+
+    /// 记下第一个模块实际开始执行的时刻。只有第一次调用有效。
+    pub fn start_clock(&mut self, at_ms: u64) {
+        self.started_at_ms.get_or_insert(at_ms);
+    }
+
+    pub fn started_at_ms(&self) -> Option<u64> {
+        self.started_at_ms
+    }
+
+    /// 中心编译定义模块之前调用，存盘后再开工：让中心崩溃的那次也算在内。
+    /// 次数用尽时返回 `false`，不再增加。
+    pub fn begin_compile(&mut self, plan: &Plan, name: &str) -> Result<bool, ProgressError> {
+        let i = Self::find(plan, name)?;
+        if self.modules[i] != State::Building {
+            return Err(ProgressError::NotRunning);
+        }
+        Ok(count(&mut self.central_attempts[i]))
+    }
+
+    /// 同 [`Progress::begin_compile`]，用于闭包复核。
+    pub fn begin_closure(&mut self) -> Result<bool, ProgressError> {
+        if !self.awaits_closure() {
+            return Err(ProgressError::NotReady);
+        }
+        Ok(count(&mut self.closure_attempts))
+    }
+
+    /// 整体期限已到：不再派发，也不再等在途模块。已经定下的结局不变。
+    pub fn expire(&mut self, plan: &Plan) {
+        self.expired |= self.outcome(plan).is_none();
     }
 
     /// 记下中心的终审通过。同一结论可重复提交。
@@ -842,17 +898,22 @@ impl Progress {
     }
 
     /// 记下模块的最终失败。节点侧的重试与升档在此之前已经用尽。
-    /// `ProofRejected` 只能来自中心确认，不能照抄边缘的说法（决策 D22）。
+    /// `ProofRejected` 只能来自中心或经另一成员确认，不能照抄单个节点的说法（决策 D22）。
+    /// `detail` 会截短，控制字符换成空格。
     pub fn fail(
         &mut self,
         plan: &Plan,
         name: &str,
         class: FailureClass,
+        detail: &str,
     ) -> Result<(), ProgressError> {
         let i = Self::find(plan, name)?;
         match self.modules[i] {
             State::Building => {
                 self.modules[i] = State::Failed(class);
+                if !detail.is_empty() && self.details.len() < MAX_DETAILS {
+                    self.details.insert(i, shorten(detail));
+                }
                 Ok(())
             }
             State::Failed(known) if known == class => Ok(()),
@@ -861,9 +922,14 @@ impl Progress {
         }
     }
 
+    /// 失败模块的说明。说明过多时后来的不留。
+    pub fn detail(&self, plan: &Plan, name: &str) -> Option<&str> {
+        self.details.get(plan.index.get(name)?).map(String::as_str)
+    }
+
     /// 只差闭包复核。
     pub fn awaits_closure(&self) -> bool {
-        self.closure == Closure::Pending && self.all_sealed()
+        self.closure == Closure::Pending && self.all_sealed() && !self.expired
     }
 
     /// 记下闭包复核通过。同一结论可重复提交。
@@ -922,7 +988,7 @@ impl Progress {
     /// 整体结局；还要等待时为 `None`。
     ///
     /// 证明被拒立即定局。只有环境类故障时，先等在途模块结束：其中若有被拒的，以被拒
-    /// 为准，这样同一批结果不论先后到达，结局都相同。
+    /// 为准，这样同一批结果不论先后到达，结局都相同。整体到期后不再等待。
     pub fn outcome(&self, plan: &Plan) -> Option<DagOutcome> {
         let mut fault = None;
         let mut open = false;
@@ -942,11 +1008,14 @@ impl Progress {
                 _ => {}
             }
         }
-        if open {
+        if open && !self.expired {
             return None;
         }
         fault.or(match self.closure {
-            Closure::Pending => None,
+            Closure::Pending => self.expired.then_some(DagOutcome::Fault {
+                module: None,
+                class: FailureClass::Timeout,
+            }),
             Closure::Reviewed => Some(DagOutcome::Complete),
             Closure::Failed(class) => Some(DagOutcome::Fault {
                 module: None,
@@ -957,7 +1026,7 @@ impl Progress {
 
     /// 按拓扑序给出各模块的状态，供运维查看。
     pub fn statuses<'a>(&self, plan: &'a Plan) -> Vec<(&'a str, ModuleStatus)> {
-        let failed = self.has_failure();
+        let failed = self.stopped();
         plan.order
             .iter()
             .map(|&i| {
@@ -975,6 +1044,20 @@ impl Progress {
     }
 }
 
+fn count(attempts: &mut u32) -> bool {
+    let more = *attempts < MAX_CENTRAL_ATTEMPTS;
+    *attempts += u32::from(more);
+    more
+}
+
+fn shorten(detail: &str) -> String {
+    let mut end = detail.len().min(MAX_DETAIL_BYTES);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    detail[..end].replace(char::is_control, " ")
+}
+
 /// 恰好是清单为该模块声明的定理，且摘要格式正确。
 fn states(module: &Module, theorems: &BTreeMap<String, String>) -> bool {
     let declared: BTreeSet<&str> = module.constants().collect();
@@ -987,6 +1070,19 @@ fn states(module: &Module, theorems: &BTreeMap<String, String>) -> bool {
 
 fn only_kernel(axioms: &BTreeSet<String>) -> bool {
     axioms.iter().all(|a| KERNEL_AXIOMS.contains(&a.as_str()))
+}
+
+/// 证明模块的内部任务的编号，见 [`module_payload`]。
+pub fn module_task_id(parent: &LeanPayload, order: &Order) -> String {
+    let mut h = blake3::Hasher::new_derive_key(TASK_CONTEXT);
+    put(&mut h, parent.request.request_id.as_bytes());
+    put(&mut h, parent.request.content_sha256.as_bytes());
+    put(&mut h, order.module_name.as_bytes());
+    for (name, artifact) in &order.dependencies {
+        put(&mut h, name.as_bytes());
+        put(&mut h, artifact.as_bytes());
+    }
+    format!("dag-{}", &h.finalize().to_hex()[..48])
 }
 
 /// 证明模块的内部任务。编号由整体请求、模块名和所用上游产物决定，所以重复派发是重放，
@@ -1007,18 +1103,9 @@ pub fn module_payload(
     {
         return None;
     }
-    let mut h = blake3::Hasher::new_derive_key(TASK_CONTEXT);
-    put(&mut h, parent.request.request_id.as_bytes());
-    put(&mut h, parent.request.content_sha256.as_bytes());
-    put(&mut h, module.module_name.as_bytes());
-    for (name, artifact) in &order.dependencies {
-        put(&mut h, name.as_bytes());
-        put(&mut h, artifact.as_bytes());
-    }
-    let id = h.finalize().to_hex();
     let source = plan.assemble(&module.module_name, source)?;
     let mut request = parent.request.clone();
-    request.request_id = format!("dag-{}", &id[..48]);
+    request.request_id = module_task_id(parent, order);
     request.capability = MODULE_CAPABILITY.to_owned();
     request.content_sha256 = sha256_hex(source.as_bytes());
     Some(LeanPayload {
