@@ -947,6 +947,169 @@ mod tests {
         }
     }
 
+    #[test]
+    fn edge_module_indexes_validation_and_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let envs_file = dir.path().join("environments.json");
+        let base_pack = serde_json::json!({
+            "pack_id": "base-0000",
+            "bao_root": "a".repeat(64),
+            "size": 4096,
+            "r2_url": "https://packs.example.org/base-0000.lcas",
+            "manifest_url": "https://packs.example.org/base-0000.ltoc",
+            "manifest_size": 512,
+            "outboard_url": "https://packs.example.org/base-0000.obao",
+            "p2p_peers": [],
+        });
+        let ext_pack = serde_json::json!({
+            "pack_id": "ext-bsd-0000",
+            "bao_root": "b".repeat(64),
+            "size": 8192,
+            "r2_url": "https://packs.example.org/ext-bsd-0000.lcas",
+            "manifest_url": "https://packs.example.org/ext-bsd-0000.ltoc",
+            "manifest_size": 512,
+            "outboard_url": "https://packs.example.org/ext-bsd-0000.obao",
+            "p2p_peers": [],
+        });
+        std::fs::write(
+            &envs_file,
+            serde_json::json!({
+                "env-v1": {
+                    "toolchain": "leanprover/lean4:v4.36.0",
+                    "base_packs": [base_pack],
+                    "extension_packs": [ext_pack],
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let trust_file = dir.path().join("trust.json");
+        let key_hex = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        std::fs::write(
+            &trust_file,
+            serde_json::json!({
+                "version": 1,
+                "base_keys": [key_hex],
+                "base_threshold": 1,
+                "extension_threshold": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let idx_dir = dir.path().join("indexes");
+        std::fs::create_dir_all(&idx_dir).unwrap();
+        let idx_file = idx_dir.join("ext-bsd-0000.index.json");
+        let valid_doc = serde_json::json!({
+            "schema": "pmev-module-index-v1",
+            "environment_id": "env-v1",
+            "pack_id": "ext-bsd-0000",
+            "toolchain": "leanprover/lean4:v4.36.0",
+            "epoch": 2,
+            "bao_root_hash": "b".repeat(64),
+            "lcas_len": 8192,
+            "r2_object_url": "https://packs.example.org/ext-bsd-0000.lcas",
+            "modules": [{
+                "module_key": "c".repeat(64),
+                "module_name": "Conjectures.Bsd.Demo",
+                "layout": "plain",
+                "packfile_offset": 0,
+                "public_olean_bytes": 4096,
+                "source_bytes": 42,
+                "median_compile_ms": 0,
+                "median_peak_rss_mb": 0,
+                "expected_file_digests": { ".olean": "d".repeat(64) },
+                "depends_on": ["Mathlib"],
+            }],
+        });
+        std::fs::write(&idx_file, valid_doc.to_string()).unwrap();
+        // Non-JSON files in directory are ignored.
+        std::fs::write(idx_dir.join("README.txt"), "ignored").unwrap();
+
+        let mut edge_vars = base(dir.path());
+        edge_vars.insert("PM_VERIFY_HOST_URL".into(), "http://127.0.0.1:8787".into());
+        edge_vars.insert("PM_VERIFY_HOST_CALLBACK_TOKEN".into(), OTHER.into());
+        edge_vars.insert("PM_VERIFY_EDGE_BIND".into(), "127.0.0.1:8792".into());
+        edge_vars.insert(
+            "PM_VERIFY_EDGE_ENVIRONMENTS".into(),
+            envs_file.to_str().unwrap().into(),
+        );
+
+        // Refused without PM_VERIFY_EDGE_PACK_TRUST_ROOT.
+        let mut without_trust = edge_vars.clone();
+        without_trust.insert(
+            "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
+            idx_dir.to_str().unwrap().into(),
+        );
+        rejects(&without_trust, "PM_VERIFY_EDGE_PACK_TRUST_ROOT");
+
+        edge_vars.insert(
+            "PM_VERIFY_EDGE_PACK_TRUST_ROOT".into(),
+            trust_file.to_str().unwrap().into(),
+        );
+
+        // Loads directory cleanly.
+        let mut with_dir = edge_vars.clone();
+        with_dir.insert(
+            "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
+            idx_dir.to_str().unwrap().into(),
+        );
+        let loaded = load(&with_dir).unwrap();
+        let edge = loaded.edge.unwrap();
+        assert_eq!(edge.module_indexes.len(), 1);
+        assert_eq!(edge.module_indexes[0].pack_id, "ext-bsd-0000");
+        assert_eq!(edge.module_indexes[0].modules[0].depends_on, vec!["Mathlib"]);
+
+        // Loads explicit file cleanly.
+        let mut with_file = edge_vars.clone();
+        with_file.insert(
+            "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
+            idx_file.to_str().unwrap().into(),
+        );
+        assert_eq!(load(&with_file).unwrap().edge.unwrap().module_indexes.len(), 1);
+
+        // Duplicate pack index is refused.
+        let mut duplicate = edge_vars.clone();
+        duplicate.insert(
+            "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
+            format!(
+                "{},{}",
+                idx_file.to_str().unwrap(),
+                idx_file.to_str().unwrap()
+            ),
+        );
+        rejects(&duplicate, "duplicate module index");
+
+        // Mismatched bao_root_hash is refused.
+        let bad_bao = dir.path().join("bad-bao.index.json");
+        let mut tampered = valid_doc.clone();
+        tampered["bao_root_hash"] = serde_json::json!("e".repeat(64));
+        std::fs::write(&bad_bao, tampered.to_string()).unwrap();
+        let mut with_bad = edge_vars.clone();
+        with_bad.insert(
+            "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
+            bad_bao.to_str().unwrap().into(),
+        );
+        rejects(&with_bad, "metadata does not match");
+
+        // Unknown pack_id is refused.
+        let unknown_pack = dir.path().join("unknown-pack.index.json");
+        let mut unknown = valid_doc;
+        unknown["pack_id"] = serde_json::json!("ext-missing-0000");
+        std::fs::write(&unknown_pack, unknown.to_string()).unwrap();
+        let mut with_unknown = edge_vars;
+        with_unknown.insert(
+            "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
+            unknown_pack.to_str().unwrap().into(),
+        );
+        rejects(&with_unknown, "not configured in environment");
+    }
+
     #[cfg(windows)]
     #[test]
     fn plans_are_refused_on_windows() {

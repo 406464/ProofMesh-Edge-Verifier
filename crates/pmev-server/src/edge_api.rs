@@ -25,7 +25,7 @@ pub use assign::EdgeEnvironment;
 pub use canary::{CanaryDesk, Checkers};
 pub use p2p_directory::P2pDirectory;
 pub use packs::PackIndex;
-pub use strategy_b::ModuleIndexCatalog;
+pub use strategy_b::{ModuleIndexCatalog, StrategyBIndexDoc};
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
 
@@ -150,6 +150,10 @@ pub struct EdgeConfig {
     pub trust_root_base_url: Option<String>,
     /// Minimum pack trust root version announced to nodes (O1 / D42).
     pub min_trust_root_version: Option<u64>,
+    /// Pre-validated offline `pmev-module-index-v1` documents to load into the
+    /// Strategy-B catalog and import into the store once their `.ltoc` manifests
+    /// are signature-verified by [`PackIndex`] (D38).
+    pub module_indexes: Arc<Vec<StrategyBIndexDoc>>,
 }
 
 impl EdgeConfig {
@@ -208,12 +212,28 @@ impl EdgeConfig {
                 }
             }
         };
+        let environments = read_environments(Path::new(&file)).map_err(|reason| {
+            ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}"))
+        })?;
+        let module_index_paths = env.list("PM_VERIFY_EDGE_MODULE_INDEXES")?;
+        let module_indexes = if module_index_paths.is_empty() {
+            Arc::new(Vec::new())
+        } else {
+            if pack_trust.is_none() {
+                return Err(ConfigError::new(
+                    "PM_VERIFY_EDGE_MODULE_INDEXES requires PM_VERIFY_EDGE_PACK_TRUST_ROOT",
+                ));
+            }
+            Arc::new(
+                read_module_indexes(&module_index_paths, &environments).map_err(|reason| {
+                    ConfigError::new(format!("PM_VERIFY_EDGE_MODULE_INDEXES {reason}"))
+                })?,
+            )
+        };
         let number = |name, range, default| env.number(name, range, default);
         Ok(Some(Self {
             bind,
-            environments: read_environments(Path::new(&file)).map_err(|reason| {
-                ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}"))
-            })?,
+            environments,
             trusted_proxies,
             central_members,
             auth_ttl: Duration::from_secs(number("PM_VERIFY_EDGE_AUTH_TTL_SECS", 0..=300, 60)?),
@@ -238,6 +258,7 @@ impl EdgeConfig {
             pack_trust,
             trust_root_base_url,
             min_trust_root_version,
+            module_indexes,
         }))
     }
 
@@ -285,6 +306,97 @@ fn read_environments(path: &Path) -> Result<BTreeMap<String, EdgeEnvironment>, &
         }
     }
     Ok(environments)
+}
+
+fn read_module_indexes(
+    entries: &[String],
+    environments: &BTreeMap<String, EdgeEnvironment>,
+) -> Result<Vec<StrategyBIndexDoc>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for raw in entries {
+        let path = Path::new(raw);
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| "contains a path that cannot be read".to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err("refuses symlink paths".to_owned());
+        }
+        if meta.is_dir() {
+            let mut dir_files: Vec<PathBuf> = Vec::new();
+            let read_dir = std::fs::read_dir(path)
+                .map_err(|_| "contains a directory that cannot be read".to_owned())?;
+            for entry in read_dir {
+                let entry = entry
+                    .map_err(|_| "contains a directory entry that cannot be read".to_owned())?;
+                let child = entry.path();
+                if child.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let child_meta = std::fs::symlink_metadata(&child)
+                    .map_err(|_| "contains an unreadable index file".to_owned())?;
+                if child_meta.file_type().is_symlink() || !child_meta.is_file() {
+                    return Err("refuses non-regular or symlink index files".to_owned());
+                }
+                dir_files.push(child);
+            }
+            dir_files.sort();
+            files.extend(dir_files);
+        } else if meta.is_file() {
+            files.push(path.to_path_buf());
+        } else {
+            return Err("contains a non-regular file".to_owned());
+        }
+        if files.len() > pmev_contract::edge_v2::MAX_PACKS {
+            return Err("lists more module index files than allowed".to_owned());
+        }
+    }
+
+    let mut docs = Vec::with_capacity(files.len());
+    let mut seen_packs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut catalog = ModuleIndexCatalog::new();
+    for file in files {
+        let doc = ModuleIndexCatalog::load_index_file(&file)
+            .map_err(|err| format!("contains an invalid module index ({err})"))?;
+        let Some(env) = environments.get(&doc.environment_id) else {
+            return Err(format!(
+                "references unknown environment `{}`",
+                doc.environment_id
+            ));
+        };
+        if doc.toolchain != env.toolchain {
+            return Err(format!(
+                "toolchain mismatch for pack `{}` in environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        }
+        let Some(pack) = env
+            .base_packs
+            .iter()
+            .chain(&env.extension_packs)
+            .find(|p| p.pack_id == doc.pack_id)
+        else {
+            return Err(format!(
+                "pack `{}` is not configured in environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        };
+        if doc.bao_root_hash != pack.bao_root || doc.lcas_len != pack.size {
+            return Err(format!(
+                "pack `{}` metadata does not match environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        }
+        if !seen_packs.insert((doc.environment_id.clone(), doc.pack_id.clone())) {
+            return Err(format!(
+                "duplicate module index for pack `{}` in environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        }
+        catalog
+            .register_doc(&doc)
+            .map_err(|err| format!("has conflicting module entries ({err})"))?;
+        docs.push(doc);
+    }
+    Ok(docs)
 }
 
 // ------------------------------------------------------------------- hooks
@@ -572,6 +684,7 @@ pub enum EdgeSetupError {
     Io(std::io::Error),
     Signer(SignerError),
     TrustRoot(TrustRootLedgerError),
+    ModuleIndex(String),
     HostClient,
 }
 
@@ -581,6 +694,7 @@ impl std::fmt::Display for EdgeSetupError {
             Self::Io(error) => write!(f, "state directory: {error}"),
             Self::Signer(error) => write!(f, "receipt keys: {error}"),
             Self::TrustRoot(error) => write!(f, "pack trust root ledger: {error}"),
+            Self::ModuleIndex(error) => write!(f, "module index catalog: {error}"),
             Self::HostClient => f.write_str("cannot set up the Host client"),
         }
     }
@@ -674,6 +788,29 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             .map_err(EdgeSetupError::TrustRoot)
         })
         .transpose()?;
+    let module_indexes = config.module_indexes.clone();
+    let module_catalog = match (hooks.module_catalog, module_indexes.is_empty()) {
+        (Some(catalog), true) => Some(catalog),
+        (Some(catalog), false) => {
+            let mut merged = (*catalog).clone();
+            for doc in module_indexes.iter() {
+                merged
+                    .register_doc(doc)
+                    .map_err(|error| EdgeSetupError::ModuleIndex(error.to_string()))?;
+            }
+            Some(Arc::new(merged))
+        }
+        (None, true) => None,
+        (None, false) => {
+            let mut catalog = ModuleIndexCatalog::new();
+            for doc in module_indexes.iter() {
+                catalog
+                    .register_doc(doc)
+                    .map_err(|error| EdgeSetupError::ModuleIndex(error.to_string()))?;
+            }
+            Some(Arc::new(catalog))
+        }
+    };
     let environments = config.environments.clone();
     // Only files of a pack with a checked manifest can be asked about.
     let references = packs
@@ -719,7 +856,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         dispatcher: dispatcher.clone(),
         scheduler: scheduler.clone(),
         packs: packs.clone(),
-        module_catalog: hooks.module_catalog,
+        module_catalog,
         p2p: p2p.clone(),
         vault: vault.clone(),
         chunks: chunks.clone(),
@@ -729,7 +866,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         settle: settle.clone(),
         judge: judge.clone(),
         handles,
-        wake,
+        wake: wake.clone(),
         metrics,
         shutdown: shutdown.clone(),
         store: store.clone(),
@@ -740,7 +877,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         Box::pin(dispatcher.run(shutdown.clone())),
         Box::pin(settler.run(settle, shutdown.clone())),
         Box::pin(sweep_files(
-            store,
+            store.clone(),
             vault.clone(),
             chunks,
             p2p.clone(),
@@ -753,7 +890,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     if let Some(packs) = &packs {
         tasks.push(Box::pin(load_packs(
             packs.clone(),
+            store,
             environments,
+            module_indexes,
+            wake,
             shutdown.clone(),
         )));
         let references = scheduler.clone().keep_references(packs.clone(), shutdown);
@@ -800,31 +940,189 @@ fn new_scheduler(
     })
 }
 
-/// Load the manifests once, repeating those that fail. When trust root rotation polling
-/// is enabled, continues polling periodically after manifests are loaded.
+/// Load the manifests once, repeating those that fail, and synchronize any configured
+/// Strategy-B module indexes into `store` once their signed `.ltoc` manifests are
+/// verified by `packs`. When trust root rotation polling is enabled, continues polling
+/// periodically after manifests are loaded.
 async fn load_packs(
     packs: Arc<PackIndex>,
+    store: Store,
     environments: BTreeMap<String, EdgeEnvironment>,
+    module_indexes: Arc<Vec<StrategyBIndexDoc>>,
+    wake: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     let environments = Arc::new(environments);
     let poll_rotations = packs.polls_trust_root();
+    let sync_state = Arc::new(Mutex::new((
+        packs.trust_root_version(),
+        HashSet::<(String, String)>::new(),
+        HashSet::<String>::new(),
+    )));
     loop {
-        let (index, wanted) = (packs.clone(), environments.clone());
-        let work = gate.run(move || Ok::<_, ApiError>(index.refresh(&wanted)));
-        let failed = tokio::select! {
+        let (index, wanted, store_ref, docs, state_ref) = (
+            packs.clone(),
+            environments.clone(),
+            store.clone(),
+            module_indexes.clone(),
+            sync_state.clone(),
+        );
+        let work = gate.run(move || {
+            let failed = index.refresh(&wanted);
+            let mut guard = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+            let current_version = index.trust_root_version();
+            if current_version != guard.0 {
+                guard.0 = current_version;
+                guard.1.clear();
+                guard.2.clear();
+            }
+            let (imported_now, pending) = if docs.is_empty() {
+                (0, 0)
+            } else {
+                let (_, ref mut synced, ref mut reconciled) = *guard;
+                sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
+            };
+            Ok::<_, ApiError>((failed, imported_now, pending))
+        });
+        let outcome = tokio::select! {
             () = stopped(&mut shutdown) => return,
-            failed = work => failed,
+            outcome = work => outcome,
         };
-        if failed == Ok(0) && !poll_rotations {
-            return stopped(&mut shutdown).await;
+        if let Ok((failed, imported_now, pending)) = outcome {
+            if imported_now > 0 {
+                wake.notify_waiters();
+            }
+            if failed == 0 && pending == 0 && !poll_rotations {
+                return stopped(&mut shutdown).await;
+            }
         }
         tokio::select! {
             () = stopped(&mut shutdown) => return,
             () = tokio::time::sleep(PACK_RETRY) => {}
         }
     }
+}
+
+pub(crate) fn sync_module_indexes(
+    packs: &PackIndex,
+    store: &Store,
+    environments: &BTreeMap<String, EdgeEnvironment>,
+    module_indexes: &[StrategyBIndexDoc],
+    synced: &mut HashSet<(String, String)>,
+    reconciled_envs: &mut HashSet<String>,
+) -> (usize, usize) {
+    let mut by_env: BTreeMap<&str, Vec<&StrategyBIndexDoc>> = BTreeMap::new();
+    for doc in module_indexes {
+        by_env
+            .entry(doc.environment_id.as_str())
+            .or_default()
+            .push(doc);
+    }
+
+    let mut imported_now = 0usize;
+    let mut pending = 0usize;
+
+    for (env_id, docs) in by_env {
+        let fallback_url = |pack_id: &str| -> Option<&str> {
+            environments.get(env_id).and_then(|env| {
+                env.base_packs
+                    .iter()
+                    .chain(&env.extension_packs)
+                    .find(|p| p.pack_id == pack_id)
+                    .map(|p| p.r2_url.as_str())
+            })
+        };
+
+        let all_manifests_ready = docs
+            .iter()
+            .all(|doc| packs.manifest(&doc.bao_root_hash).is_some());
+
+        if all_manifests_ready && !reconciled_envs.contains(env_id) {
+            let mut env_modules = 0usize;
+            let mut env_ok = true;
+            for (idx, doc) in docs.iter().enumerate() {
+                let Some(manifest) = packs.manifest(&doc.bao_root_hash) else {
+                    env_ok = false;
+                    pending += 1;
+                    break;
+                };
+                match strategy_b::import_index_into_store(
+                    store,
+                    doc,
+                    &manifest,
+                    fallback_url(&doc.pack_id),
+                    idx == 0,
+                ) {
+                    Ok(count) => {
+                        env_modules += count;
+                        synced.insert((doc.environment_id.clone(), doc.pack_id.clone()));
+                        imported_now += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            environment = %doc.environment_id,
+                            pack = %doc.pack_id,
+                            %error,
+                            "cannot import Strategy-B module index into store"
+                        );
+                        env_ok = false;
+                        pending += 1;
+                    }
+                }
+            }
+            if env_ok {
+                reconciled_envs.insert(env_id.to_owned());
+                tracing::info!(
+                    environment = %env_id,
+                    packs = docs.len(),
+                    modules = env_modules,
+                    "reconciled verified Strategy-B module indexes"
+                );
+            }
+            continue;
+        }
+
+        for doc in docs {
+            let key = (doc.environment_id.clone(), doc.pack_id.clone());
+            if synced.contains(&key) {
+                continue;
+            }
+            let Some(manifest) = packs.manifest(&doc.bao_root_hash) else {
+                pending += 1;
+                continue;
+            };
+            match strategy_b::import_index_into_store(
+                store,
+                doc,
+                &manifest,
+                fallback_url(&doc.pack_id),
+                false,
+            ) {
+                Ok(count) => {
+                    synced.insert(key);
+                    imported_now += 1;
+                    tracing::info!(
+                        environment = %doc.environment_id,
+                        pack = %doc.pack_id,
+                        modules = count,
+                        "imported verified Strategy-B module index"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        environment = %doc.environment_id,
+                        pack = %doc.pack_id,
+                        %error,
+                        "cannot import Strategy-B module index into store"
+                    );
+                    pending += 1;
+                }
+            }
+        }
+    }
+
+    (imported_now, pending)
 }
 
 async fn sweep_files(

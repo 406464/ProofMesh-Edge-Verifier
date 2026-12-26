@@ -809,6 +809,17 @@ fn discover_community_closure(
         let found = req.store.modules_for_names(req.environment_id, &batch)?;
         for name in batch {
             let Some(artifact) = found.get(&name) else {
+                if req.pack_index.is_some()
+                    && req
+                        .catalog
+                        .and_then(|c| c.get(req.environment_id, &name))
+                        .is_some()
+                {
+                    return Err(StrategyBError::ManifestsPending(format!(
+                        "module `{name}` index import for environment `{}` is still pending",
+                        req.environment_id
+                    )));
+                }
                 return Err(StrategyBError::DependencyUnavailable(format!(
                     "module `{name}` is not available in environment `{}`",
                     req.environment_id
@@ -2296,6 +2307,161 @@ mod tests {
             .dependency_plan
             .compile_from_source_modules
             .is_empty());
+    }
+
+    #[test]
+    fn pending_catalog_module_returns_manifests_pending_until_synced_across_multipack() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+        let base_key = signing_key(41);
+        let ext_key = signing_key(42);
+
+        let base_olean = fake_olean(0, 64 * 1024, 10);
+        let base_built = build_pack(
+            &PackSpec {
+                pack_id: "base-0000",
+                toolchain: TOOLCHAIN,
+                epoch: 1,
+                zstd_level: 3,
+            },
+            &[ModuleInput {
+                name: "Mathlib.Base",
+                layout: ModuleLayout::Plain,
+                files: vec![FileInput {
+                    kind: FileKind::Olean,
+                    data: &base_olean,
+                }],
+            }],
+            None,
+        )
+        .unwrap();
+        let base_ltoc =
+            sign_manifest(&base_built.manifest, std::slice::from_ref(&base_key)).unwrap();
+        let base_url = serve_bytes(base_ltoc.clone());
+        let base_ref = pack_ref(&base_built, base_url, base_ltoc.len() as u32);
+
+        let dep_olean = fake_olean(64 * 1024, 64 * 1024, 20);
+        let ext0_built = build_pack(
+            &PackSpec {
+                pack_id: "ext-0000",
+                toolchain: TOOLCHAIN,
+                epoch: 2,
+                zstd_level: 3,
+            },
+            &[ModuleInput {
+                name: "Conjectures.Bsd.Dep",
+                layout: ModuleLayout::Plain,
+                files: vec![FileInput {
+                    kind: FileKind::Olean,
+                    data: &dep_olean,
+                }],
+            }],
+            None,
+        )
+        .unwrap();
+        let ext0_ltoc =
+            sign_manifest(&ext0_built.manifest, std::slice::from_ref(&ext_key)).unwrap();
+        let ext0_url = serve_bytes(ext0_ltoc.clone());
+        let ext0_ref = pack_ref(&ext0_built, ext0_url, ext0_ltoc.len() as u32);
+
+        let top_olean = fake_olean(128 * 1024, 64 * 1024, 30);
+        let ext1_built = build_pack(
+            &PackSpec {
+                pack_id: "ext-0001",
+                toolchain: TOOLCHAIN,
+                epoch: 2,
+                zstd_level: 3,
+            },
+            &[ModuleInput {
+                name: "Conjectures.Bsd.Top",
+                layout: ModuleLayout::Plain,
+                files: vec![FileInput {
+                    kind: FileKind::Olean,
+                    data: &top_olean,
+                }],
+            }],
+            None,
+        )
+        .unwrap();
+        let ext1_ltoc =
+            sign_manifest(&ext1_built.manifest, std::slice::from_ref(&ext_key)).unwrap();
+        let ext1_url = serve_bytes(ext1_ltoc.clone());
+        let ext1_ref = pack_ref(&ext1_built, ext1_url, ext1_ltoc.len() as u32);
+
+        let environment = EdgeEnvironment {
+            toolchain: TOOLCHAIN.into(),
+            base_packs: vec![base_ref],
+            extension_packs: vec![ext0_ref.clone(), ext1_ref.clone()],
+        };
+        let envs = BTreeMap::from([(ENV_ID.to_owned(), environment.clone())]);
+
+        let doc0 = make_index_doc(&ext0_built, ENV_ID, &BTreeMap::new(), &BTreeMap::new());
+        let doc1 = make_index_doc(
+            &ext1_built,
+            ENV_ID,
+            &BTreeMap::new(),
+            &BTreeMap::from([(
+                "Conjectures.Bsd.Top",
+                (
+                    "import Conjectures.Bsd.Dep\nimport Mathlib.Base\n",
+                    vec!["Conjectures.Bsd.Dep", "Mathlib.Base"],
+                ),
+            )]),
+        );
+        let mut catalog = ModuleIndexCatalog::new();
+        catalog.register_doc(&doc0).unwrap();
+        catalog.register_doc(&doc1).unwrap();
+
+        let pack_index = make_pack_index(trust_store(&base_key, &ext_key));
+        assert_eq!(pack_index.refresh(&envs), 0);
+
+        // Before `sync_module_indexes` imports into store, a known catalog module returns
+        // `ManifestsPending` instead of permanently failing with `DependencyUnavailable`.
+        let req = PlanRequest {
+            store: &store,
+            environment_id: ENV_ID,
+            environment: &environment,
+            extension_packs: &environment.extension_packs,
+            required_modules: &BTreeSet::from(["Conjectures.Bsd.Top".to_owned()]),
+            pack_index: Some(&pack_index),
+            catalog: Some(&catalog),
+            policy: ArtifactFetchPolicy::default(),
+            allow_source_compile: false,
+        };
+        assert!(matches!(
+            plan_dependencies(&req, |_| false),
+            Err(StrategyBError::ManifestsPending(_))
+        ));
+
+        // After `sync_module_indexes` reconciles both packs, transitive closure resolves
+        // across both extension packs in topological order (`Dep` then `Top`).
+        let mut synced = std::collections::HashSet::new();
+        let mut reconciled = std::collections::HashSet::new();
+        let (imported, pending) = crate::edge_api::sync_module_indexes(
+            &pack_index,
+            &store,
+            &envs,
+            &[doc0, doc1],
+            &mut synced,
+            &mut reconciled,
+        );
+        assert_eq!(imported, 2);
+        assert_eq!(pending, 0);
+        assert!(reconciled.contains(ENV_ID));
+
+        let resolved = plan_dependencies(&req, |_| false).unwrap();
+        let mods: Vec<(&str, &str)> = resolved
+            .precompiled_modules
+            .iter()
+            .map(|m| (m.module.as_str(), m.pack.pack_id.as_str()))
+            .collect();
+        assert_eq!(
+            mods,
+            vec![
+                ("Conjectures.Bsd.Dep", "ext-0000"),
+                ("Conjectures.Bsd.Top", "ext-0001"),
+            ]
+        );
     }
 
     #[cfg(unix)]
