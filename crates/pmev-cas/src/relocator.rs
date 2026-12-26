@@ -703,6 +703,20 @@ impl SlotTable {
         previous: &SlotTable,
         groups: impl IntoIterator<Item = (String, u64)>,
     ) -> Result<SlotTable, SlotError> {
+        Self::plan_with_reserved(previous, &[], groups)
+    }
+
+    /// Like [`Self::plan`], while keeping every slot in `reserved` occupied in the address pool.
+    ///
+    /// Use this when relocating an extension pack alongside already-published base or sibling
+    /// packs: reserved slots are blocked in the buddy allocator and are omitted from the returned
+    /// table. Rejects overlapping reserved slots, group names that collide with a reserved group,
+    /// and any `previous` slot that overlaps a reserved slot.
+    pub fn plan_with_reserved(
+        previous: &SlotTable,
+        reserved: &[&SlotTable],
+        groups: impl IntoIterator<Item = (String, u64)>,
+    ) -> Result<SlotTable, SlotError> {
         let mut spans = BTreeMap::new();
         for (name, span) in groups {
             check_name(&name)?;
@@ -711,6 +725,17 @@ impl SlotTable {
             }
         }
         let mut free = Buddy::new();
+        let mut reserved_names = BTreeSet::new();
+        for table in reserved {
+            for (name, slot) in table.iter() {
+                if !reserved_names.insert(name) || spans.contains_key(name) {
+                    return Err(SlotError::DuplicateName(name.to_owned()));
+                }
+                if !free.take(slot) {
+                    return Err(SlotError::BadSlot(name.to_owned()));
+                }
+            }
+        }
         let mut slots = BTreeMap::new();
         let mut pending = Vec::new();
         for (name, span) in spans {
@@ -1241,6 +1266,95 @@ mod tests {
         assert_eq!(second.get("B").unwrap().size, 4 << 20);
         assert_eq!(second.get("C"), None);
         assert!(second.get("E").is_some());
+    }
+
+    #[test]
+    fn plan_with_reserved_avoids_reserved_slots_and_omits_them() {
+        let empty = SlotTable::default();
+        let base =
+            SlotTable::plan(&empty, groups(&[("Init", 3 << 20), ("Mathlib", 1 << 20)])).unwrap();
+        let ext1 = SlotTable::plan_with_reserved(
+            &empty,
+            &[&base],
+            groups(&[("Conjectures.A", 350 << 10), ("Conjectures.B", 1 << 20)]),
+        )
+        .unwrap();
+        assert_eq!(ext1.get("Init"), None);
+        assert_eq!(ext1.get("Mathlib"), None);
+        assert_eq!(ext1.iter().count(), 2);
+
+        // Combined base + ext1 + ext2 must all be pairwise disjoint.
+        let ext2 = SlotTable::plan_with_reserved(
+            &empty,
+            &[&base, &ext1],
+            groups(&[("Conjectures.C", 350 << 10)]),
+        )
+        .unwrap();
+        let mut combined = BTreeMap::new();
+        for table in [&base, &ext1, &ext2] {
+            for (name, slot) in table.iter() {
+                assert!(combined.insert(name.to_owned(), slot).is_none());
+            }
+        }
+        assert_disjoint(&SlotTable(combined));
+
+        // Re-planning ext1 with previous keeps unchanged extension addresses stable.
+        let ext1_v2 = SlotTable::plan_with_reserved(
+            &ext1,
+            &[&base],
+            groups(&[
+                ("Conjectures.A", 350 << 10),
+                ("Conjectures.B", 1 << 20),
+                ("Conjectures.D", 1),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(ext1_v2.get("Conjectures.A"), ext1.get("Conjectures.A"));
+        assert_eq!(ext1_v2.get("Conjectures.B"), ext1.get("Conjectures.B"));
+    }
+
+    #[test]
+    fn plan_with_reserved_rejects_conflicts() {
+        let empty = SlotTable::default();
+        let base = SlotTable::plan(&empty, groups(&[("Base", 1 << 20)])).unwrap();
+        let same_addr = SlotTable::plan(&empty, groups(&[("Other", 1 << 20)])).unwrap();
+        assert_eq!(
+            base.get("Base"),
+            same_addr.get("Other"),
+            "identical fresh plans pick the same slot"
+        );
+        // Overlapping slots across two reserved tables.
+        assert_eq!(
+            SlotTable::plan_with_reserved(&empty, &[&base, &same_addr], groups(&[("Ext", 1)])),
+            Err(SlotError::BadSlot("Other".into()))
+        );
+        // Duplicate group name across two reserved tables.
+        assert_eq!(
+            SlotTable::plan_with_reserved(&empty, &[&base, &base], groups(&[("Ext", 1)])),
+            Err(SlotError::DuplicateName("Base".into()))
+        );
+        // Extension group collides with a reserved group name.
+        assert_eq!(
+            SlotTable::plan_with_reserved(&empty, &[&base], groups(&[("Base", 1)])),
+            Err(SlotError::DuplicateName("Base".into()))
+        );
+        // Previous slot of an extension group overlaps a newly reserved slot.
+        assert_eq!(
+            SlotTable::plan_with_reserved(&same_addr, &[&base], groups(&[("Other", 1 << 20)])),
+            Err(SlotError::BadSlot("Other".into()))
+        );
+        // Reserved tables exhaust the pool.
+        let full_base = SlotTable::plan(
+            &empty,
+            (0..316)
+                .map(|i| (format!("B{i}"), 1 << 29))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(
+            SlotTable::plan_with_reserved(&empty, &[&full_base], groups(&[("Ext", 1)])),
+            Err(SlotError::PoolExhausted("Ext".into()))
+        );
     }
 
     #[test]

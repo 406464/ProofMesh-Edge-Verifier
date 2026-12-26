@@ -111,6 +111,38 @@ class CookTest(unittest.TestCase):
         for name in ("A.olean", "A.olean.private", "A.ir", "L.olean"):
             self.assertEqual((grown / "lib/lean" / name).read_bytes(), (cooked / name).read_bytes(), name)
 
+    def test_reserve_keeps_extension_slots_disjoint_from_base(self):
+        self.compile("A", MODULE)
+        self.compile("L", LEGACY)
+        base_out = self.cook("base", only=["A"])
+        ext_out = self.cook("ext", only=["L"], reserve=[base_out])
+
+        base_lines = (base_out / "slots.txt").read_text().splitlines()[1:]
+        ext_lines = (ext_out / "slots.txt").read_text().splitlines()[1:]
+        self.assertTrue(all(line.endswith(" L.olean") for line in ext_lines), ext_lines)
+
+        def parse_slots(lines):
+            return [(int(b, 16), int(b, 16) + int(s, 16)) for b, s, _ in (l.split(" ", 2) for l in lines)]
+
+        base_ranges = parse_slots(base_lines)
+        ext_ranges = parse_slots(ext_lines)
+        for b0, b1 in base_ranges:
+            for e0, e1 in ext_ranges:
+                self.assertTrue(b1 <= e0 or e1 <= b0, f"overlap: {hex(b0)}..{hex(b1)} vs {hex(e0)}..{hex(e1)}")
+
+        # Official Lean loads both cooked trees together on LEAN_PATH.
+        combined_path = f"{ext_out / 'lib/lean'}{os.pathsep}{base_out / 'lib/lean'}"
+        (self.dir / "U.lean").write_text(USER, encoding="utf-8", newline="\n")
+        run = self.tool("lean", "U.lean", path=Path(combined_path))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout, self.use(self.lib))
+
+        # Passing slots.txt directly also works, and colliding with a reserved module is rejected.
+        ext_out2 = self.cook("ext2", only=["L"], reserve=[base_out / "slots.txt"])
+        self.assertEqual((ext_out2 / "slots.txt").read_bytes(), (ext_out / "slots.txt").read_bytes())
+        with self.assertRaisesRegex(CookError, r"DuplicateName|duplicate group"):
+            self.cook("conflict", only=["A"], reserve=[base_out])
+
     @unittest.skipUnless(PACK, "set PMEV_PACK")
     def test_signed_packs_unpack_to_loadable_modules(self):
         self.compile("L", LEGACY)

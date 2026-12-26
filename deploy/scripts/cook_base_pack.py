@@ -101,11 +101,21 @@ def describe(root: Path, relative: str) -> dict:
     return {"path": relative, "bytes": path.stat().st_size, "sha256": digest}
 
 
+def resolve_slots_path(path: Path) -> Path:
+    slots = path / "slots.txt" if path.is_dir() else path
+    if not slots.is_file():
+        raise CookError(f"{slots}: slots file not found")
+    return slots
+
+
 def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = None,
-         only: list[str] | None = None, jobs: int = 4) -> dict:
+         only: list[str] | None = None, jobs: int = 4,
+         reserve: list[Path] | None = None) -> dict:
     if out.exists():
         raise CookError(f"{out} already exists")
     groups, (version, githash) = discover(libs, only or [])
+    reserved_slots = [resolve_slots_path(path) for path in (reserve or [])]
+    previous_slots = resolve_slots_path(previous) if previous else None
     staging = out.with_name(out.name + ".partial")
     staging.mkdir(parents=True)  # fails if another cook is using it
     try:
@@ -113,9 +123,12 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
         for kind, name, inputs, outputs in groups:
             pairs = (str(p) for i, o in zip(inputs, outputs) for p in (i, staging / "lib/lean" / o))
             lines.append("\t".join((kind, name, *pairs)) + "\n")
-        command = [str(relocator), str(jobs), str(staging / "slots.txt")]
-        if previous:
-            command.append(str(previous / "slots.txt"))
+        command = [str(relocator)]
+        for slots_path in reserved_slots:
+            command.extend(["--reserve-slots", str(slots_path)])
+        command.extend([str(jobs), str(staging / "slots.txt")])
+        if previous_slots:
+            command.append(str(previous_slots))
         run = subprocess.run(command, input="".join(lines).encode(), capture_output=True)
         if run.returncode != 0:
             raise CookError(f"relocator failed: {run.stderr.decode(errors='replace').strip()}")
@@ -138,7 +151,7 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
 
 
 def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 19,
-         raw_limit: int = 176 << 20, jobs: int = 4) -> Path:
+         raw_limit: int = 176 << 20, jobs: int = 4, prefix: str | None = None) -> Path:
     """Pack the files of an earlier cook() into cooked/packs.draft, or cooked/packs if signed here."""
     lib = cooked / "lib/lean"
     groups, (version, _) = discover([lib], [])
@@ -153,8 +166,9 @@ def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 
     if out.exists():
         raise CookError(f"{out} already exists")
     staging.mkdir()
+    pack_prefix = prefix or f"base-e{epoch}"
     try:
-        command = [str(packer), "build", str(staging), f"base-e{epoch}", f"leanprover/lean4:v{version}",
+        command = [str(packer), "build", str(staging), pack_prefix, f"leanprover/lean4:v{version}",
                    str(epoch), str(level), str(raw_limit), str(jobs), *map(str, keys)]
         run = subprocess.run(command, input="".join(lines).encode(), capture_output=True)
         if run.returncode != 0:
@@ -172,10 +186,15 @@ def main() -> int:
                         help="library root such as .../lib/lean; repeatable")
     parser.add_argument("--out", type=Path, required=True, help="new directory to create")
     parser.add_argument("--relocator", type=Path, required=True, help="pmev-relocate executable")
-    parser.add_argument("--previous", type=Path, help="earlier output whose addresses are kept")
+    parser.add_argument("--previous", type=Path, help="earlier output or slots.txt whose addresses are kept")
+    parser.add_argument("--reserve", type=Path, action="append", default=[],
+                        help="cooked directory or slots.txt whose address slots stay reserved (for extension packs); repeatable")
     parser.add_argument("--only", action="append", help="top-level module name to include; repeatable")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--packer", type=Path, help="pmev-pack executable; also build packs")
+    parser.add_argument("--pack-prefix", help="pack_id prefix passed to pmev-pack (default: base-e<epoch>)")
+    parser.add_argument("--raw-limit", type=int, default=176 << 20,
+                        help="max uncompressed bytes per pack (default: 176 MiB)")
     parser.add_argument("--key", type=Path, action="append", default=[],
                         help="LOCAL TESTS ONLY: Ed25519 seed file to sign with at once; repeatable. "
                              "Real releases are signed offline by separate key holders")
@@ -186,10 +205,15 @@ def main() -> int:
         parser.error("--packer needs a nonnegative --epoch")
     if args.key and not args.packer:
         parser.error("--key needs --packer")
+    if args.raw_limit <= 0:
+        parser.error("--raw-limit must be positive")
     try:
         jobs = max(1, args.jobs)
-        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs)
-        packs = args.packer and pack(args.out, args.packer, args.key, args.epoch, args.level, jobs=jobs)
+        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs, args.reserve)
+        packs = args.packer and pack(
+            args.out, args.packer, args.key, args.epoch, args.level,
+            raw_limit=args.raw_limit, jobs=jobs, prefix=args.pack_prefix,
+        )
     except (CookError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
