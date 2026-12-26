@@ -491,19 +491,37 @@ impl LeanEngine {
         Ok(env)
     }
 
-    fn lean_args(&self, spec: &ExecutionSpec) -> Vec<OsString> {
-        [
+    fn lean_args_with(
+        &self,
+        spec: &ExecutionSpec,
+        threads: u16,
+        disable_async: bool,
+    ) -> Vec<OsString> {
+        let mut args = vec![
             "-M".to_owned(),
             spec.memory_cap_mb.to_string(),
             "-j".to_owned(),
-            self.threads.to_string(),
+            threads.to_string(),
             format!("-DmaxHeartbeats={}", spec.max_heartbeats),
             "-DautoImplicit=false".to_owned(),
             "--json".to_owned(),
-        ]
-        .into_iter()
-        .map(Into::into)
-        .collect()
+        ];
+        if disable_async {
+            args.push("-DElab.async=false".to_owned());
+        }
+        args.into_iter().map(Into::into).collect()
+    }
+
+    fn lean_args(&self, spec: &ExecutionSpec) -> Vec<OsString> {
+        self.lean_args_with(spec, self.threads, false)
+    }
+
+    fn serial_lean_args(&self, spec: &ExecutionSpec) -> Vec<OsString> {
+        self.lean_args_with(spec, 1, true)
+    }
+
+    fn can_retry_serial(&self, run: &Run<'_>, report: &ExecReport) -> bool {
+        hit_process_limit(report) && run.remaining() >= MIN_PID_RETRY_TIME
     }
 
     /// 从源码编译一个依赖，核对公开 olean 的哈希，把整组产物放进 CAS。
@@ -523,19 +541,19 @@ impl LeanEngine {
         let path = workspace
             .write_source(&format!("{relative}.lean"), &build.source)
             .map_err(|error| run.sandbox_fault(&error))?;
-        let mut args = self.lean_args(run.spec);
-        args.extend([
+        let extra_args: Vec<OsString> = vec![
             "-R".into(),
             workspace.src_dir().into(),
             "-o".into(),
             format!("{STEM}.olean").into(),
             path.into(),
-        ]);
+        ];
         let outputs = FileKind::ALL
             .iter()
             .map(|kind| format!("{STEM}{}", kind.extension()).into())
             .collect();
-        let report = self.run_lean(run, workspace, args, Vec::new(), outputs, true)?;
+        let report =
+            self.run_lean_with_pid_retry(run, workspace, &extra_args, Vec::new(), outputs, true)?;
         if let Some(Verdict::Fault(fault)) = stopped_by_limits(&report, run.memory_bytes()) {
             return Err(fault);
         }
@@ -622,7 +640,7 @@ impl LeanEngine {
         stdin: Vec<u8>,
         outputs: Vec<PathBuf>,
         with_sources: bool,
-    ) -> Result<ExecReport, Submission> {
+    ) -> Result<(ExecReport, Vec<u8>), Submission> {
         let fault = |error: SandboxError| run.sandbox_fault(&error);
         let limits = run.limits()?;
         // 沙箱要求临时目录为空，上一步的产物已经收走。
@@ -641,9 +659,37 @@ impl LeanEngine {
             outputs,
             stdin,
         };
-        self.sandbox
+        let report = self
+            .sandbox
             .run(&spec, &limits, run.control.cancel_flag())
-            .map_err(fault)
+            .map_err(fault)?;
+        Ok((report, spec.stdin))
+    }
+
+    fn run_lean_with_pid_retry(
+        &self,
+        run: &Run<'_>,
+        workspace: &JobWorkspace,
+        extra_args: &[OsString],
+        stdin: Vec<u8>,
+        outputs: Vec<PathBuf>,
+        with_sources: bool,
+    ) -> Result<ExecReport, Submission> {
+        let mut args = self.lean_args(run.spec);
+        args.extend(extra_args.iter().cloned());
+        let (report, stdin) =
+            self.run_lean(run, workspace, args, stdin, outputs.clone(), with_sources)?;
+        if self.can_retry_serial(run, &report) {
+            log!(
+                "lean hit process limit (pids_hits={}); retrying serially with -j 1 -DElab.async=false",
+                report.process_limit_hits
+            );
+            let mut serial = self.serial_lean_args(run.spec);
+            serial.extend(extra_args.iter().cloned());
+            let (retry, _) = self.run_lean(run, workspace, serial, stdin, outputs, with_sources)?;
+            return Ok(retry);
+        }
+        Ok(report)
     }
 
     fn execute_inner(
@@ -682,11 +728,17 @@ impl LeanEngine {
         let (compile, certificate) = if formal {
             self.compile_and_export(&run, &prepared)?
         } else {
-            let mut args = self.lean_args(spec);
-            args.push("--stdin".into());
+            let extra_args: [OsString; 1] = ["--stdin".into()];
             let source = std::mem::take(&mut prepared.source);
             let workspace = &prepared.workspace;
-            let report = self.run_lean(&run, workspace, args, source, Vec::new(), false)?;
+            let report = self.run_lean_with_pid_retry(
+                &run,
+                workspace,
+                &extra_args,
+                source,
+                Vec::new(),
+                false,
+            )?;
             (report, None)
         };
         let want = Expectation {
@@ -750,8 +802,57 @@ impl LeanEngine {
         let outcome = exporter
             .export(&request, &*self.sandbox, run.control)
             .map_err(|error| run.sandbox_fault(&error))?;
+        if outcome.certificate.is_none() && self.can_retry_serial(run, &outcome.compile) {
+            log!(
+                "formal compile hit process limit (pids_hits={}); retrying serially with -j 1 -DElab.async=false",
+                outcome.compile.process_limit_hits
+            );
+            fresh_dir(&prepared.workspace.scratch_dir())
+                .map_err(|error| run.sandbox_fault(&SandboxError::io("reset scratch")(error)))?;
+            let serial_args = self.serial_lean_args(run.spec);
+            let retry_request = ExportRequest {
+                toolchain: run.toolchain,
+                workspace: &prepared.workspace,
+                source: &prepared.source,
+                lean_args: &serial_args,
+                limits: run.limits()?,
+            };
+            let retry = exporter
+                .export(&retry_request, &*self.sandbox, run.control)
+                .map_err(|error| run.sandbox_fault(&error))?;
+            return Ok((retry.compile, retry.certificate));
+        }
         Ok((outcome.compile, outcome.certificate))
     }
+}
+
+/// 进程/线程上限触顶后，仅在剩余预算充足时做一次 `-j 1 -DElab.async=false` 串行重试。
+const MIN_PID_RETRY_TIME: Duration = Duration::from_secs(5);
+
+fn hit_process_limit(report: &ExecReport) -> bool {
+    if report.success()
+        || report.scratch_exhausted
+        || matches!(report.termination, Termination::Killed(_))
+    {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&report.stderr.bytes);
+    if stderr.contains("lean::memory_exception") || stderr.contains("std::bad_alloc") {
+        return false;
+    }
+    if report.process_limit_hits > 0 {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "resource temporarily unavailable",
+        "pthread_create",
+        "failed to spawn thread",
+        "can't create thread",
+        "cannot fork",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// 一次执行中不变的部分。
@@ -770,8 +871,12 @@ impl Run<'_> {
         u64::from(self.spec.memory_cap_mb) * MIB
     }
 
+    fn remaining(&self) -> Duration {
+        self.ends.saturating_duration_since(Instant::now())
+    }
+
     fn limits(&self) -> Result<Limits, Submission> {
-        let left = self.ends.saturating_duration_since(Instant::now());
+        let left = self.remaining();
         if left.is_zero() {
             return Err(infra_fault(
                 FailureClass::Timeout,
