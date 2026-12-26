@@ -1,8 +1,8 @@
 //! 主循环：心跳、领单、开工、执行、提交和清理。
 //!
-//! 每个执行槽一个线程，另有一个心跳线程。每个任务再带两个辅助线程：一个续租，
-//! 一个盯着租约期限、退出信号和主人是否回来。任何一处要求停止都会置位同一个取消标志，
-//! 沙箱和下载都检查它。
+//! 每个执行槽一个线程，槽位串行领单、并行执行，另有一个心跳线程。
+//! 每个任务再带两个辅助线程：一个续租，一个盯着租约期限、退出信号和主人是否回来。
+//! 任何一处要求停止都会置位同一个取消标志，沙箱和下载都检查它。
 //!
 //! 顺序遵守决策 D14：`start` 成功之前只取依赖、续租和拒单；之后不能拒单，
 //! 放弃时只能提交 `infra_fault`。
@@ -349,6 +349,8 @@ pub struct Runner<'a, E> {
     trust_root_outdated: AtomicBool,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
+    /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
+    claiming: Mutex<()>,
     running: Mutex<Running>,
 }
 
@@ -404,6 +406,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             draining: AtomicBool::new(false),
             trust_root_outdated: AtomicBool::new(false),
             leave_by: OnceLock::new(),
+            claiming: Mutex::new(()),
             running: Mutex::default(),
         }
     }
@@ -673,6 +676,22 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     fn slot_loop(&self) {
         let mut backoff = self.backoff();
+        while let Some((assigned, guard)) = self.next_assignment(&mut backoff) {
+            let kept = self.run_job(assigned);
+            drop(guard);
+            if kept {
+                backoff.reset();
+            } else {
+                // 拒单后立刻再领，多半还是同一个做不了的任务。
+                self.pause(backoff.next());
+            }
+        }
+    }
+
+    /// 只允许一个槽位长轮询。取到许可后再检查停机、宿主机和可用资源。
+    /// 领到任务即交给下一槽位，换版守卫则由当前槽位持有到任务结束。
+    fn next_assignment(&self, backoff: &mut Backoff) -> Option<(Assigned, Option<TaskGuard>)> {
+        let _permit = lock(&self.claiming);
         while !self.stopping() {
             let capabilities = self.engine.capabilities();
             if capabilities.is_empty() || !self.may_claim() {
@@ -702,29 +721,33 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 capabilities,
                 toolchains: self.engine.toolchains(),
             };
-            let (claimed, guard) = match self.claim(request, guard) {
-                Some(answer) => answer,
-                None => return,
-            };
+            let began = Instant::now();
+            let (claimed, guard) = self.claim(request, guard)?;
             match claimed {
-                Ok(None) => backoff.reset(),
-                Ok(Some(assigned)) => {
-                    let kept = self.run_job(assigned);
+                Ok(Some(assigned)) => return Some((assigned, guard)),
+                Ok(None) => {
                     drop(guard);
-                    if kept {
-                        backoff.reset();
-                    } else {
-                        // 拒单后立刻再领，多半还是同一个做不了的任务。
-                        self.pause(backoff.next());
-                    }
+                    backoff.reset();
+                    self.pause(self.empty_claim_delay(began.elapsed()));
                 }
                 Err(error) => {
                     drop(guard);
-                    let wait = self.wait_after(&error, &mut backoff);
+                    let wait = self.wait_after(&error, backoff);
                     log!("claim failed: {error}; retrying in {}s", wait.as_secs());
                     self.pause(wait);
                 }
             }
+        }
+        None
+    }
+
+    /// 正常到期立即续领。连一半都没等到的空答只做一次基础退避，避免拖长后续重试。
+    fn empty_claim_delay(&self, elapsed: Duration) -> Duration {
+        let wait = Duration::from_secs(self.settings.claim_wait_secs.into());
+        if elapsed < wait / 2 {
+            self.backoff().next()
+        } else {
+            Duration::ZERO
         }
     }
 
@@ -800,6 +823,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             assignment.execution_spec.capability
         );
         let control = JobControl::new(deadline);
+        // 退出信号可能和领单答复同时到达，不能依赖监视线程先于开工运行。
+        if self.stopping() {
+            self.give_back(&lease, &control, DeclineReason::ShuttingDown);
+            return false;
+        }
         thread::scope(|scope| {
             let _done = Done(&control.done);
             scope.spawn(|| self.watch(&control));
@@ -886,6 +914,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     /// 得到服务端许可才返回 `true`。响应丢失时重发，服务端只计一次。
     fn start(&self, lease: &LeaseRef, control: &JobControl) -> bool {
+        if self.stopping() {
+            control.stop_before_start(Stop::Shutdown);
+        }
         if !control.begin_start() {
             return false;
         }
