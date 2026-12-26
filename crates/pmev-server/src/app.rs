@@ -154,8 +154,9 @@ pub async fn start(
     };
 
     for lane in &config.lanes {
-        let state = LaneState::new(
+        let state = LaneState::for_pool(
             lane,
+            &config.lanes,
             store.clone(),
             gates.clone(),
             config.limits.body_timeout,

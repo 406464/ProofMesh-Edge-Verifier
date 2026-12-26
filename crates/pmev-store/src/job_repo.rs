@@ -489,7 +489,7 @@ pub struct QueueCounts {
 pub struct LaneStats {
     pub formal: QueueCounts,
     pub draft: QueueCounts,
-    /// Running leases per worker, formal and draft together.
+    /// Visible, unexpired worker leases in this lane, excluding central review.
     pub active_by_worker: BTreeMap<String, u64>,
 }
 
@@ -1604,45 +1604,64 @@ impl Store {
     /// verifier, a job whose lease has run out counts as queued.
     pub fn lane_stats(&self, lane_id: &str, now_ms: u64) -> Result<LaneStats> {
         let now = int(now_ms)?;
-        self.read(|conn| {
-            let mut stats = LaneStats::default();
-            let mut queued = conn.prepare_cached(
-                "SELECT capability, COUNT(*) FROM jobs
-                 WHERE state = 'queued' AND canary_kind IS NULL
-                   AND capability <> ?2
-                   AND lane_id = ?1 GROUP BY capability",
-            )?;
-            let mut rows = queued.query([lane_id, DAG_MODULE_CAPABILITY])?;
-            while let Some(r) = rows.next()? {
-                stats.counts(&r.get::<_, String>(0)?).queued += uint(r.get(1)?);
-            }
-            let mut leased = conn.prepare_cached(
-                "SELECT j.capability, l.worker_id, l.lease_state = 'submitted' OR l.expires_at_ms > ?2,
-                        COUNT(*)
-                 FROM job_leases l JOIN jobs j USING (job_id)
-                 WHERE l.released_at_ms IS NULL AND j.canary_kind IS NULL
-                   AND j.capability <> ?3 AND j.lane_id = ?1
-                 GROUP BY 1, 2, 3",
-            )?;
-            let mut rows = leased.query(params![lane_id, now, DAG_MODULE_CAPABILITY])?;
-            while let Some(r) = rows.next()? {
-                let count = uint(r.get(3)?);
-                let counts = stats.counts(&r.get::<_, String>(0)?);
-                if r.get(2)? {
-                    counts.leased += count;
-                    *stats.active_by_worker.entry(r.get(1)?).or_default() += count;
-                } else {
-                    counts.queued += count;
-                }
-            }
-            Ok(stats)
-        })
+        self.read(|conn| LaneStats::load(conn, lane_id, now, true))
     }
 }
 
 impl LaneStats {
-    fn counts(&mut self, capability: &str) -> &mut QueueCounts {
-        if capability == DRAFT_CAPABILITY {
+    pub(crate) fn load(
+        conn: &Connection,
+        lane_id: &str,
+        now: i64,
+        by_worker: bool,
+    ) -> Result<Self> {
+        let mut stats = LaneStats::default();
+        let mut queued = conn.prepare_cached(
+            "SELECT capability = ?3, COUNT(*) FROM jobs
+             WHERE state = 'queued' AND canary_kind IS NULL
+               AND capability <> ?2
+               AND lane_id = ?1 GROUP BY capability",
+        )?;
+        let mut rows = queued.query([lane_id, DAG_MODULE_CAPABILITY, DRAFT_CAPABILITY])?;
+        while let Some(r) = rows.next()? {
+            stats.counts(r.get(0)?).queued += uint(r.get(1)?);
+        }
+        // CROSS JOIN keeps the open-lease index on the outside of the loop,
+        // avoiding a scan of historical jobs in this lane. Stream the counts
+        // without a GROUP BY sort or a per-worker map for the Host.
+        let mut leased = conn.prepare_cached(
+            "SELECT j.capability = ?4, l.worker_id, l.lease_state = 'submitted',
+                    l.expires_at_ms > ?2
+             FROM job_leases l INDEXED BY idx_leases_one_active
+             CROSS JOIN jobs j USING (job_id)
+             WHERE l.released_at_ms IS NULL AND j.canary_kind IS NULL
+               AND j.capability <> ?3 AND j.lane_id = ?1",
+        )?;
+        let mut rows = leased.query(params![
+            lane_id,
+            now,
+            DAG_MODULE_CAPABILITY,
+            DRAFT_CAPABILITY
+        ])?;
+        while let Some(r) = rows.next()? {
+            let counts = stats.counts(r.get(0)?);
+            if r.get::<_, bool>(2)? {
+                // The Host still sees a leased job, but the worker is free.
+                counts.leased += 1;
+            } else if r.get::<_, bool>(3)? {
+                counts.leased += 1;
+                if by_worker {
+                    *stats.active_by_worker.entry(r.get(1)?).or_default() += 1;
+                }
+            } else {
+                counts.queued += 1;
+            }
+        }
+        Ok(stats)
+    }
+
+    fn counts(&mut self, draft: bool) -> &mut QueueCounts {
+        if draft {
             &mut self.draft
         } else {
             &mut self.formal

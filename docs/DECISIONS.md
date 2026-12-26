@@ -54,6 +54,12 @@ M7 影子期，旧主服务生成的 262,455 字节合成统计快照可由 Host
 
 内部状态 `verifying_central`、`awaiting_quorum` 对外一律映射为 `leased`；对外只出现 `queued`、`leased`、`completed`、`exhausted`。
 
+Host（ProofMesh `d7605d17c922` 的 `pm-service/src/live/verifiers.rs:305–385`）按 `worker_id` 保留第一行，逐来源累加 `max(leased_jobs, busy_slots)`。同一实例的各 lane 共享节点池，Host 应同时采集所有已启用的 lane。每台节点只由正在执行可见任务的 lane 中 ID 最小的一条列出，空闲时优先归入 L1 系列，再按 ID 排序。节点行的 `active_jobs` 是跨 lane 的执行数。节点未上报配置的并发上限，`max_concurrency` 沿用至少 1、随实际并发上调的估计。
+
+每条 lane 独立统计排队和租约。忙槽位及其对应容量跟随本 lane 的任务，空闲容量只由列出节点的一方贡献。因此同一台节点跨两条 lane 各执行一项时，Host 合计一台、两个忙槽、两个租约。未释放的 `submitted` 只计原 lane 的租约，过期未提交的任务计入排队。金丝雀与内部 DAG 模块仍从 Host 统计中排除。
+
+每次 `/v1/stats` 请求在同一 SQLite 读快照中读取队列、节点汇总和明细。汇总覆盖最近 24 小时联系过的全部节点，其中最近 120 秒联系过且处于 `active` 或 `high_trust` 的节点计入在线数和容量。明细只取归属本 lane 的最近 2,000 台，优先展示在线节点，再从末尾裁剪到响应严格小于 262,144 字节。两次裁剪均保留全量汇总。
+
 “Host 零改动”指不改 Host 代码。切流时仍要配置 `PM_VERIFY_URL`、令牌、回执密钥、环境 ID 和 `PM_VERIFY_WORKER_ID=*`，并修改反向代理：上游 Caddy 示例没有放行 `/edge/v2/*`，旧 worker 路径的请求体上限为 32 KiB。
 
 ## D10 非 L1 档位相互独立
