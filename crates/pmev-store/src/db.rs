@@ -22,7 +22,10 @@ const LOCK_FILE: &str = "writer.lock";
 /// "PMEV", so a foreign database is never migrated by accident.
 const APPLICATION_ID: i64 = 0x504d_4556;
 /// `MIGRATIONS[n]` upgrades `user_version` n to n + 1.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("002_pending_verifications.sql"),
+];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WRITE_QUEUE: usize = 8_192;
 const MAX_BATCH: usize = 512;

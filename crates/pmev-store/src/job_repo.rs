@@ -2523,6 +2523,20 @@ fn apply_report(
 
 // ----------------------------------------------------------- central verdict
 
+fn pending_verifications_sql() -> String {
+    format!(
+        "SELECT {LEASE_COLUMNS}, j.lane_id, l.reported_outcome,
+                l.reported_failure_class, l.reported_detail, l.kproof_sha256,
+                j.verification_mode,
+                EXISTS (SELECT 1 FROM quorums q WHERE q.lease_id = l.lease_id)
+         FROM job_leases l JOIN jobs j USING (job_id)
+         WHERE l.released_at_ms IS NULL AND l.lease_state = 'submitted'
+           AND l.reported_outcome IS NOT NULL
+           AND j.canary_kind IS NULL AND l.lease_id > ?1
+         ORDER BY l.lease_id LIMIT ?2"
+    )
+}
+
 /// Parse the signed payload and check that it is the receipt for this lease.
 pub(crate) fn check_receipt(held: &Held, signed: &SignedReceipt) -> Result<Receipt> {
     let receipt: Receipt = serde_json::from_str(&signed.payload)
@@ -2839,17 +2853,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<PendingVerification>> {
         self.read(|conn| {
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {LEASE_COLUMNS}, j.lane_id, l.reported_outcome,
-                        l.reported_failure_class, l.reported_detail, l.kproof_sha256,
-                        j.verification_mode,
-                        EXISTS (SELECT 1 FROM quorums q WHERE q.lease_id = l.lease_id)
-                 FROM job_leases l JOIN jobs j USING (job_id)
-                 WHERE l.released_at_ms IS NULL AND l.lease_state = 'submitted'
-                   AND l.reported_outcome IS NOT NULL
-                   AND j.canary_kind IS NULL AND l.lease_id > ?1
-                 ORDER BY l.lease_id LIMIT ?2"
-            ))?;
+            let mut stmt = conn.prepare_cached(&pending_verifications_sql())?;
             let mut rows = stmt.query(params![after.unwrap_or(""), limit])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -3246,6 +3250,20 @@ mod tests {
         let plan = plan(&conn, WAITING_SQL);
         assert!(
             plan.contains("idx_jobs_waiting (lane_id=? AND priority<?)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn pending_verifications_seek_by_lease_id_without_scanning_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), crate::StoreOptions::default()).unwrap();
+        let plan = store
+            .read(|conn| Ok(plan(conn, &pending_verifications_sql())))
+            .unwrap();
+        assert!(
+            plan.contains("idx_leases_pending_verifications (lease_id>?)"),
             "{plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
