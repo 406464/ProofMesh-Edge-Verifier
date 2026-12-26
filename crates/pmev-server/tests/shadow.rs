@@ -42,6 +42,7 @@ enum Fault {
     OtherWorker,
     OtherRequest,
     Oversized,
+    Padded(usize),
 }
 
 struct FakeState {
@@ -125,20 +126,38 @@ async fn fake(State(state): State<Arc<FakeState>>, request: HttpRequest<Body>) -
     let (status, answer) = match (path.as_str(), fault) {
         (_, Fault::Status(status)) => (status, error("scripted")),
         (_, Fault::Oversized) => (200, json!("x".repeat(300_000))),
+        ("/healthz", Fault::Padded(_)) => (200, json!({ "ok": true })),
         _ if !authorized => (401, error("unauthorized")),
         ("/v1/enqueue-lean", _) => state.enqueue(&body),
+        ("/v1/enqueue", Fault::Padded(_)) => (422, error("lean_payload_required")),
         ("/v1/status", _) => state.status(&body, fault),
+        ("/v1/stats", Fault::Padded(_)) => (
+            200,
+            json!({
+                "total_workers": 1, "online_workers": 1, "workers": [{"worker_id": "worker-1"}]
+            }),
+        ),
         ("/v1/stats", _) => (200, json!({ "queue_depth": 7 })),
         _ => (404, error("not_found")),
     };
     // Odd spacing shows whether the relay passes the bytes on as they are.
     let answer = format!(" {answer}\n");
+    let body = if let Fault::Padded(size) = fault {
+        // Valid JSON at an exact byte boundary, without a Content-Length hint.
+        let padding = " ".repeat(size - answer.len());
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::convert::Infallible>(answer),
+            Ok(padding),
+        ]))
+    } else {
+        Body::from(answer)
+    };
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .header("x-pm-signature-kid", "old-kid")
         .header("x-internal", "1")
-        .body(answer.into())
+        .body(body)
         .unwrap()
 }
 
@@ -325,6 +344,53 @@ async fn the_host_gets_the_bytes_of_the_previous_verifier_and_both_sides_agree()
     assert_eq!(report.gate(1), Gate::Passed);
     assert_eq!(report.gate(2), Gate::Insufficient);
     assert_eq!(report.not_compared(), 0);
+    shadow.stop().await;
+}
+
+#[tokio::test]
+async fn only_primary_stats_use_the_host_pool_response_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (Fake::old().await, Fake::new().await);
+    let shadow = Shadow::between(dir.path(), &old, &new).await;
+    let direct = Host::new(old.address, OLD_TOKEN);
+    for size in [
+        261_667, 262_143, 262_144, 262_145, 262_455, 630_451, 1_048_575, 1_048_576, 1_048_577,
+    ] {
+        old.fail(Fault::Padded(size));
+        // The test client reads the raw reply even beyond the Host's pool limit.
+        let (status, expected) = direct.get("/v1/stats").await;
+        assert_eq!((status, expected.len()), (200, size));
+        let (status, actual) = shadow.host.get("/v1/stats").await;
+        if size <= 1_048_576 {
+            assert_eq!(status, 200, "{size} bytes");
+            assert!(actual == expected, "changed stats at {size} bytes");
+        } else {
+            assert_eq!(status, 502);
+            assert_eq!(
+                serde_json::from_str::<Value>(&actual).unwrap(),
+                error("verifier_unavailable")
+            );
+        }
+    }
+    assert_eq!(new.seen("/v1/stats"), 0);
+
+    let lean = payload("req-1");
+    for (path, body, status) in [
+        ("/v1/enqueue-lean", lean.clone(), 200),
+        ("/v1/enqueue", lean["request"].clone(), 422),
+        ("/v1/status", json!({ "request_id": "req-1" }), 200),
+    ] {
+        old.fail(Fault::Padded(262_143));
+        assert_eq!(shadow.host.post(path, &body).await.0, status, "{path}");
+        old.fail(Fault::Padded(262_145));
+        assert_eq!(
+            shadow.host.post(path, &body).await,
+            (502, error("verifier_unavailable")),
+            "{path}"
+        );
+    }
+    old.fail(Fault::Padded(262_145));
+    assert_eq!(shadow.host.get("/healthz").await.0, 502);
     shadow.stop().await;
 }
 
