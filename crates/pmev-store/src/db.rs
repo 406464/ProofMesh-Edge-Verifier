@@ -4,6 +4,7 @@ use crate::{
     job_repo::{MAX_JOB_LIMIT_MS, MIN_JOB_LIMIT_MS},
     payload::{create_private_dir, PayloadStore},
 };
+use pmev_contract::pm_v1::MAX_ATTEMPTS_LIMIT;
 use rusqlite::{config::DbConfig, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -25,6 +26,7 @@ const APPLICATION_ID: i64 = 0x504d_4556;
 const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002_pending_verifications.sql"),
+    include_str!("003_timeout_fairness.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WRITE_QUEUE: usize = 8_192;
@@ -56,6 +58,12 @@ pub struct StoreOptions {
     /// A started lease ends at most this long after the timeout of its job. Leaves
     /// room for exporting and uploading the certificate.
     pub run_grace_ms: u64,
+    /// How many explicit wall-clock `Timeout` reports from trusted center workers conclude
+    /// a job immediately instead of repeating full timeout cycles.
+    pub max_trusted_timeout_attempts: u32,
+    /// How many distinct untrusted members reporting explicit `Timeout` escalate a formal
+    /// job to `trusted_only` (preserving D33/D35) or conclude a draft job.
+    pub max_untrusted_timeout_attempts: u32,
 }
 
 impl Default for StoreOptions {
@@ -70,6 +78,8 @@ impl Default for StoreOptions {
             max_central_attempts: 5,
             max_unstarted_ms: 600_000,
             run_grace_ms: 600_000,
+            max_trusted_timeout_attempts: 1,
+            max_untrusted_timeout_attempts: 2,
         }
     }
 }
@@ -101,6 +111,8 @@ pub(crate) struct WriterCtx {
     pub run_grace_ms: u64,
     pub job_limit_ms: u64,
     pub max_transient_failures: u32,
+    pub max_trusted_timeout_attempts: u32,
+    pub max_untrusted_timeout_attempts: u32,
 }
 
 impl WriterCtx {
@@ -123,6 +135,12 @@ impl Store {
     pub fn open(dir: &Path, options: StoreOptions) -> Result<Self> {
         if !(MIN_JOB_LIMIT_MS..=MAX_JOB_LIMIT_MS).contains(&options.job_limit_ms) {
             return Err(StoreError::Invalid("job_limit_ms"));
+        }
+        if !(1..=MAX_ATTEMPTS_LIMIT).contains(&options.max_trusted_timeout_attempts) {
+            return Err(StoreError::Invalid("max_trusted_timeout_attempts"));
+        }
+        if !(1..=MAX_ATTEMPTS_LIMIT).contains(&options.max_untrusted_timeout_attempts) {
+            return Err(StoreError::Invalid("max_untrusted_timeout_attempts"));
         }
         create_private_dir(dir)?;
         let lock = lock_directory(&dir.join(LOCK_FILE))?;
@@ -174,6 +192,8 @@ impl Store {
             max_transient_failures: options.max_transient_failures,
             max_unstarted_ms: options.max_unstarted_ms,
             run_grace_ms: options.run_grace_ms,
+            max_trusted_timeout_attempts: options.max_trusted_timeout_attempts,
+            max_untrusted_timeout_attempts: options.max_untrusted_timeout_attempts,
         };
 
         let payloads = PayloadStore::open(dir)?;

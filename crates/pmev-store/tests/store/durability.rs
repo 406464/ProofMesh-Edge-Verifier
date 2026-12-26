@@ -135,9 +135,23 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
         f.enqueue(id);
         f.submit(&f.run("a", T0), kproof(), T0).unwrap();
     }
-    // The partial index is the only schema change from v1 to v2.
+    f.enqueue("queued");
+    // Roll the on-disk schema back to v1 so reopening exercises v1 -> v2 -> v3
+    // with completed (immutable), verifying_central, and queued rows present.
     f.sql()
-        .execute_batch("DROP INDEX idx_leases_pending_verifications; PRAGMA user_version = 1;")
+        .execute_batch(
+            "DROP INDEX idx_leases_pending_verifications;
+             DROP INDEX idx_jobs_dispatch;
+             DROP INDEX idx_jobs_waiting;
+             ALTER TABLE jobs DROP COLUMN queue_at_ms;
+             CREATE INDEX idx_jobs_dispatch
+                 ON jobs (lane_id, capability, min_memory_tier, priority DESC, created_at_ms)
+                 WHERE state = 'queued' AND canary_kind IS NULL;
+             CREATE INDEX idx_jobs_waiting
+                 ON jobs (lane_id, priority DESC, created_at_ms)
+                 WHERE state = 'queued' AND canary_kind IS NULL;
+             PRAGMA user_version = 1;",
+        )
         .unwrap();
     let pending = f.store.pending_verifications(None, 10).unwrap();
     assert_eq!(pending.len(), 3);
@@ -152,9 +166,13 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     assert_eq!(f.store.lease_history(LANE, "done").unwrap(), history);
     assert_eq!(f.store.job_status(LANE, "done").unwrap(), Some(status));
+    let waiting = f.store.waiting_jobs(LANE, None, 10, T0).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].request_id, "queued");
+    assert_eq!(waiting[0].created_at_ms, T0);
 
     let mut after = None;
     for expected in pending.chunks(2) {
@@ -345,7 +363,7 @@ fn refuses_shared_foreign_and_newer_databases() {
         open(dir.path()),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 2
+            supported: 3
         })
     );
 
