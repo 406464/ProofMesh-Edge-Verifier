@@ -614,6 +614,7 @@ fn refused_picks_go_to_somebody_else_first() {
         worker_id: worker_id.clone(),
         lane_id: LANE.into(),
         request_id,
+        is_draft: false,
     });
     assert_eq!(rig.plan(&[first]), []);
     assert_ne!(rig.plan(&[&a, &b])[0].0, worker_id);

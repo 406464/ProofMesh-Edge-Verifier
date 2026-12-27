@@ -8,14 +8,14 @@
 use super::p2p_directory::P2pDirectory;
 use super::EdgeLane;
 use crate::http_util::{stopped, ApiError, BlockingGate};
-use crate::metrics::{CanaryLane, Metrics};
+use crate::metrics::{CanaryStock, Metrics};
 use crate::now_ms;
 use pmev_arbiter::guard_v2::{guard, GuardInput};
 use pmev_contract::pm_v1::{InternalJobState, LeanPayload};
 use pmev_scheduler::stealth_canary::{
-    dispatch, forge, CanaryJudgement, CanaryRecord, CanaryStore, CanaryViolation, ConfirmedCanary,
-    DispatchTarget, DispatchedCanary, EdgeTask, RandomSource, TaskSnapshot, TrustRecord,
-    TrustedChecker,
+    dispatch, forge, CanaryJudgement, CanaryRecord, CanaryStore, CanaryViolation, CheckVerdict,
+    ConfirmedCanary, DispatchTarget, DispatchedCanary, EdgeTask, ForgeError, RandomSource,
+    TaskSnapshot, TrustRecord, TrustedChecker,
 };
 use pmev_store::{
     JobSchedule, NewCanary, NewJob, QuarantineOrder, ReportedCanary, Store, StoreError,
@@ -64,6 +64,8 @@ fn parse(record: &str) -> Option<CanaryRecord> {
 struct LaneCanaries<'a> {
     store: &'a Store,
     lane_id: &'a str,
+    memory_cap_mb: u32,
+    assigned: bool,
 }
 
 impl LaneCanaries<'_> {
@@ -98,7 +100,9 @@ impl CanaryStore for LaneCanaries<'_> {
             required_modules: task.required_modules,
             target_module: task.target_module,
             allow_sorry: task.allow_sorry,
-            submitter_member_id: None,
+            // Retain the exclusion after the original job is pruned. As with real
+            // jobs, leased_payload strips this field before anything reaches a node.
+            submitter_member_id: record.origin_submitter.clone(),
         };
         // A job the guard refuses never reaches a node.
         if guard(&GuardInput::from_payload(&payload)).is_err() {
@@ -146,7 +150,11 @@ impl CanaryStore for LaneCanaries<'_> {
         _member_id: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        self.store.assign_canary(canary_id, worker_id, now_ms)
+        let assigned =
+            self.store
+                .assign_canary_if_fits(canary_id, worker_id, self.memory_cap_mb, now_ms)?;
+        self.assigned |= assigned;
+        Ok(assigned)
     }
 
     fn outstanding(
@@ -211,7 +219,7 @@ struct Lane {
     id: String,
     capability: String,
     environment: String,
-    drafts: bool,
+    supports_canaries: bool,
 }
 
 struct CheckerEntry {
@@ -260,16 +268,21 @@ impl CanaryDesk {
                 id: lane.id.clone(),
                 capability: lane.capability.clone(),
                 environment: lane.environment.clone(),
-                drafts: lane.drafts,
+                // Drafts share these lanes, but neither seed nor receive draft canaries.
+                supports_canaries: lane.drafts
+                    && matches!(lane.capability.as_str(), "lean4:l1" | "lean4:l1-glue"),
             })
             .collect();
         for lane in &lanes {
-            // The engine only knows how to alter L1 submissions.
-            let checked = lane.drafts && entries.contains_key(&lane.environment);
-            if !checked {
+            let status = if !lane.supports_canaries {
+                CanaryStock::UnsupportedLane
+            } else if entries.contains_key(&lane.environment) {
+                CanaryStock::Pending
+            } else {
                 tracing::warn!(lane = %lane.id, "no canaries: a trusted checker is not attached");
-            }
-            metrics.canary_lane(&lane.id, CanaryLane { checked, ready: 0 });
+                CanaryStock::CheckerUnavailable
+            };
+            metrics.canary_stock(&lane.id, status);
         }
         Self {
             store,
@@ -295,19 +308,12 @@ impl CanaryDesk {
             slot: Arc::new(Mutex::new(checker)),
             fingerprint,
         };
-        let replaced = lock(&self.entries)
-            .insert(environment_id.to_owned(), entry)
-            .is_some();
-        if !replaced {
+        {
+            let mut entries = lock(&self.entries);
+            entries.insert(environment_id.to_owned(), entry);
             for lane in &self.lanes {
-                if lane.drafts && lane.environment == environment_id {
-                    self.metrics.canary_lane(
-                        &lane.id,
-                        CanaryLane {
-                            checked: true,
-                            ready: 0,
-                        },
-                    );
+                if lane.supports_canaries && lane.environment == environment_id {
+                    self.metrics.canary_stock(&lane.id, CanaryStock::Pending);
                 }
             }
         }
@@ -342,7 +348,7 @@ impl CanaryDesk {
         let Some(lane) = self
             .lanes
             .iter()
-            .find(|lane| lane.id == lane_id && lane.drafts)
+            .find(|lane| lane.id == lane_id && lane.supports_canaries)
         else {
             return Ok(None);
         };
@@ -369,6 +375,8 @@ impl CanaryDesk {
         let mut canaries = LaneCanaries {
             store: &self.store,
             lane_id,
+            memory_cap_mb,
+            assigned: false,
         };
         let target = DispatchTarget {
             worker_id,
@@ -381,6 +389,12 @@ impl CanaryDesk {
         else {
             return Ok(None);
         };
+        if canaries.assigned {
+            self.metrics.canary_assigned(lane_id);
+            // A first assignment permanently consumes a sample. Retries, empty
+            // claims and ineligible members cannot trigger extra checker work.
+            self.stock_poke.notify_one();
+        }
         let request_id = &canary.task().request.request_id;
         // It may be running on this node already, or not fit the memory it has now.
         let job = self.store.job(lane_id, request_id)?;
@@ -483,7 +497,7 @@ impl CanaryDesk {
                 }
             }
         }
-        for lane in self.lanes.iter().filter(|lane| lane.drafts) {
+        for lane in self.lanes.iter().filter(|lane| lane.supports_canaries) {
             let Some(slot) = lock(&self.entries)
                 .get(&lane.environment)
                 .map(|entry| entry.slot.clone())
@@ -491,27 +505,34 @@ impl CanaryDesk {
                 continue;
             };
             let mut checker = lock(&slot);
-            match self.restock(lane, checker.as_mut()) {
-                Ok(ready) => {
-                    let ready = ready as u64;
-                    self.metrics.canary_lane(
-                        &lane.id,
-                        CanaryLane {
-                            checked: true,
-                            ready,
-                        },
-                    );
-                }
-                Err(_) => tracing::warn!(lane = %lane.id, "cannot refill the canary stock"),
+            let status = self.restock(lane, checker.as_mut()).unwrap_or_else(|_| {
+                tracing::warn!(lane = %lane.id, "cannot refill the canary stock");
+                CanaryStock::StoreError
+            });
+            // A replacement checker must validate this inventory against its own
+            // fingerprint before "ready" is published again.
+            let entries = lock(&self.entries);
+            if entries
+                .get(&lane.environment)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.slot, &slot))
+            {
+                self.metrics.canary_stock(&lane.id, status);
             }
         }
     }
 
-    /// Returns how many canaries can be handed out.
-    fn restock(&self, lane: &Lane, checker: &mut dyn TrustedChecker) -> Result<usize, StoreError> {
+    /// Only formal, signed passes in the same scope can seed inventory. A healthy
+    /// lane handling drafts alone will therefore report `no_formal_origins`.
+    fn restock(
+        &self,
+        lane: &Lane,
+        checker: &mut dyn TrustedChecker,
+    ) -> Result<CanaryStock, StoreError> {
         let mut canaries = LaneCanaries {
             store: &self.store,
             lane_id: &lane.id,
+            memory_cap_mb: u32::MAX,
+            assigned: false,
         };
         let fingerprint = checker.environment_fingerprint();
         let mut ready = 0;
@@ -526,32 +547,116 @@ impl CanaryDesk {
             }
         }
         if ready >= STOCK {
-            return Ok(ready);
+            return Ok(CanaryStock::Ready(ready as u64));
         }
-        let mut origins =
-            self.store
-                .canary_origins(&lane.id, &lane.capability, &lane.environment, ORIGINS)?;
+        let (mut origins, unreadable) = self.store.canary_origin_batch(
+            &lane.id,
+            &lane.capability,
+            &lane.environment,
+            ORIGINS,
+        )?;
+        let mut empty = if !origins.is_empty() {
+            CanaryStock::IneligibleOrigins
+        } else if unreadable > 0 {
+            CanaryStock::StoreError
+        } else {
+            CanaryStock::NoFormalOrigins
+        };
         // Nodes get no jobs with project modules yet.
         origins.retain(|origin| origin.required_modules.is_empty());
         let mut random = OsRandom::default();
-        for _ in 0..FORGED_PER_ROUND {
-            if ready >= STOCK || origins.is_empty() {
-                break;
-            }
+        let mut checked = 0;
+        while checked < FORGED_PER_ROUND && ready < STOCK && !origins.is_empty() {
             let index = (random.next_u64() % origins.len() as u64) as usize;
             let origin = snapshot(origins.swap_remove(index));
-            let forged = forge(&origin, checker, &mut random, now_ms(), VARIANTS_PER_ORIGIN);
+            let mut fresh = FreshVariantChecker {
+                checker,
+                store: &self.store,
+                original: &origin.task.request.content_sha256,
+                ran: false,
+                duplicate: false,
+                error: None,
+            };
+            let forged = forge(
+                &origin,
+                &mut fresh,
+                &mut random,
+                now_ms(),
+                VARIANTS_PER_ORIGIN,
+            );
+            // Structurally unsuitable origins do not use up the kernel-run budget.
+            checked += usize::from(fresh.ran);
+            if let Some(error) = fresh.error {
+                return Err(error);
+            }
             if random.broken {
                 tracing::error!("the system has no random numbers; no canaries are forged");
+                empty = CanaryStock::RandomUnavailable;
                 break;
             }
             match forged {
                 Ok(canary) if canaries.insert(canary.record())? => ready += 1,
-                Ok(_) => {}
+                Ok(_) => empty = CanaryStock::DuplicateOrRejected,
+                Err(ForgeError::NoneConfirmed { .. }) if fresh.duplicate => {
+                    empty = CanaryStock::DuplicateOrRejected;
+                }
+                Err(ForgeError::NoneConfirmed { .. })
+                    if empty != CanaryStock::DuplicateOrRejected =>
+                {
+                    empty = CanaryStock::MutationUnconfirmed;
+                }
+                Err(ForgeError::BaselineNotAccepted) if empty == CanaryStock::IneligibleOrigins => {
+                    empty = CanaryStock::BaselineUnconfirmed;
+                }
                 Err(error) => tracing::debug!(%error, "no canary from this job"),
             }
         }
-        Ok(ready)
+        Ok(if ready > 0 {
+            CanaryStock::Ready(ready as u64)
+        } else {
+            empty
+        })
+    }
+}
+
+/// Give `forge` a chance to try another mutation when a one-use digest already
+/// exists. Only the central checker can accept the baseline or reject a variant.
+struct FreshVariantChecker<'a> {
+    checker: &'a mut dyn TrustedChecker,
+    store: &'a Store,
+    original: &'a str,
+    ran: bool,
+    duplicate: bool,
+    error: Option<StoreError>,
+}
+
+impl TrustedChecker for FreshVariantChecker<'_> {
+    fn environment_fingerprint(&self) -> String {
+        self.checker.environment_fingerprint()
+    }
+
+    fn check(&mut self, task: &EdgeTask) -> CheckVerdict {
+        if self.error.is_some() {
+            return CheckVerdict::Inconclusive;
+        }
+        if task.request.content_sha256 != self.original {
+            match self
+                .store
+                .canary_content_in_use(&task.request.content_sha256)
+            {
+                Ok(true) => {
+                    self.duplicate = true;
+                    return CheckVerdict::Inconclusive;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    return CheckVerdict::Inconclusive;
+                }
+            }
+        }
+        self.ran = true;
+        self.checker.check(task)
     }
 }
 

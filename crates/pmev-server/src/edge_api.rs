@@ -16,6 +16,8 @@ mod handle;
 mod limits;
 pub mod p2p_directory;
 mod packs;
+mod private_r2;
+mod r2_upload;
 pub(crate) mod settle;
 pub mod strategy_b;
 mod upload;
@@ -25,6 +27,7 @@ pub use assign::EdgeEnvironment;
 pub use canary::{CanaryDesk, Checkers};
 pub use p2p_directory::P2pDirectory;
 pub use packs::PackIndex;
+pub use private_r2::PrivateR2;
 pub use strategy_b::{ModuleIndexCatalog, StrategyBIndexDoc};
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
@@ -65,6 +68,10 @@ use pmev_contract::edge_v2::{
     RENEW_INTERVAL_SECS,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES, MAX_KPROOF_BYTES};
+use pmev_contract::edge_v2::{
+    HEADER_KPROOF_UPLOAD, KPROOF_UPLOAD_R2_PUT_V1, PATH_KPROOF_UPLOAD_COMPLETE,
+    PATH_KPROOF_UPLOAD_TICKET,
+};
 use pmev_contract::pm_v1::{
     is_valid_lean_toolchain, sanitize_detail, FailureClass, LeanPayload, DRAFT_CAPABILITY,
 };
@@ -183,6 +190,8 @@ const TRACKED_KEYS: usize = 65_536;
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {
     pub bind: SocketAddr,
+    /// Absent by default. Does not alter the Host submission contract.
+    pub r2: Option<PrivateR2>,
     /// By environment id of the Host. Lanes of other environments are not served.
     pub environments: BTreeMap<String, EdgeEnvironment>,
     /// Reverse proxies whose `X-Forwarded-For` is believed.
@@ -290,8 +299,24 @@ impl EdgeConfig {
             )
         };
         let number = |name, range, default| env.number(name, range, default);
+        let max_unstarted = Duration::from_secs(number(
+            "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
+            60..=7_200,
+            600,
+        )?);
+        let r2 = PrivateR2::load(env, &environments, pack_trust.is_some(), max_unstarted)?;
+        if r2
+            .as_ref()
+            .is_some_and(|storage| storage.signer.is_loopback())
+            && !bind.ip().is_loopback()
+        {
+            return Err(ConfigError::new(
+                "a local R2 test endpoint requires a loopback edge listener",
+            ));
+        }
         Ok(Some(Self {
             bind,
+            r2,
             environments,
             trusted_proxies,
             central_members,
@@ -309,11 +334,7 @@ impl EdgeConfig {
                 10..=3_600,
                 300,
             )?),
-            max_unstarted: Duration::from_secs(number(
-                "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
-                60..=7_200,
-                600,
-            )?),
+            max_unstarted,
             max_kproof_bytes: number(
                 "PM_VERIFY_EDGE_MAX_KPROOF_MIB",
                 1..=MAX_KPROOF_BYTES >> 20,
@@ -697,6 +718,7 @@ struct Edge {
     uploads: Semaphore,
     /// Workers that send a large part, with their members.
     uploading: Mutex<HashMap<String, String>>,
+    r2_uploads: Option<r2_upload::Uploads>,
     dispatcher: Arc<Dispatcher>,
     scheduler: Arc<Scheduler>,
     packs: Option<Arc<PackIndex>>,
@@ -755,6 +777,7 @@ pub enum EdgeSetupError {
     TrustRoot(TrustRootLedgerError),
     ModuleIndex(String),
     HostClient,
+    ObjectClient,
 }
 
 impl std::fmt::Display for EdgeSetupError {
@@ -765,6 +788,7 @@ impl std::fmt::Display for EdgeSetupError {
             Self::TrustRoot(error) => write!(f, "pack trust root ledger: {error}"),
             Self::ModuleIndex(error) => write!(f, "module index catalog: {error}"),
             Self::HostClient => f.write_str("cannot set up the Host client"),
+            Self::ObjectClient => f.write_str("cannot set up private object transport"),
         }
     }
 }
@@ -819,6 +843,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         }
     }
     let central = config.central_members.len();
+    metrics.set_r2_enabled(
+        config.r2.as_ref().is_some_and(PrivateR2::serves_packs),
+        config.r2.as_ref().is_some_and(|r2| r2.uploads),
+    );
     metrics.central_members.add(central as u64);
     tracing::info!(
         central,
@@ -826,6 +854,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     );
     let mut prewarm: Vec<PackRef> = Vec::new();
     for pack in config.environments.values().flat_map(|e| &e.base_packs) {
+        // Presence on the network is not permission to fetch a private pack.
+        if config.r2.as_ref().is_some_and(|r2| r2.is_private(pack)) {
+            continue;
+        }
         if prewarm.len() < MAX_PREWARM_PACKS && !prewarm.iter().any(|p| p.pack_id == pack.pack_id) {
             prewarm.push(pack.clone());
         }
@@ -848,12 +880,21 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         .map(|trust| {
             PackIndex::with_rotation(
                 trust,
-                HttpFetcher::new(FetchConfig::default()),
+                HttpFetcher::new(FetchConfig {
+                    allow_loopback_http: config
+                        .r2
+                        .as_ref()
+                        .is_some_and(|r2| r2.serves_packs() && r2.signer.is_loopback()),
+                    ..FetchConfig::default()
+                }),
                 Some(state_dir.join("trust-roots")),
                 config.trust_root_base_url.clone(),
                 Some(metrics.clone()),
             )
-            .map(Arc::new)
+            .map(|mut index| {
+                index.set_r2(config.r2.clone().filter(PrivateR2::serves_packs));
+                Arc::new(index)
+            })
             .map_err(EdgeSetupError::TrustRoot)
         })
         .transpose()?;
@@ -903,6 +944,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     ));
     let settle = hooks.settle.unwrap_or_else(|| Arc::new(Notify::new()));
     let edge = Arc::new(Edge {
+        r2_uploads: r2_upload::Uploads::new(&config, state_dir)?,
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
             .map_err(|_| EdgeSetupError::HostClient)?,
@@ -1031,6 +1073,15 @@ async fn load_packs(
         HashSet::<String>::new(),
     )));
     loop {
+        // Dropping a spawn_blocking handle doesn't stop a manifest download or
+        // its retries. Keep the store entirely out of that cancellable phase,
+        // so a dead mirror cannot hold the database lock through a restart.
+        let (index, wanted) = (packs.clone(), environments.clone());
+        let refresh = gate.run(move || Ok::<_, ApiError>(index.refresh(&wanted)));
+        let refreshed = tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            result = refresh => result,
+        };
         let (index, wanted, store_ref, docs, state_ref) = (
             packs.clone(),
             environments.clone(),
@@ -1038,27 +1089,26 @@ async fn load_packs(
             module_indexes.clone(),
             sync_state.clone(),
         );
-        let work = gate.run(move || {
-            let failed = index.refresh(&wanted);
-            let mut guard = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
-            let current_version = index.trust_root_version();
-            if current_version != guard.0 {
-                guard.0 = current_version;
-                guard.1.clear();
-                guard.2.clear();
-            }
-            let (imported_now, pending) = if docs.is_empty() {
-                (0, 0)
-            } else {
-                let (_, ref mut synced, ref mut reconciled) = *guard;
-                sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
-            };
-            Ok::<_, ApiError>((failed, imported_now, pending))
-        });
-        let outcome = tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            outcome = work => outcome,
-        };
+        // Finish any local write transaction before releasing the store.
+        let outcome = gate
+            .run(move || {
+                let failed = refreshed?;
+                let mut guard = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                let current_version = index.trust_root_version();
+                if current_version != guard.0 {
+                    guard.0 = current_version;
+                    guard.1.clear();
+                    guard.2.clear();
+                }
+                let (imported_now, pending) = if docs.is_empty() {
+                    (0, 0)
+                } else {
+                    let (_, ref mut synced, ref mut reconciled) = *guard;
+                    sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
+                };
+                Ok::<_, ApiError>((failed, imported_now, pending))
+            })
+            .await;
         if let Ok((failed, imported_now, pending)) = outcome {
             if imported_now > 0 {
                 wake.notify_waiters();
@@ -1270,7 +1320,19 @@ fn router(edge: Shared) -> Router {
     let error =
         |status| move || async move { EdgeError::new(status, EdgeErrorCode::InvalidRequest) };
     let no_method = error(StatusCode::METHOD_NOT_ALLOWED);
-    Router::new()
+    let mut routes = Router::new();
+    if edge.r2_uploads.is_some() {
+        routes = routes
+            .route(
+                PATH_KPROOF_UPLOAD_TICKET,
+                post(r2_upload::ticket).fallback(no_method),
+            )
+            .route(
+                PATH_KPROOF_UPLOAD_COMPLETE,
+                post(r2_upload::complete).fallback(no_method),
+            );
+    }
+    routes
         .route(PATH_HEARTBEAT, post(heartbeat).fallback(no_method))
         .route(PATH_CLAIM, post(claim).fallback(no_method))
         .route(PATH_START, post(start).fallback(no_method))
@@ -1291,10 +1353,18 @@ async fn count(State(edge): State<Shared>, request: Request, next: Next) -> Resp
         PATH_RENEW => "renew",
         PATH_DECLINE => "decline",
         PATH_KPROOF_CHUNK => "kproof_chunk",
+        PATH_KPROOF_UPLOAD_TICKET => "kproof_upload_ticket",
+        PATH_KPROOF_UPLOAD_COMPLETE => "kproof_upload_complete",
         PATH_SUBMIT_RESULT => "submit_result",
         _ => "other",
     };
     let response = next.run(request).await;
+    if edge.r2_uploads.is_some()
+        && matches!(endpoint, "kproof_upload_ticket" | "kproof_upload_complete")
+        && !response.status().is_success()
+    {
+        edge.metrics.r2_upload_errors.add(1);
+    }
     edge.metrics
         .request("edge", endpoint, response.status().as_u16());
     response
@@ -1797,9 +1867,16 @@ async fn claim(
                 offer.trouble(TROUBLE_PAUSE_MS);
                 return Err(EdgeError::busy(TROUBLE_PAUSE_MS / 1000));
             }
-            Ok(Prepared::Ready(assignment)) => {
+            Ok(Prepared::Ready(assignment, grants)) => {
                 offer.keep();
+                edge.metrics.r2_pack_grants.add(grants);
                 let mut response = answer(StatusCode::OK, assignment);
+                if edge.r2_uploads.is_some() && identity.trusted {
+                    response.headers_mut().insert(
+                        header::HeaderName::from_static(HEADER_KPROOF_UPLOAD),
+                        HeaderValue::from_static(KPROOF_UPLOAD_R2_PUT_V1),
+                    );
+                }
                 response.headers_mut().insert(
                     header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
                     HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
@@ -1813,7 +1890,7 @@ async fn claim(
 }
 
 enum Prepared {
-    Ready(Vec<u8>),
+    Ready(Vec<u8>, u64),
     /// The job can never be handed out.
     Refused(Refusal),
     /// It cannot be read right now.
@@ -1887,6 +1964,19 @@ impl Edge {
                             }
                         }
                     };
+                    // A newly configured private pack might still be loading
+                    // or undergoing trust-root rotation. Wait at the source
+                    // instead of charging repeated download faults to workers.
+                    if let Some(storage) = &edge.config.r2 {
+                        let mut required = environment.base_packs.iter().chain(
+                            extra_plan.iter().flat_map(|plan| plan.precompiled_modules.iter().map(|module| &module.pack))
+                        );
+                        if required.any(|pack| storage.is_private(pack)
+                            && edge.packs.as_ref().and_then(|index| index.manifest(&pack.bao_root)).is_none())
+                        {
+                            return Err(EdgeError::busy(TROUBLE_PAUSE_MS / 1000));
+                        }
+                    }
                     let lane = &claimed.job.lane_id;
                     let handle = edge.handles.seal(lane, &lease.request_id, lease.epoch);
                     // The same input would panic for every node.
@@ -1906,15 +1996,21 @@ impl Edge {
                             now_ms(),
                             |worker, key| edge.scheduler.worker_has_key(worker, key),
                         );
+                        let grants = match &edge.config.r2 {
+                            None => 0,
+                            Some(r2) => r2.grant(&mut assignment.dependency_plan)
+                                .map_err(|_| Refusal::Fault("r2_pack_configuration".into()))?,
+                        };
                         assignment
                             .encode()
+                            .map(|bytes| (bytes, grants))
                             .map_err(|_| Refusal::Fault("assignment_not_encodable".into()))
                     }))
                     .unwrap_or_else(|_| Err(Refusal::Fault("assignment_failed".into())))
                 }
                 None => Err(Refusal::Fault("environment_not_configured".into())),
             };
-            Ok(assembled.map_or_else(Prepared::Refused, Prepared::Ready))
+            Ok(assembled.map_or_else(Prepared::Refused, |(bytes, count)| Prepared::Ready(bytes, count)))
         })
         .await
     }
@@ -2187,22 +2283,13 @@ async fn submit_result(
         }
         Checked::New(submission) => {
             edge.receive_attachments(&caller, &request, upload).await?;
-            let shared = edge.clone();
-            let request_id = submission.lease.request_id.clone();
-            let reply = blocking(&edge.writes, move || {
-                let lease_id = submission.lease.lease_id.clone();
-                let reply = shared.store.submit(*submission, now_ms())?;
-                shared.chunks.forget(&lease_id);
-                Ok(reply)
-            })
-            .await?;
-            if !reply.replayed {
-                edge.announce(&request_id, &reply.outcome);
-                edge.judge.notify_one();
-            }
-            reply
+            edge.commit_submission(*submission).await?
         }
     };
+    submit_response(reply)
+}
+
+fn submit_response(reply: SubmitReply) -> Result<Response, EdgeError> {
     let disposition = reply.outcome.disposition();
     message(&SubmitResultResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
@@ -2218,6 +2305,27 @@ enum Checked {
 }
 
 impl Edge {
+    /// One commit, replay and review path for both attachment transports.
+    async fn commit_submission(
+        self: &Arc<Self>,
+        submission: Submission,
+    ) -> Result<SubmitReply, EdgeError> {
+        let shared = self.clone();
+        let request_id = submission.lease.request_id.clone();
+        let reply = blocking(&self.writes, move || {
+            let lease_id = submission.lease.lease_id.clone();
+            let reply = shared.store.submit(submission, now_ms())?;
+            shared.chunks.forget(&lease_id);
+            Ok(reply)
+        })
+        .await?;
+        if !reply.replayed {
+            self.announce(&request_id, &reply.outcome);
+            self.judge.notify_one();
+        }
+        Ok(reply)
+    }
+
     /// Renew a started or unstarted lease and tell whether it is about to end anyway.
     /// During an upload in chunks only new chunks keep it, see decision D36.
     fn extend(
@@ -2410,6 +2518,14 @@ impl Edge {
             self.receive_part(caller, &request.lease, upload, PartSpec::kproof(report))
                 .await?
         };
+        self.keep_certificate(part, report).await
+    }
+
+    async fn keep_certificate(
+        &self,
+        part: StoredPart,
+        report: &pmev_contract::edge_v2::KproofReport,
+    ) -> Result<(), EdgeError> {
         let limit = self.config.max_kproof_bytes;
         let (vault, report) = (self.vault.clone(), report.clone());
         blocking(&self.writes, move || {

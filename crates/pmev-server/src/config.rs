@@ -310,7 +310,12 @@ impl ServerConfig {
         }
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (owner, secret) in secrets {
-            if !seen.insert(secret.expose()) {
+            let reused_in_storage = self
+                .edge
+                .as_ref()
+                .and_then(|e| e.r2.as_ref())
+                .is_some_and(|r2| r2.signer.uses_credential(secret));
+            if reused_in_storage || !seen.insert(secret.expose()) {
                 return err(format!(
                     "a secret of {owner} is used for more than one purpose"
                 ));

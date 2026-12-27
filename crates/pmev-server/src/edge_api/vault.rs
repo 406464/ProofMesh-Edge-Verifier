@@ -40,14 +40,26 @@ impl Vault {
     pub(super) fn keep(&self, part: StoredPart, sha256: &str) -> io::Result<()> {
         let path = self.path(sha256).ok_or(io::ErrorKind::InvalidInput)?;
         if let Err(failed) = part.file.persist(&path) {
-            // Windows refuses to replace a file someone is reading; it has the same content.
-            if !path.is_file() {
-                return Err(failed.error);
-            }
-            // Refresh mtime so a concurrent sweep cannot evict a re-submitted duplicate
-            // before SQLite commits the new `pending_verifications` reference.
-            if let Ok(existing) = OpenOptions::new().write(true).open(&path) {
-                let _ = existing.set_modified(SystemTime::now());
+            #[cfg(not(windows))]
+            return Err(failed.error);
+            // Windows may refuse replacement during another read. Reuse only
+            // a regular file whose actual bytes equal this checked upload.
+            #[cfg(windows)]
+            {
+                use sha2::{Digest, Sha256};
+                use std::io::Read;
+                let existing = open_checked(&path, true)?;
+                let len = failed.file.as_file().metadata()?.len();
+                if existing.metadata()?.len() != len {
+                    return Err(failed.error);
+                }
+                let mut digest = Sha256::new();
+                if io::copy(&mut (&existing).take(len.saturating_add(1)), &mut digest)? != len
+                    || hex::encode(digest.finalize()) != sha256
+                {
+                    return Err(failed.error);
+                }
+                existing.set_modified(SystemTime::now())?;
             }
         }
         #[cfg(unix)]
@@ -125,6 +137,10 @@ impl Vault {
 
 /// Open a file for reading that is neither a link nor a device.
 pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    open_checked(path, false)
+}
+
+fn open_checked(path: &Path, _refresh_mtime: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -132,7 +148,23 @@ pub(super) fn open_regular(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        if _refresh_mtime {
+            // GENERIC_READ | FILE_WRITE_ATTRIBUTES, without allowing data writes.
+            options.access_mode(0x8000_0000 | 0x0100);
+        }
+    }
     let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes() & 0x0400 != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }

@@ -105,6 +105,7 @@ impl TrustState {
 
 pub struct PackIndex {
     trust: Mutex<TrustState>,
+    r2: Option<super::PrivateR2>,
     fetcher: HttpFetcher,
     trust_root_base_url: Option<String>,
     rotation_http: Option<reqwest::Client>,
@@ -117,6 +118,7 @@ impl PackIndex {
     pub fn new(trust: TrustStore, fetcher: HttpFetcher) -> Self {
         Self {
             trust: Mutex::new(TrustState::InMemory(trust)),
+            r2: None,
             fetcher,
             trust_root_base_url: None,
             rotation_http: None,
@@ -150,6 +152,7 @@ impl PackIndex {
             .and_then(|_| build_rotation_client(allow_loopback_http).ok());
         Ok(Self {
             trust: Mutex::new(state),
+            r2: None,
             fetcher,
             trust_root_base_url,
             rotation_http,
@@ -187,6 +190,22 @@ impl PackIndex {
 
     pub fn fetcher(&self) -> &HttpFetcher {
         &self.fetcher
+    }
+
+    pub(super) fn set_r2(&mut self, r2: Option<super::PrivateR2>) {
+        self.r2 = r2;
+    }
+
+    /// Do not retain bearer URLs in the index. Mint a fresh grant for each
+    /// manifest refresh and each custody read, including after a long outage.
+    pub(crate) fn for_read<'a>(&self, pack: &'a PackRef) -> Option<std::borrow::Cow<'a, PackRef>> {
+        if let Some(r2) = self.r2.as_ref().filter(|r2| r2.is_private(pack)) {
+            let mut owned = pack.clone();
+            r2.sign_pack(&mut owned).ok()?;
+            Some(std::borrow::Cow::Owned(owned))
+        } else {
+            Some(std::borrow::Cow::Borrowed(pack))
+        }
     }
 
     /// Poll `trust_root_base_url` for consecutive `v<N>.pmroot` rotation documents, verify
@@ -319,6 +338,8 @@ impl PackIndex {
     }
 
     fn load(&self, pack: &PackRef, toolchain: &str) -> Option<VerifiedManifest> {
+        let private = self.r2.as_ref().is_some_and(|r2| r2.is_private(pack));
+        let pack = self.for_read(pack)?;
         let expected = ExpectedPack {
             pack_id: &pack.pack_id,
             bao_root: Hash::from_hex(&pack.bao_root).ok()?,
@@ -327,10 +348,18 @@ impl PackIndex {
             modules: &[],
         };
         let trust = self.trust_store();
-        match self
-            .fetcher
-            .fetch_manifest(&pack.manifest_url, &trust, &expected)
-        {
+        let result = if private {
+            self.fetcher.fetch_manifest_bounded(
+                &pack.manifest_url,
+                &trust,
+                &expected,
+                pack.manifest_size,
+            )
+        } else {
+            self.fetcher
+                .fetch_manifest(&pack.manifest_url, &trust, &expected)
+        };
+        match result {
             Ok(manifest) => Some(manifest),
             Err(error) => {
                 tracing::warn!(pack = %pack.pack_id, kind = ?error.kind(), "cannot use a pack manifest");

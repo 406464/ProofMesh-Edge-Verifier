@@ -33,11 +33,18 @@ pub struct Metrics {
     pub callback_demoted_zero: Counter,
     pub callback_failed: Counter,
     pub leases_reaped: Counter,
+    r2_packs_enabled: AtomicU64,
+    r2_uploads_enabled: AtomicU64,
+    pub(crate) r2_pack_grants: Counter,
+    pub(crate) r2_upload_tickets: Counter,
+    pub(crate) r2_uploads_staged: Counter,
+    pub(crate) r2_upload_bytes: Counter,
+    pub(crate) r2_upload_errors: Counter,
     pub canaries_caught: Counter,
     pub canaries_false_pass: Counter,
     /// Results without meaning, because the central environment changed meanwhile.
     pub canaries_void: Counter,
-    canary_lanes: Mutex<BTreeMap<String, CanaryLane>>,
+    canary_lanes: Mutex<BTreeMap<String, CanaryStock>>,
     toolchains: Mutex<BTreeMap<String, HashMap<String, Instant>>>,
     formal_limits: Mutex<HashMap<(FormalLimit, String), Instant>>,
     /// Members whose machines count as the center. Set once at the start.
@@ -75,7 +82,57 @@ pub struct CanaryLane {
     pub ready: u64,
 }
 
+/// One current state per lane. Only fixed labels reach the admin metrics endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanaryStock {
+    UnsupportedLane,
+    CheckerUnavailable,
+    Pending,
+    NoFormalOrigins,
+    IneligibleOrigins,
+    BaselineUnconfirmed,
+    MutationUnconfirmed,
+    DuplicateOrRejected,
+    RandomUnavailable,
+    StoreError,
+    Depleted,
+    Ready(u64),
+}
+
+impl CanaryStock {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::UnsupportedLane => "unsupported_lane",
+            Self::CheckerUnavailable => "checker_unavailable",
+            Self::Pending => "pending",
+            Self::NoFormalOrigins => "no_formal_origins",
+            Self::IneligibleOrigins => "ineligible_origins",
+            Self::BaselineUnconfirmed => "baseline_unconfirmed",
+            Self::MutationUnconfirmed => "mutation_unconfirmed",
+            Self::DuplicateOrRejected => "duplicate_or_rejected",
+            Self::RandomUnavailable => "random_unavailable",
+            Self::StoreError => "store_error",
+            Self::Depleted => "depleted",
+            Self::Ready(_) => "ready",
+        }
+    }
+
+    fn ready(self) -> u64 {
+        match self {
+            Self::Ready(n) => n,
+            _ => 0,
+        }
+    }
+}
+
 impl Metrics {
+    pub(crate) fn set_r2_enabled(&self, packs: bool, uploads: bool) {
+        self.r2_packs_enabled
+            .store(u64::from(packs), Ordering::Relaxed);
+        self.r2_uploads_enabled
+            .store(u64::from(uploads), Ordering::Relaxed);
+    }
+
     /// `listener` is a lane id or another configured name, `endpoint` a constant.
     pub fn request(&self, listener: &str, endpoint: &'static str, status: u16) {
         let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
@@ -85,10 +142,38 @@ impl Metrics {
     }
 
     pub fn canary_lane(&self, lane: &str, state: CanaryLane) {
+        self.canary_stock(
+            lane,
+            match (state.checked, state.ready) {
+                (false, _) => CanaryStock::CheckerUnavailable,
+                (true, 0) => CanaryStock::Pending,
+                (true, n) => CanaryStock::Ready(n),
+            },
+        );
+    }
+
+    pub(crate) fn canary_stock(&self, lane: &str, state: CanaryStock) {
         self.canary_lanes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(lane.to_owned(), state);
+    }
+
+    /// Only a first assignment consumes stock. A retry belongs to the same worker.
+    pub(crate) fn canary_assigned(&self, lane: &str) {
+        let mut lanes = self
+            .canary_lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = lanes.get_mut(lane) {
+            if let CanaryStock::Ready(n) = *state {
+                *state = if n > 1 {
+                    CanaryStock::Ready(n - 1)
+                } else {
+                    CanaryStock::Depleted
+                };
+            }
+        }
     }
 
     /// A toolchain some configured environment needs. Reported even without any node.
@@ -175,6 +260,53 @@ impl Metrics {
 
     /// Prometheus text format.
     pub fn render(&self, out: &mut String) {
+        for (name, kind, help, value) in [
+            (
+                "pmev_r2_packs_enabled",
+                "gauge",
+                "The center has private pack delivery enabled.",
+                self.r2_packs_enabled.load(Ordering::Relaxed),
+            ),
+            (
+                "pmev_r2_uploads_enabled",
+                "gauge",
+                "The center offers direct uploads for eligible KProofs.",
+                self.r2_uploads_enabled.load(Ordering::Relaxed),
+            ),
+            (
+                "pmev_r2_pack_grants_total",
+                "counter",
+                "Private pack grants issued on claims, not a download count.",
+                self.r2_pack_grants.get(),
+            ),
+            (
+                "pmev_r2_upload_tickets_total",
+                "counter",
+                "Signed certificate PUT tickets issued including retries.",
+                self.r2_upload_tickets.get(),
+            ),
+            (
+                "pmev_r2_uploads_staged_total",
+                "counter",
+                "R2 certificates recorded for review, not mathematical passes.",
+                self.r2_uploads_staged.get(),
+            ),
+            (
+                "pmev_r2_upload_bytes_total",
+                "counter",
+                "Encoded bytes in R2 certificates recorded for review.",
+                self.r2_upload_bytes.get(),
+            ),
+            (
+                "pmev_r2_upload_errors_total",
+                "counter",
+                "Failed requests to enabled R2 upload endpoints.",
+                self.r2_upload_errors.get(),
+            ),
+        ] {
+            header(out, name, kind, help);
+            let _ = writeln!(out, "{name} {value}");
+        }
         header(
             out,
             "pmev_http_requests_total",
@@ -281,7 +413,10 @@ impl Metrics {
             "0 means that nodes of the lane are not tested with canaries.",
         );
         for (lane, state) in lanes.iter() {
-            let attached = u8::from(state.checked);
+            let attached = u8::from(!matches!(
+                state,
+                CanaryStock::UnsupportedLane | CanaryStock::CheckerUnavailable
+            ));
             let _ = writeln!(
                 out,
                 "pmev_canary_checker_attached{{lane=\"{lane}\"}} {attached}"
@@ -291,13 +426,26 @@ impl Metrics {
             out,
             "pmev_canaries_ready",
             "gauge",
-            "Confirmed canaries in stock.",
+            "Confirmed, unassigned formal canaries in stock. Draft traffic cannot seed this stock.",
         );
         for (lane, state) in lanes.iter() {
             let _ = writeln!(
                 out,
                 "pmev_canaries_ready{{lane=\"{lane}\"}} {}",
-                state.ready
+                state.ready()
+            );
+        }
+        header(
+            out,
+            "pmev_canary_stock_status",
+            "gauge",
+            "Current formal canary inventory status. One reason per lane.",
+        );
+        for (lane, state) in lanes.iter() {
+            let _ = writeln!(
+                out,
+                "pmev_canary_stock_status{{lane=\"{lane}\",reason=\"{}\"}} 1",
+                state.reason()
             );
         }
         drop(lanes);
