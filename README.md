@@ -7,6 +7,8 @@ ProofMesh 的下一代证明验证服务：边缘节点编译证明，中心用�
 - 需求来源：[DESIGN_BLUEPRINT.md](DESIGN_BLUEPRINT.md)（计划书原文，不改写）
 - 开发守则：[AGENTS.md](AGENTS.md)
 - 与计划书的偏差及依据：[docs/DECISIONS.md](docs/DECISIONS.md)
+- 试点手册见 [私有 R2 分发、证明直传与回滚](docs/PRIVATE_R2.md) 和 [边缘节点运行快照](docs/EDGE_HEALTH.md)。两项传输功能默认关闭。
+- [BSD 社区路线图](docs/BSD_COMMUNITY_ROADMAP.md) 说明如何从双机试点逐步走向开放拆题、模块协作与整题核验。
 
 ```
 cargo check --workspace --all-targets
