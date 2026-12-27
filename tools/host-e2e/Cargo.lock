@@ -1351,8 +1351,8 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pm-data"
-version = "4.2.1"
-source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=42f7ba38ac8bab770290655664d4553bd2bb08de#42f7ba38ac8bab770290655664d4553bd2bb08de"
+version = "4.3.1"
+source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=c89f5674131ca15cafc5ac4e54092f97b6077ed6#c89f5674131ca15cafc5ac4e54092f97b6077ed6"
 dependencies = [
  "async-trait",
  "log",
@@ -1368,8 +1368,8 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "4.2.1"
-source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=42f7ba38ac8bab770290655664d4553bd2bb08de#42f7ba38ac8bab770290655664d4553bd2bb08de"
+version = "4.3.1"
+source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=c89f5674131ca15cafc5ac4e54092f97b6077ed6#c89f5674131ca15cafc5ac4e54092f97b6077ed6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1379,11 +1379,12 @@ dependencies = [
 
 [[package]]
 name = "pm-router"
-version = "4.2.1"
-source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=42f7ba38ac8bab770290655664d4553bd2bb08de#42f7ba38ac8bab770290655664d4553bd2bb08de"
+version = "4.3.1"
+source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=c89f5674131ca15cafc5ac4e54092f97b6077ed6#c89f5674131ca15cafc5ac4e54092f97b6077ed6"
 dependencies = [
  "async-trait",
  "axum",
+ "http-body",
  "http-body-util",
  "pm-domain",
  "pm-service",
@@ -1395,8 +1396,8 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "4.2.1"
-source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=42f7ba38ac8bab770290655664d4553bd2bb08de#42f7ba38ac8bab770290655664d4553bd2bb08de"
+version = "4.3.1"
+source = "git+https://github.com/ProofMesh-org/ProofMesh?rev=c89f5674131ca15cafc5ac4e54092f97b6077ed6#c89f5674131ca15cafc5ac4e54092f97b6077ed6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
