@@ -1057,7 +1057,6 @@ impl LeanEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn run_lean(
         &self,
         run: &Run<'_>,
@@ -1662,7 +1661,8 @@ pub(crate) fn extract_canonical_header(source: &[u8]) -> Option<CanonicalHeader>
                 break;
             }
         }
-    } else if let Some(rest) = first_line.strip_prefix("import ") {
+    } else {
+        let rest = first_line.strip_prefix("import ")?;
         if !is_valid_module_ident(rest) {
             return None;
         }
@@ -1681,8 +1681,6 @@ pub(crate) fn extract_canonical_header(source: &[u8]) -> Option<CanonicalHeader>
                 break;
             }
         }
-    } else {
-        return None;
     }
 
     let has_header_directive = |raw: &str| {
