@@ -151,6 +151,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         },
         max_kproof_bytes: 64 << 20,
         upload_stall: Duration::from_secs(120),
+        max_unstarted: Duration::from_secs(600),
         pack_trust: None,
         trust_root_base_url: None,
         min_trust_root_version: None,
@@ -2370,6 +2371,59 @@ async fn a_node_must_introduce_itself_first() {
         404,
         "invalid_request",
     );
+}
+
+#[tokio::test]
+async fn heartbeat_prewarm_packs_respects_legacy_32_cap_and_serves_34_to_modern_workers() {
+    let rig = rig_with(EdgeHooks::default(), |edge| {
+        let env = edge.environments.get_mut(ENVIRONMENT).unwrap();
+        env.base_packs = (0..34)
+            .map(|i| PackRef {
+                pack_id: format!("mathlib-{i:04}"),
+                bao_root: format!("{i:064x}"),
+                size: 4096,
+                r2_url: format!("https://r2.example/mathlib-{i:04}.lcas"),
+                manifest_url: format!("https://r2.example/mathlib-{i:04}.ltoc"),
+                manifest_size: 256,
+                outboard_url: format!("https://r2.example/mathlib-{i:04}.obao"),
+                dictionary_url: None,
+                p2p_peers: vec![],
+            })
+            .collect();
+    })
+    .await;
+
+    // Legacy 0.2.0 worker (profile + no modern User-Agent) must receive <= 32 packs
+    // so older binaries never reject the heartbeat response.
+    let legacy = rig.stranger(101, "draft_verifier");
+    let mut legacy_hb = heartbeat(&legacy.worker_id, true);
+    legacy_hb.profile.as_mut().unwrap().client_version = "0.2.0".into();
+    let legacy_reply = legacy
+        .send(
+            PATH_HEARTBEAT,
+            "application/json",
+            legacy_hb.encode().unwrap(),
+        )
+        .await;
+    assert_eq!(legacy_reply.0, 200);
+    let legacy_decoded = HeartbeatResponse::decode(&legacy_reply.1).unwrap();
+    assert_eq!(legacy_decoded.prewarm_packs.len(), LEGACY_MAX_PREWARM_PACKS);
+
+    // Modern 0.2.1 worker receives all 34 base packs.
+    let modern = rig.stranger(102, "draft_verifier");
+    let mut modern_hb = heartbeat(&modern.worker_id, true);
+    modern_hb.profile.as_mut().unwrap().client_version = "0.2.1".into();
+    let modern_reply = modern
+        .send(
+            PATH_HEARTBEAT,
+            "application/json",
+            modern_hb.encode().unwrap(),
+        )
+        .await;
+    assert_eq!(modern_reply.0, 200);
+    let modern_decoded = HeartbeatResponse::decode(&modern_reply.1).unwrap();
+    assert_eq!(modern_decoded.prewarm_packs.len(), 34);
+    assert_eq!(modern_decoded.prewarm_packs[33].pack_id, "mathlib-0033");
 }
 
 #[tokio::test]

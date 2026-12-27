@@ -245,6 +245,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         },
         max_kproof_bytes: 64 << 20,
         upload_stall: Duration::from_secs(120),
+        max_unstarted: Duration::from_secs(600),
         pack_trust: Some(pack.trust.clone()),
         trust_root_base_url: None,
         min_trust_root_version: None,

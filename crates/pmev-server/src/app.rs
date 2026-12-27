@@ -140,10 +140,14 @@ pub async fn start(
             .map_err(|error| StartError::Signer(lane.id.clone(), error))?;
         signers.push((lane.id.clone(), signer));
     }
-    let options = StoreOptions {
+    let mut options = StoreOptions {
         job_limit_ms: u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX),
         ..StoreOptions::default()
     };
+    if let Some(edge) = &config.edge {
+        options.max_unstarted_ms =
+            u64::try_from(edge.max_unstarted.as_millis()).unwrap_or(options.max_unstarted_ms);
+    }
     let store = Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
     let metrics = Arc::new(Metrics::default());
     let wake = Arc::new(Notify::new());

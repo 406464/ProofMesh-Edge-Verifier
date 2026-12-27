@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -252,6 +252,23 @@ impl ChunkedUpload {
     }
 }
 
+/// Outcome of prewarming one pack from `HeartbeatResponse.prewarm_packs` while idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrewarmOutcome {
+    /// All modules of the pack are already verified and cached locally.
+    AlreadyCached,
+    /// Downloaded, verified, and stored the pack into local CAS.
+    Downloaded,
+    /// Interrupted because a job arrived, host became busy, update paused claims, or shutting down.
+    Cancelled,
+    /// Transient network/server failure; caller may back off and retry later.
+    TransientError,
+    /// Not applicable or permanently unusable (e.g., no trust root, mismatched toolchain, corrupt).
+    Skipped,
+    /// Local CAS capacity ceiling reached; halt further prewarm attempts for this pack set.
+    CapacityExceeded,
+}
+
 pub trait JobEngine: Sync {
     /// 已就绪的工作区。丢弃它就会清理磁盘。
     type Prepared;
@@ -276,6 +293,10 @@ pub trait JobEngine: Sync {
         _cancel: &Arc<AtomicBool>,
     ) -> Result<u64, String> {
         Err("no pack_trust_root configured".to_owned())
+    }
+    /// 空闲时在后台提前下载并校验一个基础包入本地缓存（不占用任务租约）。
+    fn prewarm_pack(&self, _pack: &PackRef, _cancel: &Arc<AtomicBool>) -> PrewarmOutcome {
+        PrewarmOutcome::Skipped
     }
     /// `start` 之前的工作：取依赖、校验、拼装工作区。不得运行沙箱。
     fn prepare(
@@ -352,6 +373,12 @@ pub struct Runner<'a, E> {
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
     claiming: Mutex<()>,
     running: Mutex<Running>,
+    /// 中心在心跳里建议空闲时提前预热的资料包列表。
+    prewarm_packs: Mutex<Vec<PackRef>>,
+    /// 当前正在执行后台预热下载的取消标志，领单或暂停升级时可零延迟中断预热。
+    active_prewarm_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    prewarm_done: AtomicUsize,
+    prewarm_total: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -408,6 +435,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             leave_by: OnceLock::new(),
             claiming: Mutex::new(()),
             running: Mutex::default(),
+            prewarm_packs: Mutex::new(Vec::new()),
+            active_prewarm_cancel: Mutex::new(None),
+            prewarm_done: AtomicUsize::new(0),
+            prewarm_total: AtomicUsize::new(0),
         }
     }
 
@@ -424,12 +455,22 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     pub fn pause_claims(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+        if paused {
+            self.interrupt_prewarm();
+        }
+    }
+
+    fn interrupt_prewarm(&self) {
+        if let Some(flag) = lock(&self.active_prewarm_cancel).as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 
     /// 一直运行到 `shutdown` 置位，返回前所有任务都已停止并清理。
     pub fn run(&self) {
         thread::scope(|scope| {
             scope.spawn(|| self.heartbeat_loop());
+            scope.spawn(|| self.prewarm_loop());
             for _ in 0..self.settings.slots {
                 scope.spawn(|| self.slot_loop());
             }
@@ -498,6 +539,14 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                         reply.min_trust_root_version,
                         reply.trust_root_base_url.as_deref(),
                     );
+                    if !reply.prewarm_packs.is_empty() {
+                        let mut queue = lock(&self.prewarm_packs);
+                        if *queue != reply.prewarm_packs {
+                            self.prewarm_total
+                                .store(reply.prewarm_packs.len(), Ordering::Relaxed);
+                            *queue = reply.prewarm_packs.clone();
+                        }
+                    }
                     if !self.online.swap(true, Ordering::SeqCst) {
                         log!("online as {}", self.client.worker_id());
                     }
@@ -651,11 +700,141 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             "trust_root_version": self.engine.trust_root_version(),
             "min_trust_root_version": reply.min_trust_root_version,
             "trust_root_outdated": self.trust_root_outdated.load(Ordering::SeqCst),
+            "prewarm_packs_done": self.prewarm_done.load(Ordering::Relaxed),
+            "prewarm_packs_total": self.prewarm_total.load(Ordering::Relaxed),
             "cache_used_bytes": usage.map(|usage| usage.used),
             "cache_capacity_bytes": usage.map(|usage| usage.capacity),
         });
         let staged = path.with_extension("tmp");
         let _ = fs::write(&staged, status.to_string()).and_then(|()| fs::rename(&staged, path));
+    }
+
+    // ------------------------------------------------------------ 空闲预热
+
+    /// 仅在完全空闲、未停机、未排空、未暂停升级、信任根有效且宿主机空闲时做后台预热。
+    fn may_prewarm(&self) -> bool {
+        !self.stopping()
+            && self.online.load(Ordering::SeqCst)
+            && !self.paused.load(Ordering::SeqCst)
+            && !self.draining.load(Ordering::SeqCst)
+            && !self.trust_root_outdated.load(Ordering::SeqCst)
+            && lock(&self.running).jobs == 0
+            && self.host.hold(false).is_none()
+    }
+
+    /// 消费心跳下发的 `prewarm_packs`，在不占任务租约的前提下于空闲期预先下载基础包。
+    fn prewarm_loop(&self) {
+        type PackListKey = (Option<u64>, Vec<(String, String)>);
+        let mut backoff = self.backoff();
+        let mut settled: HashSet<(Option<u64>, String, String)> = HashSet::new();
+        let mut capacity_blocked_key: Option<PackListKey> = None;
+        let idle_poll = self.settings.hold_poll.min(Duration::from_secs(1));
+        while !self.stopping() {
+            if !self.may_prewarm() {
+                self.pause(idle_poll);
+                continue;
+            }
+            let packs = lock(&self.prewarm_packs).clone();
+            if packs.is_empty() {
+                self.pause(idle_poll);
+                continue;
+            }
+            let trust_ver = self.engine.trust_root_version();
+            let list_sig: Vec<(String, String)> = packs
+                .iter()
+                .map(|p| (p.pack_id.clone(), p.bao_root.clone()))
+                .collect();
+            if capacity_blocked_key
+                .as_ref()
+                .is_some_and(|(v, sig)| *v == trust_ver && *sig == list_sig)
+            {
+                self.pause(self.settings.hold_poll);
+                continue;
+            }
+            let done_count = packs
+                .iter()
+                .filter(|p| settled.contains(&(trust_ver, p.pack_id.clone(), p.bao_root.clone())))
+                .count();
+            self.prewarm_done.store(done_count, Ordering::Relaxed);
+            self.prewarm_total.store(packs.len(), Ordering::Relaxed);
+            let Some((index, pack)) = packs.iter().enumerate().find(|(_, p)| {
+                !settled.contains(&(trust_ver, p.pack_id.clone(), p.bao_root.clone()))
+            }) else {
+                self.pause(self.settings.hold_poll);
+                continue;
+            };
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            *lock(&self.active_prewarm_cancel) = Some(Arc::clone(&cancel));
+            if !self.may_prewarm() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            let finished = AtomicBool::new(false);
+            let outcome = thread::scope(|scope| {
+                let cancel_watch = Arc::clone(&cancel);
+                let done_flag = &finished;
+                scope.spawn(move || {
+                    while !done_flag.load(Ordering::Acquire) {
+                        if !self.may_prewarm() {
+                            cancel_watch.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        thread::sleep(TICK);
+                    }
+                });
+                let result = self.engine.prewarm_pack(pack, &cancel);
+                finished.store(true, Ordering::Release);
+                result
+            });
+            *lock(&self.active_prewarm_cancel) = None;
+
+            let key = (trust_ver, pack.pack_id.clone(), pack.bao_root.clone());
+            match outcome {
+                PrewarmOutcome::AlreadyCached => {
+                    settled.insert(key);
+                    self.prewarm_done.store(done_count + 1, Ordering::Relaxed);
+                    backoff.reset();
+                }
+                PrewarmOutcome::Downloaded => {
+                    settled.insert(key);
+                    let now_done = done_count + 1;
+                    self.prewarm_done.store(now_done, Ordering::Relaxed);
+                    backoff.reset();
+                    log!(
+                        "prewarmed pack {} ({}/{})",
+                        pack.pack_id,
+                        now_done,
+                        packs.len()
+                    );
+                }
+                PrewarmOutcome::Skipped => {
+                    settled.insert(key);
+                    self.prewarm_done.store(done_count + 1, Ordering::Relaxed);
+                }
+                PrewarmOutcome::CapacityExceeded => {
+                    log!(
+                        "prewarm paused at pack {}: local cache capacity reached",
+                        pack.pack_id
+                    );
+                    capacity_blocked_key = Some((trust_ver, list_sig));
+                }
+                PrewarmOutcome::Cancelled => {
+                    // Interrupted by a claimed job, host activity, pause, drain, or shutdown.
+                    // Leave unsettled without backoff so prewarming resumes once idle.
+                }
+                PrewarmOutcome::TransientError => {
+                    let wait = backoff.next();
+                    log!(
+                        "prewarm pack {} ({}/{}) transient error; retrying in {}s",
+                        pack.pack_id,
+                        index + 1,
+                        packs.len(),
+                        wait.as_secs()
+                    );
+                    self.pause(wait);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ 领单
@@ -814,6 +993,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
         running.memory_mb = after;
         running.jobs += 1;
+        drop(running);
+        self.interrupt_prewarm();
         Some(Slot {
             running: &self.running,
             memory_mb,

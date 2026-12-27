@@ -402,6 +402,33 @@ impl HttpFetcher {
     /// Single-pass whole-pack install: verifies `.ltoc` ONCE instead of the 3x
     /// redundant read + Ed25519 verify + decode/sort cycle previously incurred by
     /// `whole_pack()` calling `install_pack(&[])`, re-verifying, then calling `install_pack(&all)`.
+    /// 本地只读检查整包清单与全部模块文件是否均已验签并缓存在 `store` 中（不发起任何网络请求）。
+    pub fn is_whole_pack_cached(
+        pack: &PackRef,
+        toolchain: &str,
+        trust: &TrustStore,
+        store: &LocalStore,
+    ) -> bool {
+        let Ok(bao_root) = Hash::from_hex(&pack.bao_root) else {
+            return false;
+        };
+        let expected = ExpectedPack {
+            pack_id: &pack.pack_id,
+            bao_root,
+            lcas_len: pack.size,
+            toolchain,
+            modules: &[],
+        };
+        let Some(manifest) = store
+            .cached_manifest(&bao_root)
+            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok())
+        else {
+            return false;
+        };
+        let entries: Vec<&ModuleEntry> = manifest.modules.iter().collect();
+        resolve(store, &entries).is_ok()
+    }
+
     pub fn install_whole_pack(
         &self,
         pack: &PackRef,
@@ -437,7 +464,7 @@ impl HttpFetcher {
             result => return Ok(result?),
         }
         let names: Vec<&str> = manifest.modules.iter().map(|m| m.name.as_str()).collect();
-        let outboard = self.fetch_outboard(&pack.outboard_url, bao_root, pack.size)?;
+        let outboard = self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
         let dictionary = self.load_dictionary(pack, &manifest, store)?;
         let source = PackSource {
             lcas_url: &pack.r2_url,
