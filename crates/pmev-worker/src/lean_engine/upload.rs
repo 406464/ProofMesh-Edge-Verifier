@@ -51,7 +51,8 @@ fn read_output(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// 前缀仅复制一次。超过直传上限后释放向量，只保留匿名文件句柄。
+/// 已知长度的分块直传从第一个字节起写入匿名文件。压缩时长度未知，
+/// 超过直传上限后复制一次前缀并释放向量，只保留文件句柄。
 #[derive(Default)]
 struct PackedBody {
     bytes: Vec<u8>,
@@ -63,6 +64,20 @@ struct PackedBody {
 }
 
 impl PackedBody {
+    fn for_encoding(size: u64, encoding: BlobEncoding) -> io::Result<Self> {
+        let plain = encoding == BlobEncoding::Identity;
+        let file = if plain && size > MAX_DIRECT_KPROOF_BYTES {
+            Some(tempfile::tempfile()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            file,
+            limit: (if plain { size } else { size.saturating_sub(1) }) as usize,
+            ..Self::default()
+        })
+    }
+
     fn append(&mut self, buf: &[u8], needed: usize) -> io::Result<()> {
         let direct = MAX_DIRECT_KPROOF_BYTES as usize;
         if needed > direct && self.file.is_none() {
@@ -242,10 +257,7 @@ fn encode_certificate(
             len: 0,
             failed: false,
         };
-        let mut packed = PackedBody {
-            limit: (if encoding == Identity { size } else { size - 1 }) as usize,
-            ..PackedBody::default()
-        };
+        let mut packed = PackedBody::for_encoding(size, encoding).map_err(storage_fault)?;
         let mut input = BufReader::with_capacity(BLOCK.min(size as usize), &mut raw);
         let result = write_encoded(&mut input, &mut packed, size, encoding);
         if input.get_ref().failed {
@@ -398,6 +410,28 @@ mod tests {
         blake3::Hasher::new().finalize_xof().fill(&mut raw[8..]);
         assert!(encode_kpz2_stream(&raw).is_ok());
         round_trip(&raw, true, false, BlobEncoding::Identity);
+    }
+
+    #[test]
+    fn known_chunked_identity_never_allocates_a_direct_prefix() {
+        let above = MAX_DIRECT_KPROOF_BYTES + 1;
+        let mut body = PackedBody::for_encoding(above, BlobEncoding::Identity).unwrap();
+        body.write_all(KPROOF_MAGIC).unwrap();
+        assert_eq!(body.bytes.capacity(), 0);
+        assert_eq!(
+            body.file.unwrap().metadata().unwrap().len(),
+            KPROOF_MAGIC.len() as u64
+        );
+        for (size, mode) in [
+            (MAX_DIRECT_KPROOF_BYTES, BlobEncoding::Identity),
+            (above, BlobEncoding::Zstd),
+            (above, BlobEncoding::KproofZ2),
+        ] {
+            let mut body = PackedBody::for_encoding(size, mode).unwrap();
+            body.write_all(KPROOF_MAGIC).unwrap();
+            assert!(body.file.is_none());
+            assert_eq!(body.bytes, KPROOF_MAGIC);
+        }
     }
 
     #[test]
