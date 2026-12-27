@@ -107,12 +107,18 @@ D33 的总期限针对已尝试的任务。从未尝试的任务另按 D29。D41
 
 ### 第一步 · 本地复现，无中心凭据
 
+以下 Bash 命令使用已由 elan 安装的 4.36.0，适用于没有设置全局默认版本的 WSL2。源码本身不含公理查询，检查时从标准输入追加，不改原文件。
+
 ```bash
 git rev-parse HEAD
-lean --version
 python3 -I deploy/pilot/consecutive/run.py
 python3 -B -m unittest discover -s deploy/pilot/consecutive
-lean deploy/pilot/consecutive/Consecutive.lean
+lean436() { "$HOME/.elan/bin/elan" run leanprover/lean4:v4.36.0 lean "$@"; }
+lean436 --version
+{
+  cat deploy/pilot/consecutive/Consecutive.lean
+  printf '\n#print axioms %s\n' pairStep tripleStep pairEven sixDividesThreeConsecutive
+} | lean436 --stdin
 ```
 
 应输出四条预览，通过九项脚本测试，Lean 4.36.0 编译四条声明。核对每个 `#print axioms` 只包含 `propext`。若出现版本、声明名或题面差异，停止联网测试并记录差异。
