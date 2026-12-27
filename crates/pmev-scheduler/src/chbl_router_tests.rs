@@ -546,6 +546,47 @@ fn registration_limits_and_removal_keep_state_consistent() {
 }
 
 #[test]
+fn batched_joins_and_expiry_preserve_clockwise_placement() {
+    let mut lazy = Router::new();
+    let mut eager = Router::new();
+    for wave in 0..3 {
+        for n in 0..96 {
+            let id = format!("node-{wave}-{n}");
+            for router in [&mut lazy, &mut eager] {
+                add(router, &id, MemoryTier::ALL[n % 4], 2);
+                if n % 3 == 0 {
+                    router.touch(&id, 100);
+                }
+            }
+            for ring in &mut eager.rings {
+                ring.sort_unstable();
+            }
+            eager.unsorted.fill(false);
+        }
+        let expired = lazy.evict_stale(100, 50);
+        assert_eq!(expired.len(), 64);
+        for id in expired {
+            assert!(eager.remove(&id));
+        }
+        check_totals(&lazy);
+        for tier in MemoryTier::ALL.into_iter().rev() {
+            for k in 0..32 {
+                let request = JobDemand {
+                    min_tier: tier,
+                    preferred_tier: tier,
+                    ..job(closure(k..k + 4, 1))
+                };
+                let expected = placed(eager.route(&request, 101));
+                assert_eq!(placed(lazy.route(&request, 101)), expected);
+            }
+            let t = tier_index(tier);
+            assert!(!lazy.unsorted[t]);
+            assert_eq!(lazy.rings[t], eager.rings[t]);
+        }
+    }
+}
+
+#[test]
 fn random_operations_never_panic_or_drift() {
     let mut r = Router::new();
     let tiers = MemoryTier::ALL;
