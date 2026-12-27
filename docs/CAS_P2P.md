@@ -75,3 +75,4 @@ unshare -Urn bash -c 'ip link set lo up; cargo test --offline --locked -p pmev-c
 - 没有上传过 R2。下载只对本地假服务器和一个 GitHub 发布文件测过。HTTP 客户端 ureq 不支持计划书所写的 HTTP/2。
 - 离线签名的 `message` 与 `attach` 只用软件密钥测过，没有试过硬件密钥。
 - 没有生成正式密钥，也没有正式信任根。
+- 下一阶段面向低带宽志愿机与小内存 `tmpfs` 的压缩分发与 1-Hop 增量演进计划，见 [PHASE2_CAS_OLEANZ_ROADMAP.md](PHASE2_CAS_OLEANZ_ROADMAP.md)。
