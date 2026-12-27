@@ -111,17 +111,18 @@ impl Node {
     }
 
     async fn send(&self, path: &str, kind: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
-        let response = reqwest::Client::builder()
+        let mut request = reqwest::Client::builder()
             .no_proxy()
             .build()
             .unwrap()
             .post(format!("{}{path}", self.edge))
             .bearer_auth(self.token)
-            .header("content-type", kind)
-            .body(body)
-            .send()
-            .await
-            .unwrap();
+            .header("content-type", kind);
+        if path == PATH_CLAIM {
+            // Reach the statement lock even in the private-pack test lane.
+            request = request.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1);
+        }
+        let response = request.body(body).send().await.unwrap();
         let status = response.status().as_u16();
         (status, response.bytes().await.unwrap().to_vec())
     }
@@ -444,6 +445,74 @@ async fn a_verdict_is_signed_once_whenever_the_center_crashes() {
     assert_eq!(signed[0], signed[1]);
 }
 
+/// An upgrade must retain an earlier member's vote. A rollback must see the
+/// winning receipt and any jobs admitted by the candidate, even after a kill.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "set PMEV_PREVIOUS_SERVER and optionally PMEV_TEST_SERVER to published binaries"]
+async fn upgrade_and_rollback_preserve_votes_receipts_and_queued_work() {
+    let old = setting("PMEV_PREVIOUS_SERVER");
+    let next = common::real_server_binary();
+    assert_ne!(sha256(&old), sha256(&next), "need two distinct releases");
+    let dir = tempfile::tempdir().unwrap();
+    let vars = edge_vars(dir.path(), &identity_host().await, &unused_pack());
+    let boot = |program: &Path| {
+        let mut cmd = Command::new(program);
+        cmd.envs(&vars);
+        let server = Process::spawn(cmd);
+        server.address("edge");
+        let host = Host::new(server.address("L1"), SUBMIT);
+        (server, host)
+    };
+    let wrong = wrong_job();
+    let (server, host) = boot(&old);
+    assert_eq!(host.enqueue(&wrong).await.1["status"], "enqueued");
+    Node::new(&server, WORKER_TOKEN).claim_failure().await;
+    assert!(matches!(
+        judged(&host, &wrong).await,
+        TrustedJobStatus::Pending { .. }
+    ));
+    drop(server);
+
+    let (server, host) = boot(&next);
+    assert_eq!(host.enqueue(&wrong).await.1["status"], "replayed");
+    Node::new(&server, OTHER_TOKEN).claim_failure().await;
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match judged(&host, &wrong).await {
+            TrustedJobStatus::Pending { .. } => {
+                assert!(Instant::now() < end, "{}", server.log());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            TrustedJobStatus::Completed { outcome, .. } if outcome == "failed" => break,
+            other => panic!("unexpected verdict {other:?}"),
+        }
+    }
+    let receipt = host.status("wrong").await;
+    let queued = job(
+        "later",
+        FORMAL,
+        "theorem Demo.later : True",
+        "by trivial",
+        &[],
+    );
+    assert_eq!(host.enqueue(&queued).await.1["status"], "enqueued");
+    drop(server);
+
+    for binary in [&old, &next] {
+        let (_server, host) = boot(binary);
+        assert_eq!(host.status("wrong").await, receipt);
+        assert!(matches!(
+            judged(&host, &wrong).await,
+            TrustedJobStatus::Completed { .. }
+        ));
+        assert_eq!(host.enqueue(&queued).await.1["status"], "replayed");
+        assert!(matches!(
+            judged(&host, &queued).await,
+            TrustedJobStatus::Pending { .. }
+        ));
+    }
+}
+
 // ------------------------------------------------------------- the real worker
 
 /// Built beside the server unless `PMEV_TEST_WORKER` names another one.
@@ -676,7 +745,7 @@ async fn run_full_chain(with_sieve: bool) {
     ] {
         vars.insert(name.into(), file.to_str().unwrap().into());
     }
-    let mut command = sandboxing(Path::new(env!("CARGO_BIN_EXE_pmev-server")));
+    let mut command = sandboxing(&common::real_server_binary());
     command.envs(&vars);
     let server = Process::spawn(command);
     let host = Host::new(server.address("L1"), SUBMIT);
@@ -1386,7 +1455,7 @@ async fn run_mathlib(private: bool) {
             .collect::<Vec<_>>();
         origin.start_server(dir.path(), vars, &ids)
     } else {
-        let mut server_cmd = sandboxing(Path::new(env!("CARGO_BIN_EXE_pmev-server")));
+        let mut server_cmd = sandboxing(&common::real_server_binary());
         server_cmd.envs(&vars);
         Process::spawn(server_cmd)
     };

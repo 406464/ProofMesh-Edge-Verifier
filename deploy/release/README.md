@@ -130,3 +130,16 @@ rel root --previous root1.json --root-key … --release-key … … --out root2.
 
 worker 在新版自检失败、没有确认正常，或做不了旧版能做的事时会自动退回，并且不再尝试该版本。已经发出的坏版本不能用旧版本号覆盖，
 也不能降级；请修复后发布更高的版本号。
+
+## 混合版本验收
+
+在 Linux 或 WSL2 上以具备用户级 systemd 和委派 cgroup 的普通用户运行。按[试点手册](../../docs/PRIVATE_R2.md)配置 `PMEV_TEST_LEAN`、`PMEV_KPROOF_EXPORT` 和 `PMEV_REPLAY`。传入已校验的程序绝对路径。最后一项可选，也可追加多版旧 worker。
+
+```bash
+bash deploy/release/compat.sh \
+  /path/previous/pmev-server /path/previous/pmev-worker \
+  /path/candidate/pmev-server /path/candidate/pmev-worker \
+  /path/older/pmev-worker
+```
+
+脚本用临时状态目录和回环身份服务分别检查旧版基线、两种升级顺序、新版同跑、私有对象传输及数据库来回切换。依赖包和提交结果均经过实际进程。对象存储由测试服务模拟。丢失用例、测试过滤后未执行、误用同一版程序均视为失败。正式发布前另跑 [Host 联调](../../docs/HOST_E2E.md) 和真实目标桶的隔离验收，再决定是否启用 R2。

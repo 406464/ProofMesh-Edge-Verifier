@@ -87,8 +87,7 @@ impl Origin {
         ] {
             vars.insert(format!("PM_VERIFY_R2_{key}"), value.into());
         }
-        let program = Path::new(env!("CARGO_BIN_EXE_pmev-server"));
-        let mut command = scoped(program, state);
+        let mut command = scoped(&crate::common::real_server_binary(), state);
         command.envs(vars);
         Process::spawn(command)
     }
