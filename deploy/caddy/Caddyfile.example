@@ -3,7 +3,6 @@
 # 不要为 Host 端口（127.0.0.1:8791 及各附加档）或管理端口建立公网站点：
 # 它们只供同机的 pm-host 和运维使用。Host 与中心不在同一台机器时，走 WireGuard
 # 等内网通道，不要经过这里。
-
 {
 	servers {
 		timeouts {
@@ -20,7 +19,6 @@
 edge.example.org {
 	# 默认不写访问日志。如需开启，务必去掉 Authorization（Caddy 默认已隐藏）和查询串。
 	# 严禁开启 gzip/zstd 二次压缩（.kproof/KPZ2/.olean 均为高熵/预压二进制）。
-	encode off
 
 	# 直传上限：KProof 16 MiB + 公开 olean 16 MiB + 本地回执 1 MiB + 表单开销。
 	@submit {
@@ -55,6 +53,24 @@ edge.example.org {
 				dial_timeout 3s
 				keepalive 90s
 				response_header_timeout 60s
+			}
+		}
+	}
+
+	# 私有 R2 直传。只代理票据和完成元数据，文件体不经过此站点。
+	@storage {
+		method POST
+		path /edge/v2/kproof-upload-ticket /edge/v2/kproof-upload-complete
+	}
+	handle @storage {
+		request_body {
+			max_size 16KiB
+		}
+		reverse_proxy 127.0.0.1:8792 {
+			transport http {
+				dial_timeout 3s
+				keepalive 90s
+				response_header_timeout 320s
 			}
 		}
 	}
