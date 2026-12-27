@@ -7,15 +7,13 @@
 
 | 部分 | 状态 |
 | --- | --- |
-| 清单校验、拓扑序、就绪推进、失败传播、证书核对、重启恢复 | 已实现并测试 |
-| 整体期限、中心编译与闭包复核的计次、失败说明 | 进度记录里的纯逻辑已实现并测试，还没有调用者 |
-| 提交与查询接口、原子入库、重放与冲突 | 已实现并测试，`app` 不启动它 |
-| 签出 failed 与 infra_fault | 部件已接通，由测试手工驱动 |
-| 中心编译定义模块、生成封口模块、提取完整类型 | 未实现 |
-| 合成闭包 | 由 `crates/pmev-arbiter/src/dag_closure.rs` 负责，未接入本通道 |
-| 对合成结果做题面锁与双内核复核 | 未接入本通道 |
-| 把中心产物下发给执行方、自动推进的驱动 | 未实现 |
-| 签出 passed | 未实现，存储层返回 `VerdictNotPermitted` |
+| 清单校验、拓扑序、就绪推进、失败传播、D39 空 `assumed` 证书核对与根闭包结案、重启恢复 | 已实现并测试（`pmev-scheduler/src/dag_l2.rs`） |
+| 存储层 D39 门禁（`Store::complete` 拦截 `lean4:dag-module` 及普通路径 `lean4:dag-l2` passed、`conclude_dag_module`、`complete_dag_passed`、`open_dags_after`、`job_status`/`lane_stats` 隐藏内部模块） | 已实现并测试（`pmev-store`） |
+| 提交与查询接口、原子入库、重放与冲突 | 已实现并测试（`pmev-server/src/dag_api.rs`），`app.rs` 尚未启停接入 |
+| 中心编译定义模块、生成封口模块、核验完整类型摘要 | 已实现并测试（`pmev-server/src/dag_driver.rs` 的 `SandboxDagCompiler`） |
+| 合成闭包、题面锁与内核复核（支持 D46 官方单内核及可选 `sieve` 双内核） | 已实现并测试（`ArbiterDagClosureReviewer` 接入 `dag_closure`、`Frozen::from_kproofs`、`ReplayPool` 与可选 `KernelPool`） |
+| 崩溃安全自动驱动与 `lean4:dag-l2` 结案签发（含 D29 期限、D33/D40/D41 拒证处理、签出 `passed`/`failed`/`infra_fault`） | 已实现并测试（`DagDriver`）；`edge_api/settle.rs` 的 `Settler` 已显式跳过 `lean4:dag-module` |
+| 向边缘下发中心产物（`DispatchBundle`）、边缘执行 `lean4:dag-module`、`app.rs` 启用开关与 Mathlib 规模实测 | 尚未完成，通道仍保持关闭 |
 
 因此这条通道目前不能启用。配置里写 `lean4:dag-l2` 会被拒绝，中心无法启动；否则任务会被收下却永远没有结论。
 上游 Host 不调用这个接口，原有三个接口的行为不变。
@@ -128,10 +126,10 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 - 上游各层都已通过，本模块的证明却只在闭包里被内核拒绝，可能是中心自相矛盾，应告警。合成失败记为 `infra_fault/environment`，不算提交者的错。
 - 代价：上游会被重复检查，长链总耗时可能按平方增长。十个小模块的链实测如下（Windows，Init 基座，只跑一轮，机器上有其他任务）：闭包从 7,212 字节增到 29,540 字节，合计 183,610 字节，是单模块合计 74,241 字节的 2.5 倍；合成与加锁合计 53 ms，官方内核合计 617 ms，sieve 合计 675 ms，两个内核全部接受。复现用 `pmev-arbiter` 的忽略测试 `a_chain_of_ten_modules`，环境变量见 `tools/kproof-export/README.md`。这些证明很小，**不能推算 Mathlib 规模，那部分没有测**。
 
-现有代码按 D30 写成，与 D39 有两处差别，都不会放过错误，接手时应收紧：
+按 D39，现行 `crates/pmev-scheduler/src/dag_l2.rs` 已收紧以下两条不变量：
 
-- `Certificate.assumed` 仍允许填写与上游封口记录逐项相符的命题。按 D39 它应恒为空，非空即拒。
-- `Progress::close` 仍要求在根封口后另交一份 `ClosureCertificate`。按 D39 可用根模块那次终审的结果填写它，不必再跑内核；闭包复核的单独计次 `begin_closure` 也就用不上了。
+- `Certificate.assumed` 恒须为空，非空一律以 `UnexpectedAxiom` 拒绝。
+- `Progress::seal` 在封口根模块时直接由根模块的完整闭包证书关闭整体（`ClosureCertificate::from_root`），不再要求另跑第二轮内核。
 
 ### 题面锁
 
@@ -150,7 +148,7 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 | 某个模块的证明被拒 | `failed/proof_rejected` |
 | 没有模块被拒，但有模块超时、超限或环境故障 | `infra_fault`，类别取自该模块 |
 | 全部封口，闭包复核出故障 | `infra_fault` |
-| 全部封口，闭包通过 | 可以签 passed（尚未实现） |
+| 全部封口，闭包通过 | 由 `DagDriver` 经 `Store::complete_dag_passed` 签发 `passed`（通道待 `app.rs` 接线启用） |
 | 整体期限已到，没有更早的结论 | `infra_fault`；已有模块故障时取其类别，否则为 `timeout` |
 
 出现失败后不再派发新模块，等在途模块结束才下结论；有模块被拒时优先报告被拒。这样结论不取决于各份报告到达的先后。到期后不再等待在途模块。
@@ -165,11 +163,11 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 
 ## 启用前还缺什么
 
-1. 中心按模块名编译定义模块和封口模块，上游 `.olean` 以只读方式加入搜索路径，返回 `.olean`、BLAKE3 和 kproof。错误要分清没有得到答案、超出资源、Lean 拒绝源码三类。封口模块的类型摘要须与已复核的定理一致。
-2. 按 D39 接入闭包合成、题面锁和双内核，收紧上面两处差别，并实测 Mathlib 规模的长链耗时。
-3. 向执行方下发中心产物，并让执行方按订单核对摘要后装载。现有 `source_modules` 的大小上限放得下全部源码，不必改 `edge_v2`；节点要逐个自编上游封口模块。`.olean` 跨平台是否逐字节一致尚未证实，不一致时任务只会无法完成。
-4. 驱动：取就绪模块、派发、写入证书、结案、执行整体期限。写入顺序是产物落盘、封口、`save_dag`、取消模块任务，崩溃后可重做。
-5. 存储层：增加结束模块任务的调用（不产生回执，可重复调用），并让 `complete` 拒绝 `lean4:dag-module`。后一项目前没有拦截，接线前必须补上，否则模块结论可能被当作独立回执签出。
-6. `edge_api/settle.rs` 目前给所有已定的失败签回执，接线时须跳过 `lean4:dag-module`。
-7. 存储层接受附带闭包证书的 passed。
-8. 在 `app` 中启动本路由，同时放开配置。必须最后做。
+已完成的基础设施（`dev` 分支）：D39 存储与调度门禁（`Store::complete` 拒绝 `lean4:dag-module` 与普通路径 `lean4:dag-l2` passed、`conclude_dag_module`、`complete_dag_passed`、空 `assumed` 核对）、`SandboxDagCompiler`（中心编译定义与封口模块并校验类型摘要）、`ArbiterDagClosureReviewer`（全闭包合成、题面锁、支持 D46 官方单内核及可选 `sieve`）、崩溃安全 `DagDriver`（按 `artifacts -> seal -> save_dag -> conclude_dag_module` 落盘并签发 `lean4:dag-l2` 回执），以及 `edge_api/settle.rs` 的 `Settler` 跳过 `lean4:dag-module`。
+
+启用前仍缺以下 4 项：
+
+1. `edge_api/assign.rs` 接入 `DagDriver` 持久化的 `DispatchBundle`，在派发 `lean4:dag-module` 时把中心定义/封口模块产物随 `ClaimAssignment` 下发给执行方。
+2. `pmev-worker` 支持声明与执行 `lean4:dag-module` 能力，按派单核对上游封口模块摘要后装载/编译并上报 `.kproof`（跨平台 `.olean` 逐字节一致性仍需确认，不一致时由节点自编封口模块）。
+3. `crates/pmev-server/src/app.rs` 与配置加载放开 `lean4:dag-l2` 的显式 opt-in 开关，接入 `dag_api` 路由并拉起 `DagDriver` 后台循环（必须在前两项完成后再做）。
+4. 真实 Mathlib 规模的多模块 DAG 长链实测，评估 D39 闭包重复复核耗时与内存占用，并把实测数据补入本文档。

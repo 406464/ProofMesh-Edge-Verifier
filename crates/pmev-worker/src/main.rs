@@ -7,6 +7,8 @@ mod host;
 mod kproof_exporter;
 mod lean_engine;
 mod loop_runner;
+mod p2p;
+mod pch_cache;
 mod preload;
 mod self_updater;
 mod verdict;
@@ -20,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pmev_cas::local_store::{LocalStore, StoreError};
+use pmev_cas::packfile::TrustRootLedger;
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::NodeProfile;
 use pmev_contract::tier::MemoryTier;
@@ -192,26 +195,41 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     host::lower_priority();
 
     let store = open_store(dirs, config)?;
+    let p2p = start_p2p(&config.p2p, store.clone());
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
     let mut engine = LeanEngine::new(
         EngineConfig {
             toolchains,
             store,
             jobs_root: jobs_root(dirs),
-            fetcher: HttpFetcher::new(fetch_config(&client)),
+            fetcher: HttpFetcher::new(fetch_config(&client, p2p.keep_packs())),
             trust: match &config.pack_trust_root {
-                Some(root) => Some(lean_engine::trust_store(root).map_err(|e| e.to_string())?),
+                Some(root) => {
+                    let genesis = lean_engine::trust_root(root).map_err(|e| e.to_string())?;
+                    let ledger = TrustRootLedger::open(genesis, dirs.state.join("trust-roots"))
+                        .map_err(|error| format!("trust root ledger: {error}"))?;
+                    log!("trust root ledger ready at v{}", ledger.version());
+                    Some(ledger)
+                }
                 None => {
                     log!("no pack_trust_root: jobs that need dependency packs will be declined");
                     None
                 }
             },
+            trust_root_base_url: config.trust_root_base_url.clone(),
             threads: lean_threads(config),
             home: dirs.config.ancestors().nth(2).map(Path::to_owned),
         },
         sandbox,
     )
     .map_err(|error| format!("job directory: {error}"))?;
+    engine.enable_p2p(p2p);
+    engine.configure_upload_negotiation(client.kpz2_capability_flag(), client.is_plain_loopback());
+    match pch_cache::PchCache::open(pch_cache::PchCacheConfig::new(dirs.cache.join("pch"))) {
+        Ok(cache) => engine.enable_pch_cache(cache),
+        Err(error) => log!("local PCH cache unavailable ({error}); continuing cold"),
+    }
+    engine.enable_draft_auto_module(config.draft_auto_module);
     let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
     let export = config.kproof_export.as_ref().or(bundled.as_ref());
     match export {
@@ -276,6 +294,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
             scope.spawn(move || update_loop(updater, runner, every))
         });
         runner.run();
+        engine.shutdown_p2p();
         // 守卫要持有到进程退出，防止换版后旧进程又领到任务。
         if let Some(Ok(Some(activated))) = installed.map(|thread| thread.join()) {
             log!("installed version {}; restarting", activated.version);
@@ -286,11 +305,23 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     Ok(())
 }
 
+/// 按本机配置启动 P2P；启动失败时降级为纯 HTTPS，不影响任务执行（D37 §5）。
+fn start_p2p(config: &config::P2pConfig, store: LocalStore) -> p2p::WorkerP2p {
+    match p2p::WorkerP2p::start(config, store) {
+        Ok(p2p) => p2p,
+        Err(error) => {
+            log!("p2p failed to start ({error}); continuing with HTTPS only");
+            p2p::WorkerP2p::disabled()
+        }
+    }
+}
+
 /// 中心本身是本机明文 HTTP 服务时，才允许从回环地址用 HTTP 取包（此时取包也不走代理）。
-/// 其他地址始终要求 HTTPS，重定向的每一跳也一样。
-fn fetch_config(client: &EdgeClient) -> FetchConfig {
+/// 其他地址始终要求 HTTPS，重定向的每一跳也一样。开启 P2P 时保留已校验整包供分享。
+fn fetch_config(client: &EdgeClient, keep_packs: bool) -> FetchConfig {
     FetchConfig {
         allow_loopback_http: client.is_plain_loopback(),
+        keep_packs,
         ..FetchConfig::default()
     }
 }
@@ -445,10 +476,23 @@ fn logical_cores() -> u16 {
     std::thread::available_parallelism().map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX))
 }
 
+const MAX_AUTO_LEAN_THREADS: u16 = 8;
+
+fn lean_threads_for(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
+    let cores = cores.max(1);
+    let slots = slots.max(1);
+    let share = (cores / 2 / slots).clamp(1, MAX_AUTO_LEAN_THREADS);
+    configured.unwrap_or(share).clamp(1, cores)
+}
+
 fn lean_threads(config: &Config) -> u16 {
-    let cores = logical_cores();
-    let share = (cores / 2 / config.slots).max(1);
-    config.lean_threads.unwrap_or(share).min(cores)
+    let threads = lean_threads_for(config.lean_threads, logical_cores(), config.slots);
+    if config.lean_threads.is_some() && threads > MAX_AUTO_LEAN_THREADS {
+        log!(
+            "warning: explicit lean_threads={threads} exceeds recommended cap ({MAX_AUTO_LEAN_THREADS}); high Lean thread counts can hit sandbox/container pids limits"
+        );
+    }
+    threads
 }
 
 fn profile(config: &Config) -> Result<NodeProfile, String> {
@@ -619,11 +663,10 @@ mod tests {
             ("https://edge.example.org", false),
         ] {
             let client = EdgeClient::new(server, &token).unwrap();
-            assert_eq!(
-                fetch_config(&client).allow_loopback_http,
-                expected,
-                "{server}"
-            );
+            let cfg = fetch_config(&client, false);
+            assert_eq!(cfg.allow_loopback_http, expected, "{server}");
+            assert!(!cfg.keep_packs);
+            assert!(fetch_config(&client, true).keep_packs);
         }
     }
 
@@ -707,5 +750,17 @@ mod tests {
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    #[test]
+    fn lean_threads_auto_caps_at_safe_default_while_honoring_explicit_override() {
+        assert_eq!(lean_threads_for(None, 48, 1), MAX_AUTO_LEAN_THREADS);
+        assert_eq!(lean_threads_for(None, 48, 2), MAX_AUTO_LEAN_THREADS);
+        assert_eq!(lean_threads_for(None, 12, 1), 6);
+        assert_eq!(lean_threads_for(None, 4, 2), 1);
+        assert_eq!(lean_threads_for(None, 1, 1), 1);
+        assert_eq!(lean_threads_for(Some(16), 48, 1), 16);
+        assert_eq!(lean_threads_for(Some(64), 48, 1), 48);
+        assert_eq!(lean_threads_for(Some(1), 48, 1), 1);
     }
 }

@@ -6,6 +6,8 @@ StartLimitBurst=10
 
 [Service]
 Type=exec
+# Cap glibc malloc arenas for the worker daemon; Lean child processes use mimalloc.
+Environment=MALLOC_ARENA_MAX=2
 ExecStart="%h/.local/share/pmev-worker/bin/pmev-worker" start
 # 自升级和回滚都靠退出后重新拉起来换用磁盘上的程序。
 Restart=always

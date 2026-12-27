@@ -13,6 +13,7 @@ use multer::{Field, Multipart};
 use pmev_contract::edge_v2::{
     BlobEncoding, KproofReport, MAX_DIRECT_KPROOF_BYTES, PART_CHUNK, PART_KPROOF, PART_META,
 };
+use pmev_contract::kpz2::Kpz2StreamDecoder;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::future::Future;
@@ -336,6 +337,7 @@ impl Write for Sink {
 enum Unpack {
     Identity(Sink),
     Zstd(Box<zstd::stream::write::Decoder<'static, Sink>>),
+    KproofZ2(Box<zstd::stream::write::Decoder<'static, Kpz2StreamDecoder<Sink>>>),
 }
 
 impl Unpack {
@@ -347,6 +349,11 @@ impl Unpack {
                 decoder.window_log_max(MAX_ZSTD_WINDOW_LOG)?;
                 Self::Zstd(Box::new(decoder))
             }
+            BlobEncoding::KproofZ2 => {
+                let mut decoder = zstd::stream::write::Decoder::new(Kpz2StreamDecoder::new(sink))?;
+                decoder.window_log_max(MAX_ZSTD_WINDOW_LOG)?;
+                Self::KproofZ2(Box::new(decoder))
+            }
         })
     }
 
@@ -354,13 +361,25 @@ impl Unpack {
         match self {
             Self::Identity(sink) => sink,
             Self::Zstd(decoder) => decoder,
+            Self::KproofZ2(decoder) => decoder,
         }
     }
 
-    fn into_sink(self) -> Sink {
+    fn finish_into_sink(self, already_failed: bool) -> (Sink, io::Result<()>) {
         match self {
-            Self::Identity(sink) => sink,
-            Self::Zstd(decoder) => decoder.into_inner(),
+            Self::Identity(sink) => (sink, Ok(())),
+            Self::Zstd(decoder) => (decoder.into_inner(), Ok(())),
+            Self::KproofZ2(decoder) => {
+                let kpz2 = decoder.into_inner();
+                if already_failed {
+                    (kpz2.into_inner(), Ok(()))
+                } else {
+                    match kpz2.finish() {
+                        Ok(sink) => (sink, Ok(())),
+                        Err((sink, err)) => (sink, Err(err)),
+                    }
+                }
+            }
         }
     }
 }
@@ -421,7 +440,8 @@ fn store_part(
     if unpacked.is_ok() {
         unpacked = unpack.writer().flush();
     }
-    let sink = unpack.into_sink();
+    let (sink, finish_res) = unpack.finish_into_sink(unpacked.is_err());
+    let unpacked = unpacked.and(finish_res);
     if let Err(error) = unpacked {
         return Err(if sink.disk_failed {
             disk(error)

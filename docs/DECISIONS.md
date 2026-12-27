@@ -47,10 +47,18 @@ Host 单次请求超时 15 秒，遇到 5xx 或断连会用 `/v1/status` 确认�
 
 除计划书列出的三个入口外，还要兼容：
 
-- `GET /v1/stats`：用提交令牌鉴权，Host 超时 500 ms，响应上限 262144 字节（`pm-service/src/live/verifiers.rs`）。
+- `GET /v1/stats`：用提交令牌鉴权。Host 的统计客户端超时 500 ms，按块累计读取至 1,048,576 字节（含）。依据为 ProofMesh `d7605d17c922` 的 `rust/crates/pm-service/src/live/verifiers.rs:95–97,226–247`，其中 `MAX_POOL_RESPONSE_BYTES` 独立于三个业务接口的上限。
 - `POST /internal/verifiers/quarantine`：由本服务回调 Host，使用独立的隔离令牌（`pm-router/src/routes/account.rs:811-862`）。
 
+M7 影子期，旧主服务生成的 262,455 字节合成统计快照可由 Host 直读，原代理按业务上限读取时返回 502。因此仅 `pmev-shadow` 透传旧主服务 `GET /v1/stats` 时采用上述 1 MiB 上限，超限仍返回 502。统计不发送给候选服务，也不做裁决比对。三个业务接口、健康检查和候选服务的代理读取上限仍为 262,144 字节（业务客户端见同版 `rust/crates/pm-service/src/verifier/client.rs:527–538`）。Edge 自身生成的 v1 响应（含统计）仍严格小于 262,144 字节，遵守计划书 §2.1。
+
 内部状态 `verifying_central`、`awaiting_quorum` 对外一律映射为 `leased`；对外只出现 `queued`、`leased`、`completed`、`exhausted`。
+
+Host（ProofMesh `d7605d17c922` 的 `pm-service/src/live/verifiers.rs:305–385`）按 `worker_id` 保留第一行，逐来源累加 `max(leased_jobs, busy_slots)`。同一实例的各 lane 共享节点池，Host 应同时采集所有已启用的 lane。每台节点只由正在执行可见任务的 lane 中 ID 最小的一条列出，空闲时优先归入 L1 系列，再按 ID 排序。节点行的 `active_jobs` 是跨 lane 的执行数。节点未上报配置的并发上限，`max_concurrency` 沿用至少 1、随实际并发上调的估计。
+
+每条 lane 独立统计排队和租约。忙槽位及其对应容量跟随本 lane 的任务，空闲容量只由列出节点的一方贡献。因此同一台节点跨两条 lane 各执行一项时，Host 合计一台、两个忙槽、两个租约。未释放的 `submitted` 只计原 lane 的租约，过期未提交的任务计入排队。金丝雀与内部 DAG 模块仍从 Host 统计中排除。
+
+每次 `/v1/stats` 请求在同一 SQLite 读快照中读取队列、节点汇总和明细。汇总覆盖最近 24 小时联系过的全部节点，其中最近 120 秒联系过且处于 `active` 或 `high_trust` 的节点计入在线数和容量。明细只取归属本 lane 的最近 2,000 台，优先展示在线节点，再从末尾裁剪到响应严格小于 262,144 字节。两次裁剪均保留全量汇总。
 
 “Host 零改动”指不改 Host 代码。切流时仍要配置 `PM_VERIFY_URL`、令牌、回执密钥、环境 ID 和 `PM_VERIFY_WORKER_ID=*`，并修改反向代理：上游 Caddy 示例没有放行 `/edge/v2/*`，旧 worker 路径的请求体上限为 32 KiB。
 
@@ -374,3 +382,64 @@ read-kernel 在 Mathlib 基座（11,125 个模块）上的实测，只跑一轮�
 2. 防护不因此缺失：内存硬顶由 cgroup 或 JobObject 强制执行，增速规则只是让失控进程早一点被杀；写盘上限、超时和 Linux 的内存压力检查照旧。
 3. 触到硬顶按 resource_limit 上报，走正常升档。增速规则则被调度归为“各档都会失败”，误杀的后果更重。
 4. 计划书第 584 行的流程图本身要求“增速过快且压缩差”两个条件同时成立，单看增速并不充分。
+
+## D44 O1 信任根自动轮转、O3 进程级内存预算、金丝雀检查器与公平性加固（dev 迭代）
+
+在 `dev` 分支上闭环了 D42 第 2 条与两份审查报告中的多项核心工程缺口，未改动任何已冻结文件：
+
+1. **O1 信任根轮转与防扣留**：
+   - `pmev-cas` 新增共享的 `TrustRootLedger`（`crates/pmev-cas/src/packfile/ledger.rs`），提供原子落盘、拒跟符号链接、拒回退与跳号校验；`pmev-server` 的 `PackIndex` 与 `pmev-worker` 的 `LeanEngine` 统一复用该账本，避免双份实现漂移。
+   - 边缘心跳协议向后兼容扩展 `HeartbeatRequest.trust_root_version` 与 `HeartbeatResponse.{min_trust_root_version, trust_root_base_url}`，严格校验 URL 禁止携带 `?query` 与 `#fragment`。
+   - 中心要求更高版本时，worker 通过 `HttpFetcher::rotate_ledger`（单次有界 64 步，支持关机即时取消，且 I/O 在锁外执行不阻塞正在进行的取包）逐版本验签推进；若文档缺失、被扣留或验签失败，worker fail-closed 暂停领单直到达到中心要求版本。
+2. **O3 / O4.4 进程级并发内存预算与父 cgroup**：
+   - `pmev-sandbox` 新增进程级 `process_memory_budget()` 与 RAII `MemoryBudget`，统一协调沙箱、中心编译与金丝雀检查器的并发内存上限；Linux 侧补齐 `pmev-jobs` 父 cgroup（`memory.max = 总内存 / 2`）并修复已在 `pmev-supervisor` 时的残留 job 清理。
+3. **金丝雀真实检查器接入（`CenterCanaryChecker`）**：
+   - `pmev-server` 新增 `CenterCanaryChecker` 并经 `CanaryDesk::attach` 随中心环境动态挂载（指标 `pmev_canary_checker_attached` 置为 1）。
+   - 为避免把环境、导入或资源错误误判为“必败金丝雀”进而错误隔离诚实节点，`CenterCanaryChecker` 在含 `required_modules`、守卫报错、非 `Exited(1)`、导入失败或资源/内部限制触发时一律返回 `Inconclusive`；通过路径亦要求存在自检标记且无 `sorry` 告警。
+4. **中心复核成员公平性（控制面审查 Finding P）**：
+   - `central_review` 对每个环境按 `member_id` 轮询调度，在多线程且多成员等待时施加单成员并发上限，同时为单成员单轮队列设置合理上界，防止单成员慢证书饿死其他成员，也不因前置不可审项（如 `lean4:dag-module`）阻塞同成员后续有效叶子任务。
+5. **DAG-L2 D39 存储/调度门禁与 D38 策略 B 模块索引**：
+   - `Store::complete` 拒绝 `lean4:dag-module` 并拒绝普通路径对 `lean4:dag-l2` 签 `Passed`；新增幂等 `Store::conclude_dag_module` 与受控 `Store::complete_dag_passed`；`job_status` 与 `lane_stats` 向 Host 隐藏 `lean4:dag-module`（D30）；`dag_l2` 要求 `Certificate.assumed` 为空并支持根闭包直接结案。
+   - `pmev-store/src/module_repo.rs` 补齐对照已签名 `.ltoc` 清单逐文件哈希校验的模块索引批量导入与查询接口（D38 存储层完成，server `fetch_policy` 接线留待后续）。
+   - 运维工具补齐 `xtask gen-config`（生成/合并 `environments.json` 与 `central.json`）及 Windows PowerShell 5.1 家用节点安装脚本 `deploy/scripts/install_home_worker.ps1`。
+
+## D45 策略 B 离线索引与规划接线、D37 可选 P2P 双端接入与 DAG-L2 中心驱动（dev Wave 3 迭代）
+
+在 `dev` 分支继续推进三大剩余架构模块，并经独立红队安全审查（1 Critical / 5 High / 7 Medium / 5 Low）全项闭环修复，所有已冻结文件继续保持字节不变：
+
+1. **D38 策略 B 离线模块索引器与 `fetch_policy` 规划接线**：
+   - 新增离线工具 `xtask index-modules`（`xtask/src/index_modules.rs`，零内部 crate 依赖以维持 `check-layers`，Unix 文件读写加 `O_NOFOLLOW | O_NONBLOCK`）：对照 `--trust-root` 验证已签名 `.ltoc` 清单（Ed25519 多签门限、保留命名空间、D7 侧车布局与页对齐不重叠约束），解析 `.lean` 源码 `import` 边与离线编译画像 TSV，原子产出 `pmev-module-index-v1` JSON 索引。
+   - `pmev-server` 新增 `edge_api::strategy_b`（`ModuleIndexCatalog`、`plan_dependencies`、`import_index_into_store`）并接入 `EdgeEnvironment.extension_packs`、`PackIndex::refresh` 与 `edge_api/assign.rs` 派发链路；调度层 `scheduling::worker_has_key` 统一按 `module_key` 与整包 `bao_root` 识别命中。
+   - **D20 / D38 安全门控**：生产 `edge_api.rs` 默认置 `PlanRequest.allow_source_compile = false`，在 worker 侧 D20 编译前重定位注入与 D38 §2/§3 三件套完备性及单模块超阈值自动回落打包尚未接线前，社区扩展模块一律只走预编译包下发，不向边缘下发未验证完整性的 `SourceModule` 编译指令；若任一基座包清单尚未加载完成，返回 `StrategyBError::ManifestsPending` 并走临时延后而非永久弃单；工具链内建命名空间（`Init`、`Std`、`Lean`、`Lake`）跳过社区闭包解析。
+   - `PackIndex::refresh` 在观测到信任根版本号推进（`poll_trust_root() > 0`）时立即清空已验清单缓存 `known`，强制按新信任根重验（防止被吊销密钥签发的旧清单滞留内存）。
+2. **D37 可选 P2P 双端接线与反抓取/反 SSRF 加固**：
+   - `pmev-contract` 扩展 `P2pStatus.listen_port: Option<u16>` 与 `PackRef.p2p_peers: Vec<P2pPeer>`，共享 `is_public_unicast_ip(IpAddr)` 校验函数，并要求 `upload_limit_kbps > 0 || listen_port.is_none()`。
+   - `pmev-server` 新增 `edge_api::p2p_directory::P2pDirectory`：仅在内存维护已主动开启 P2P 节点的地址，禁止任何日志/`Debug` 输出打印 IP；按 D37 §4 仅在真实 `ClaimAssignment` 中下发 `p2p_peers`（移除心跳路径下发，消除免领单抓取全网节点 IP 的风险）；对端选择改为按 `SHA-256(requester, pack_bao_root, 5 分钟时间桶)` 确定性选 peer，防止短时间重复领单枚举全部节点；严格校验 `PublicV4`/`PublicV6` 与连接 IP 族匹配并拒绝 `Symmetric` NAT 做源；金丝雀 `FalsePass` 或节点进入 `Quarantined` 时立即移出目录，且由独立 60 秒后台任务定时清理过期内存 IP。
+   - `pmev-worker` 新增可选 Cargo feature `p2p`（默认关闭，零 `iroh` 依赖；开启 feature 后仍受本机 `p2p.enabled` 默认 `false` 约束，中心不可远程开启）：复用 `pmev-cas::p2p_swarm::Swarm`，下载仅连 `is_public_unicast_ip` 对端（防服务端下发内网/回环 IP 造成 SSRF），失败透明回落 HTTPS；`keep_packs` 仅在 `upload_limit_kbps > 0` 主动做种时保留 `.lcas`；`LeanEngine` 在取包后重新读取最新信任根快照，`p2p::RefreshState` 记录 `max_seen_version` 拒绝旧版本快照回覆盖（防止 O1 吊销竞态）。
+3. **D30 / D39 DAG-L2 中心封口编译、全闭包复核器与崩溃安全自动驱动**：
+   - `pmev-server` 新增 `dag_driver.rs`：`SandboxDagCompiler`（命名模块按 `-R <src> <src>/<rel_base>.lean` 编译并以真实模块名导出 `.kproof`，避免多定义模块在 `_private._stdin.0.*` 名称碰撞；`CompileError::Shutdown` 与可重试 `Inconclusive` 与决定性拒绝严格分流）、`ArbiterDagClosureReviewer`（接入 `dag_closure::{assemble, merge}`、`Frozen::from_kproofs` 仅读中心原始定义 `.kproof`、强制 256 MiB 闭包上限与双内核空 `assumed` 标准公理核验）、以及崩溃安全的 `DagDriver`（写盘顺序严格遵循 `artifacts -> seal -> save_dag -> conclude_dag_module`，支持 D29 首模块启动计时、基于 `Store::open_dags_after` 的游标分页防 64+ 在途 DAG 饿死，并由 `signer.persist` 落盘收据侧车文件）。
+   - **D33 / D40 / D41 防伪造与防单节点 DoS 加固**：`DagDriver` 对 `lean4:dag-module` 提交的 `.kproof` 先执行 `store.begin_verification` 计数；区分中心权威源码守卫拒绝（`SourceGuardRejected`，可直接判拒）与边缘证书双内核拒绝/非法证书/超 256 MiB/无结论（`Rejected`、`InvalidCertificate`、`ResourceLimit`、`Inconclusive`）——单名不可信成员提交伪造或膨胀 `.kproof` 绝不终结整棵 DAG，而是按 `reject_evidence` / `dispute_evidence` 排除或退避并重排给其他成员；须由中心成员或第二名不同成员独立确认（且配置中心可运行机器时经 `reject_evidence_for_center` 交中心节点终裁）。
+   - `edge_api/settle.rs` 的 `Settler` 明确跳过 `lean4:dag-module`，确保内部模块作业绝不由通用结算器签发收据。DAG 通道整体仍保持默认关闭（`app.rs` 启用入口与 `assign.rs` 的 `DispatchBundle` 下发接线留待真实多模块联调阶段收口）。
+
+## D46 官方内核单内核模式与可插拔第二内核（修订 D18）
+
+按用户明确决定（路线 A）：由于固定版 `sieve`（`07954486`）存在已知的 `issue446` 缺口而上游新版暂拒加载完整 Mathlib v4.36.0（D15、D18），同时 `leck` v0.5.7 尚不读取 `.kproof` 文件（D16），系统支持**先不上 `sieve`，以官方 Lean 4.36.0 `kproof-replay` 作为唯一必选内核运行**，并将第二独立内核保留为可插拔可选组件（后续无论 `sieve` 修复 Mathlib 4.36.0 加载，还是接入支持 `.kproof` 的 `leck` 适配器，均可无感挂载）：
+
+1. **不可绕过的必选门禁不变**：正式任务签发 `Passed` 仍强制要求**文本守卫（`guard_v2`）+ 中心沙箱题面编译（`CenterCompiler`）+ 题面锁（`statement_lock::Frozen`，冻结）+ 官方 Lean 4.36.0 内核逐声明重放（`ReplayPool` / `kproof-replay`，含启动前 7 项反例自检与 `ALLOWED_AXIOMS` 校验）**，针对完全同一份锁定字节；`central.json` 不允许省略 `lean`、`native`、`exporter`、`library`、`replay` 或 `preload` 中的任意一项。
+2. **第二内核按配置可选**：`central.json` 中 `sieve` 字段改为可选（省略或 `null` 即进入官方单内核模式；`xtask gen-config central` 同步将 `--sieve` 设为可选）。
+   - 配置了 `sieve` 时，`FinalReviewer`、`CentralReview` 与 `ArbiterDagClosureReviewer` 保持原有双内核规则（D18/D22/D25 全部不变，任一方分歧即保存样本告警、不签 `Passed`）。
+   - 未配置 `sieve` 时，中心不启动 `KernelPool`（省去约 8–10 GiB Mathlib 常驻内存），并在启动日志打印显式告警提示运行于 D46 官方单内核模式；官方内核的 `ProofRejected`/`NotAllowed` 拒绝仍维持 D33/D41 双成员/中心节点确认约束，不得因单名不可信成员提交而误签 `proof_rejected`。
+3. **D34 风险约束与缓解**：在单内核模式下失去异构第二内核的纵深防御，官方 Lean 4.36.0 C++ 侧跨请求全局缓存尚未审计（D34）仍是已知风险。作为工程缓解，`CentralEnvironment::check` 将 `resources.proofs_per_process` 硬限在 `1..=10_000`（默认 `100`，正式切流前可按吞吐下调并配多进程轮换重启），确保每个 `kproof-replay` 进程定期销毁重建并重跑 7 项反例自检。
+
+## D47 官方 Lean 4.36.0 C++ 内核跨请求全局状态审计闭环（结案 D34）
+
+已完成对官方 Lean `v4.36.0`（commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`）全部 34 个 `src/kernel/*.{h,cpp}` 文件及可达 `src/runtime/`、`src/util/`、`src/library/`、`src/Lean/{Environment,Declaration}.lean` 与冻结 `tools/kproof-export/Replay.lean` 的源码级审计，完整报告见 [KERNEL_CPP_AUDIT.md](KERNEL_CPP_AUDIT.md)：
+
+1. **健全性结论（SOUNDNESS CLEAR，0 项 `CONCERN_SOUNDNESS`）**：
+   - `Replay.lean` 通过 `SMap` 双阶段 CoW（`stage₁ = false`）叠加 `IO.asTask .dedicated`（触发 `lean_mark_mt`）实现双层不可变隔离，单次请求的 `addDeclCore` 永不回写跨请求共享的基座 `Environment`；
+   - 每次请求经 `task_manager::spawn_dedicated_worker` 创建并销毁独立 OS 线程，线程局部状态（`g_max_rec_depth`、`g_heartbeat` 等）不跨请求残留；
+   - `type_checker::state`（`whnf_core`/`infer`/`is_def_eq` 指针缓存与 `local_ctx`，且已移除 `equiv_manager`）均为栈上 RAII 作用域对象，调用结束即销毁，无跨请求 ABA 或缓存投毒面。
+2. **可用性/反误拒修复（Finding A 与验收加固 H1）**：
+   - 审计发现官方内核的 `deepRecursion` 与 `Nat.{pow,shiftLeft}`/`LEAN_NAT_MAX_SIZE` 上限异常会被冻结的 `Replay.lean` 归为 `kind: "invalid"`。在不改动冻结文件的前提下，`crates/pmev-arbiter/src/official_replay.rs` 对这 5 类精确限制后缀重分类为 `Reply::Error(NotChecked)` 并触发 `Health::Spent` 进程轮换，避免把资源限额误签为 `ProofRejected`；
+   - 同步加入验收审查 H1 反伪造约束：凡被 `Replay.lean` 4000 字符截断或前缀含 `(kernel)` 的错误一律不触发重分类，防止恶意声明名借截断伪造限制后缀消耗常驻进程或绕过 `MAX_INVALID_CERTIFICATES`。
+3. **保留周期轮换策略**：`src/util/name.cpp` 全局名称驻留池与进程堆碎片仍随请求数单调增长，因此维持 D46 的 `resources.proofs_per_process` 硬限（`1..=10_000`，默认 `100`）作为内存卫生与纵深防御；D34 正式结案，D46 官方单内核模式不再存在代码层健全性上线阻塞。

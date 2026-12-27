@@ -100,7 +100,7 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
-use crate::limits::{ExecSpec, HostMemory, Limits, Watchdog};
+use crate::limits::{process_memory_budget, ExecSpec, HostMemory, Limits, Watchdog};
 use crate::outcome::{Captured, ExecReport, KillReason, SandboxError, Termination};
 
 #[link(name = "ntdll")]
@@ -196,7 +196,9 @@ impl Sandbox {
         require_empty_dir(&scratch)?;
         let mut command_line = command_line(&spec.program, &spec.args)?;
         let environment = environment_block(&spec.env)?;
-        let memory = limits.effective_memory(host_memory()?)?;
+        let memory_lease =
+            process_memory_budget().try_reserve(host_memory()?, limits.memory_bytes)?;
+        let memory = memory_lease.bytes();
 
         let container = Container::new(&spec.read_only)?;
         container

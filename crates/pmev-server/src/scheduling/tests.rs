@@ -38,6 +38,7 @@ fn environments() -> BTreeMap<String, EdgeEnvironment> {
             let environment = EdgeEnvironment {
                 toolchain: format!("leanprover/lean4:v4.{byte}.0"),
                 base_packs: vec![pack(byte, 3 << 30)],
+                extension_packs: vec![],
             };
             (id.to_owned(), environment)
         })
@@ -180,6 +181,7 @@ impl Rig {
             sandbox_slots_free: 1,
             p2p: P2pStatus {
                 iroh_node_id: None,
+                listen_port: None,
                 nat_type: NatType::Cone,
                 uplink_kbps: 20_000,
                 upload_limit_kbps: 4_000,
@@ -197,6 +199,7 @@ impl Rig {
             },
             profile: None,
             custody_response: None,
+            trust_root_version: None,
         };
         self.scheduler.heartbeat(node.trusted, &request).unwrap()
     }

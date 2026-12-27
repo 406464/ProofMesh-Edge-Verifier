@@ -7,6 +7,7 @@
 use crate::app::lane_signer;
 use crate::config::LaneConfig;
 use crate::http_util::{stopped, ApiError, BlockingGate};
+use crate::internal_api::StatusWaiters;
 use crate::now_ms;
 use pmev_arbiter::receipt_signer::{receipt_worker_id, ReceiptSigner, SignerError};
 use pmev_contract::lane::LeanLane;
@@ -55,6 +56,7 @@ pub(crate) fn is_dag(request: &Request) -> bool {
 pub struct Settler {
     store: Store,
     lanes: HashMap<String, LaneKeys>,
+    status_waiters: Option<Arc<StatusWaiters>>,
 }
 
 impl Settler {
@@ -62,7 +64,13 @@ impl Settler {
         Ok(Self {
             store,
             lanes: lane_keys(state_dir, lanes)?,
+            status_waiters: None,
         })
+    }
+
+    pub fn with_status_waiters(mut self, waiters: Option<Arc<StatusWaiters>>) -> Self {
+        self.status_waiters = waiters;
+        self
     }
 
     /// Sign what an earlier process left unsigned, before leases may expire and jobs be
@@ -146,16 +154,19 @@ impl Settler {
             }
             Outcome::Passed | Outcome::NotRun => return Ok(()),
         };
-        let Some(keys) = self.lanes.get(&item.lane_id) else {
-            return Err(StoreError::Invalid("lane is not configured"));
-        };
         let job = self
             .store
             .job(&item.lane_id, &item.lease.request_id)?
             .ok_or(StoreError::UnknownJob)?;
+        // DAG jobs (`lean4:dag-l2` and `lean4:dag-module`) are owned by `DagDriver`.
+        // `lean4:dag-module` must never be signed; `DagDriver` retires it via
+        // `store.conclude_dag_module`.
         if is_dag(&job.request) {
-            return Err(StoreError::Invalid("dag verdicts are not signed yet"));
+            return Ok(());
         }
+        let Some(keys) = self.lanes.get(&item.lane_id) else {
+            return Err(StoreError::Invalid("lane is not configured"));
+        };
         let mut lease = item.lease.execution_lease();
         if let Some(canonical) = &keys.canonical_worker {
             lease.worker_id =
@@ -174,14 +185,16 @@ impl Settler {
             .signer
             .issue(&receipt)
             .map_err(|_| StoreError::Invalid("receipt cannot be signed"))?;
-        self.store
-            .complete(
-                &item.lease.lease_ref(),
-                &item.lease.worker_id,
-                Verdict::Signed(signed),
-                now_ms(),
-            )
-            .map(drop)
+        self.store.complete(
+            &item.lease.lease_ref(),
+            &item.lease.worker_id,
+            Verdict::Signed(signed),
+            now_ms(),
+        )?;
+        if let Some(waiters) = &self.status_waiters {
+            waiters.notify_request(&item.lease.request_id);
+        }
+        Ok(())
     }
 }
 
@@ -294,15 +307,33 @@ mod tests {
             detail: "error: no".into(),
             confirmations: 1,
         };
-        reported_as("lean4:dag-module", &store, "module", failed.clone());
+        let fault = WorkerReport::OomExceededTier {
+            detail: "oom ceiling hit".into(),
+            next: pmev_store::ResourceDecision::Finish,
+            exclude_member: false,
+            state: "{}".into(),
+        };
+        reported_as("lean4:dag-module", &store, "module-failed", failed.clone());
+        reported_as("lean4:dag-module", &store, "module-fault", fault);
         reported(&store, "leaf", failed);
         let settler = Settler::new(store.clone(), dir.path(), &lanes(dir.path())).unwrap();
-        assert_eq!(settler.pass(), Ok(1));
-        let signed = |id: &str| {
-            let status = store.job_status("L1", id).unwrap().unwrap();
-            status.view.signed.is_some()
-        };
-        assert!(!signed("module") && signed("leaf"));
+        // `lean4:dag-module` jobs are skipped cleanly without counting as settler errors.
+        assert_eq!(settler.pass(), Ok(0));
+        // Internal DAG module jobs are hidden from `/v1/status` (D30) and never signed.
+        for id in ["module-failed", "module-fault"] {
+            assert!(store.job_status("L1", id).unwrap().is_none());
+            assert_eq!(
+                store.job("L1", id).unwrap().unwrap().state,
+                InternalJobState::VerifyingCentral
+            );
+        }
+        assert!(store
+            .job_status("L1", "leaf")
+            .unwrap()
+            .unwrap()
+            .view
+            .signed
+            .is_some());
     }
 
     #[test]

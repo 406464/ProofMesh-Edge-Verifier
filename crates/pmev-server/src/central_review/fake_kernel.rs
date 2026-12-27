@@ -41,6 +41,9 @@ fn main() {
                 .open(dir.join("checks"))
                 .unwrap();
             writeln!(checks, "{id}").unwrap();
+            while dir.join("hold").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         if ours && dir.join("missing").exists() {
             say(&format!("{{\"ok\":false,\"outcome\":\"rejected\",\"exit_code\":1,\"used_axioms\":[],\"disallowed_axioms\":[],\"tainted\":false,\"error\":\"[UNKNOWN_CONST] Extra.x\",\"id\":\"{id}\"}}"));

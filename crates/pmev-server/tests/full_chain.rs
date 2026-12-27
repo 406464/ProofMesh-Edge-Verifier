@@ -26,24 +26,31 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use central_files::{install, setting, sha256};
+use central_files::{
+    install, install_mathlib_official_only, install_official_only, setting, sha256,
+};
 use common::*;
 use ed25519_dalek::SigningKey;
 use pm_host_judge::{verify_signed_status, TrustedJobStatus, VerifierRequestEnvelope};
 use pmev_cas::packfile::{
-    build_pack, sign_manifest, FileInput, FileKind, ModuleInput, ModuleLayout, PackSpec,
-    BASE_WINDOW,
+    build_pack, plan_packs, sign_manifest, FileInput, FileKind, ModuleInput, ModuleLayout,
+    PackSpec, BASE_WINDOW,
 };
-use pmev_cas::relocator::relocate_group;
+use pmev_cas::relocator::{
+    check_module_parts, module_imports, relocate_group, SlotTable, REGION_ALIGN,
+};
 use pmev_contract::edge_v2::*;
 use pmev_contract::kproof_meta::KPROOF_MAGIC;
 use pmev_contract::pm_v1::FailureClass;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
@@ -598,6 +605,19 @@ async fn until<T>(
 #[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN (a private copy of Lean 4.36.0), \
             PMEV_KPROOF_EXPORT, PMEV_SIEVE and PMEV_REPLAY"]
 async fn real_worker_real_lean_real_server() {
+    run_full_chain(true).await;
+}
+
+/// D46 (Route A): full real server + real worker + real Lean 4.36.0 + real `kproof-export` +
+/// real official `kproof-replay` WITHOUT `PMEV_SIEVE`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN (a private copy of Lean 4.36.0), \
+            PMEV_KPROOF_EXPORT and PMEV_REPLAY (no PMEV_SIEVE)"]
+async fn real_worker_real_lean_real_server_official_only() {
+    run_full_chain(false).await;
+}
+
+async fn run_full_chain(with_sieve: bool) {
     let published = publish().await;
     let dir = tempfile::tempdir().unwrap();
     let origin = identity_host().await;
@@ -605,13 +625,23 @@ async fn real_worker_real_lean_real_server() {
     let program = std::env::current_exe().unwrap();
     let central = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
     let modules = [("Chain.Base", &published.object[..])];
-    let review = install(
-        central.path(),
-        "env-v1",
-        TOOLCHAIN,
-        &modules,
-        &published.key,
-    );
+    let review = if with_sieve {
+        install(
+            central.path(),
+            "env-v1",
+            TOOLCHAIN,
+            &modules,
+            &published.key,
+        )
+    } else {
+        install_official_only(
+            central.path(),
+            "env-v1",
+            TOOLCHAIN,
+            &modules,
+            &published.key,
+        )
+    };
     let trust = dir.path().join("trust.json");
     std::fs::write(&trust, published.root.to_string()).unwrap();
     let pack = serde_json::to_value(&published.pack).unwrap();
@@ -715,4 +745,783 @@ async fn real_worker_real_lean_real_server() {
     );
     println!("server:\n{}\nworker:\n{}", server.log(), worker.log());
     assert!(!server.log().contains(WORKER_TOKEN) && !worker.log().contains(WORKER_TOKEN));
+}
+
+// -------------------------------------------------- full Mathlib cross-process E2E
+
+const MIB_U64: u64 = 1 << 20;
+
+async fn disk_file(
+    State(root): State<Arc<PathBuf>>,
+    UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = root.join(&name);
+    let Ok(mut opened) = File::open(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = opened.metadata() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let total = meta.len();
+    let Some(range) = headers.get(header::RANGE) else {
+        let mut buf = Vec::with_capacity(total as usize);
+        if opened.read_to_end(&mut buf).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        return Bytes::from(buf).into_response();
+    };
+    let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+    let (from, to) = range.split_once('-').unwrap();
+    let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
+    let len = to - from + 1;
+    opened.seek(SeekFrom::Start(from)).unwrap();
+    let mut buf = Vec::with_capacity(len as usize);
+    opened.take(len).read_to_end(&mut buf).unwrap();
+    let content_range = format!("bytes {from}-{to}/{total}");
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [(header::CONTENT_RANGE, content_range)],
+        Bytes::from(buf),
+    )
+        .into_response()
+}
+
+struct PublishedMathlib {
+    packs: Vec<PackRef>,
+    root: Value,
+    key: SigningKey,
+    module_count: usize,
+    raw_bytes: u64,
+    packed_bytes: u64,
+    _pack_dir: tempfile::TempDir,
+}
+
+fn find_module_dir<'a>(mathlib_dirs: &'a [PathBuf], rel_stem: &str) -> Option<&'a Path> {
+    mathlib_dirs
+        .iter()
+        .map(PathBuf::as_path)
+        .find(|dir| dir.join(format!("{rel_stem}.olean")).is_file())
+}
+
+/// Discovers the exact transitive Mathlib import closure of `root_imports` via
+/// `pmev_cas::relocator::module_imports`, relocates every `.olean` and `.ir` group into
+/// non-overlapping `BASE_WINDOW` slots, builds signed `.lcas`/`.ltoc`/`.obao` packs on disk,
+/// and serves them over loopback HTTP with `Range` support.
+async fn publish_mathlib_closure(
+    mathlib_dirs: &[PathBuf],
+    root_imports: &[&str],
+) -> PublishedMathlib {
+    let mut visited = BTreeSet::new();
+    let mut queue: VecDeque<String> = root_imports.iter().map(|s| (*s).to_owned()).collect();
+    let mut discovered: Vec<(String, PathBuf, String)> = Vec::new();
+    while let Some(name) = queue.pop_front() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let rel_stem = name.replace('.', "/");
+        let Some(root_dir) = find_module_dir(mathlib_dirs, &rel_stem) else {
+            // Modules from Lean stdlib (`Init`, `Std`, `Lean`, `Lake`) live in the worker's
+            // local Lean toolchain directory and do not belong in Mathlib base packs.
+            continue;
+        };
+        let olean = fs::read(root_dir.join(format!("{rel_stem}.olean"))).unwrap();
+        let imports =
+            module_imports(&olean).unwrap_or_else(|err| panic!("module_imports({name}): {err}"));
+        for imp in imports {
+            if !visited.contains(&imp) {
+                queue.push_back(imp);
+            }
+        }
+        discovered.push((name, root_dir.to_owned(), rel_stem));
+    }
+    assert!(
+        !discovered.is_empty(),
+        "no Mathlib modules discovered from imports {root_imports:?}"
+    );
+    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Plan non-overlapping relocation slots across all discovered modules using metadata only.
+    const OLEAN_EXTS: [&str; 3] = [".olean", ".olean.server", ".olean.private"];
+    const IR_EXTS: [&str; 2] = [".ir.sig", ".ir"];
+    let mut spans: Vec<(String, u64)> = Vec::with_capacity(discovered.len() * 2);
+    let mut raw_lens: Vec<u64> = Vec::with_capacity(discovered.len());
+    for (name, dir, rel_stem) in &discovered {
+        let mut mod_raw = 0u64;
+        let mut olean_span = 0u64;
+        for ext in OLEAN_EXTS {
+            let p = dir.join(format!("{rel_stem}{ext}"));
+            if let Ok(meta) = fs::metadata(&p) {
+                mod_raw += meta.len();
+                olean_span += meta.len().next_multiple_of(REGION_ALIGN);
+            }
+        }
+        spans.push((format!("{name}.olean"), olean_span));
+
+        let mut ir_span = 0u64;
+        let mut ir_count = 0usize;
+        for ext in IR_EXTS {
+            let p = dir.join(format!("{rel_stem}{ext}"));
+            if let Ok(meta) = fs::metadata(&p) {
+                mod_raw += meta.len();
+                ir_span += meta.len().next_multiple_of(REGION_ALIGN);
+                ir_count += 1;
+            }
+        }
+        assert!(
+            ir_count == 0 || ir_count == 2,
+            "{name}: expected both .ir.sig and .ir or neither"
+        );
+        if ir_count == 2 {
+            spans.push((format!("{name}.ir"), ir_span));
+        }
+        raw_lens.push(mod_raw);
+    }
+    let table = SlotTable::plan(&SlotTable::default(), spans).unwrap();
+    let total_raw: u64 = raw_lens.iter().sum();
+    let ranges = plan_packs(&raw_lens, 256 * MIB_U64);
+
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let online = SigningKey::from_bytes(&[3; 32]);
+    let public = |k: &SigningKey| k.verifying_key().to_bytes();
+    let root = json!({
+        "version": 1,
+        "base_keys": [hex::encode(public(&key))],
+        "base_threshold": 1,
+        "extension_keys": [hex::encode(public(&online))],
+        "extension_threshold": 1,
+    });
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let serve_root = Arc::new(pack_dir.path().to_owned());
+    let app = axum::Router::new()
+        .route("/{name}", axum::routing::get(disk_file))
+        .with_state(serve_root);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    let mut packs = Vec::with_capacity(ranges.len());
+    let mut total_packed = 0u64;
+
+    struct RelocatedModule {
+        name: String,
+        layout: ModuleLayout,
+        files: Vec<(FileKind, Vec<u8>)>,
+    }
+
+    for (pack_idx, range) in ranges.into_iter().enumerate() {
+        let slice = &discovered[range];
+        let next = AtomicUsize::new(0);
+        let relocated: Vec<RelocatedModule> = {
+            let batches: Vec<Vec<(usize, RelocatedModule)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= slice.len() {
+                                    return local;
+                                }
+                                let (ref name, ref dir, ref rel_stem) = slice[i];
+                                let mut olean_raw = Vec::with_capacity(3);
+                                for ext in OLEAN_EXTS {
+                                    let p = dir.join(format!("{rel_stem}{ext}"));
+                                    if p.is_file() {
+                                        olean_raw.push(fs::read(p).unwrap());
+                                    }
+                                }
+                                let olean_views: Vec<&[u8]> =
+                                    olean_raw.iter().map(Vec::as_slice).collect();
+                                let is_module = check_module_parts(&olean_views)
+                                    .unwrap_or_else(|e| panic!("check_module_parts({name}): {e}"));
+                                let olean_slot = table.get(&format!("{name}.olean")).unwrap();
+                                let (moved_olean, _) =
+                                    relocate_group(&olean_views, olean_slot.base)
+                                        .unwrap_or_else(|e| panic!("relocate olean({name}): {e}"));
+
+                                let mut files: Vec<(FileKind, Vec<u8>)> = Vec::with_capacity(5);
+                                let mut olean_iter = moved_olean.into_iter();
+                                files.push((FileKind::Olean, olean_iter.next().unwrap()));
+                                if is_module {
+                                    files.push((FileKind::OleanServer, olean_iter.next().unwrap()));
+                                    files
+                                        .push((FileKind::OleanPrivate, olean_iter.next().unwrap()));
+                                }
+
+                                let ir_sig_path = dir.join(format!("{rel_stem}.ir.sig"));
+                                let ir_path = dir.join(format!("{rel_stem}.ir"));
+                                if ir_sig_path.is_file() && ir_path.is_file() {
+                                    let ir_sig = fs::read(ir_sig_path).unwrap();
+                                    let ir = fs::read(ir_path).unwrap();
+                                    let ir_slot = table.get(&format!("{name}.ir")).unwrap();
+                                    let (moved_ir, _) =
+                                        relocate_group(&[&ir_sig, &ir], ir_slot.base)
+                                            .unwrap_or_else(|e| panic!("relocate ir({name}): {e}"));
+                                    let mut ir_iter = moved_ir.into_iter();
+                                    let moved_sig = ir_iter.next().unwrap();
+                                    let moved_body = ir_iter.next().unwrap();
+                                    // `FileKind::ALL` order puts `Ir` before `IrSig`.
+                                    files.push((FileKind::Ir, moved_body));
+                                    files.push((FileKind::IrSig, moved_sig));
+                                }
+
+                                local.push((
+                                    i,
+                                    RelocatedModule {
+                                        name: name.clone(),
+                                        layout: if is_module {
+                                            ModuleLayout::WithSidecars
+                                        } else {
+                                            ModuleLayout::Plain
+                                        },
+                                        files,
+                                    },
+                                ));
+                            }
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut indexed: Vec<(usize, RelocatedModule)> =
+                batches.into_iter().flatten().collect();
+            indexed.sort_by_key(|(i, _)| *i);
+            indexed.into_iter().map(|(_, m)| m).collect()
+        };
+
+        let pack_id = format!("mathlib-p11-{pack_idx:04}");
+        let inputs: Vec<ModuleInput<'_>> = relocated
+            .iter()
+            .map(|m| ModuleInput {
+                name: &m.name,
+                layout: m.layout,
+                files: m
+                    .files
+                    .iter()
+                    .map(|(kind, data)| FileInput { kind: *kind, data })
+                    .collect(),
+            })
+            .collect();
+        let spec = PackSpec {
+            pack_id: &pack_id,
+            toolchain: TOOLCHAIN,
+            epoch: 1,
+            zstd_level: 1,
+        };
+        let built = build_pack(&spec, &inputs, None)
+            .unwrap_or_else(|err| panic!("build_pack({pack_id}): {err}"));
+        let manifest = sign_manifest(&built.manifest, std::slice::from_ref(&key)).unwrap();
+        let outboard = built.outboard.encode();
+        let lcas_name = format!("{pack_id}.lcas");
+        let manifest_name = format!("{pack_id}.ltoc");
+        let outboard_name = format!("{pack_id}.obao");
+        fs::write(pack_dir.path().join(&lcas_name), &built.lcas).unwrap();
+        fs::write(pack_dir.path().join(&manifest_name), &manifest).unwrap();
+        fs::write(pack_dir.path().join(&outboard_name), &outboard).unwrap();
+
+        let lcas_len = built.lcas.len() as u64;
+        total_packed += lcas_len;
+        packs.push(PackRef {
+            pack_id,
+            bao_root: built.outboard.root().to_hex().to_string(),
+            size: lcas_len,
+            r2_url: format!("{base_url}/{lcas_name}"),
+            manifest_url: format!("{base_url}/{manifest_name}"),
+            manifest_size: manifest.len() as u32,
+            outboard_url: format!("{base_url}/{outboard_name}"),
+            dictionary_url: None,
+            p2p_peers: Vec::new(),
+        });
+    }
+
+    PublishedMathlib {
+        packs,
+        root,
+        key,
+        module_count: discovered.len(),
+        raw_bytes: total_raw,
+        packed_bytes: total_packed,
+        _pack_dir: pack_dir,
+    }
+}
+
+#[derive(Default, Clone)]
+struct MemorySnapshot {
+    peak_server_tree_kib: u64,
+    peak_worker_tree_kib: u64,
+    peak_combined_tree_kib: u64,
+    server_by_name_hwm_kib: BTreeMap<String, u64>,
+    worker_by_name_hwm_kib: BTreeMap<String, u64>,
+}
+
+/// Samples Linux `/proc/<pid>/status` every 200 ms to observe real process-tree RSS and
+/// per-process `VmHWM` for server (including `kproof-replay` and `CenterCompiler` sandbox)
+/// and worker (including `lean` and `kproof-export`).
+struct ProcessTreeMonitor {
+    worker_pid: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<MemorySnapshot>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProcessTreeMonitor {
+    fn start(server_pid: u32) -> Self {
+        let worker_pid = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(MemorySnapshot::default()));
+        let worker_ref = Arc::clone(&worker_pid);
+        let stop_ref = Arc::clone(&stop);
+        let stats_ref = Arc::clone(&stats);
+        let thread = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::Relaxed) {
+                sample_proc_trees(server_pid, worker_ref.load(Ordering::Relaxed), &stats_ref);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            sample_proc_trees(server_pid, worker_ref.load(Ordering::Relaxed), &stats_ref);
+        });
+        Self {
+            worker_pid,
+            stop,
+            stats,
+            thread: Some(thread),
+        }
+    }
+
+    fn set_worker_pid(&self, pid: u32) {
+        self.worker_pid.store(pid, Ordering::Relaxed);
+    }
+
+    fn finish(mut self) -> MemorySnapshot {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.stats.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ProcessTreeMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_proc_trees(server_pid: u32, worker_pid: u32, stats: &Mutex<MemorySnapshot>) {
+    struct ProcEntry {
+        ppid: u32,
+        name: String,
+        rss_kib: u64,
+        hwm_kib: u64,
+    }
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    let mut table: HashMap<u32, ProcEntry> = HashMap::new();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let mut proc_name = String::new();
+        let mut ppid = 0u32;
+        let mut rss_kib = 0u64;
+        let mut hwm_kib = 0u64;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Name:") {
+                proc_name = rest.trim().to_owned();
+            } else if let Some(rest) = line.strip_prefix("PPid:") {
+                ppid = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        children.entry(ppid).or_default().push(pid);
+        table.insert(
+            pid,
+            ProcEntry {
+                ppid,
+                name: proc_name,
+                rss_kib,
+                hwm_kib,
+            },
+        );
+    }
+
+    let collect_tree = |root: u32, by_name: &mut BTreeMap<String, u64>| -> u64 {
+        if root == 0 {
+            return 0;
+        }
+        let mut total_rss = 0u64;
+        let mut stack = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Some(info) = table.get(&pid) {
+                let _ = info.ppid;
+                total_rss += info.rss_kib;
+                let peak = info.hwm_kib.max(info.rss_kib);
+                let slot = by_name.entry(info.name.clone()).or_insert(0);
+                *slot = (*slot).max(peak);
+            }
+            if let Some(kids) = children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        total_rss
+    };
+
+    let mut snap = stats.lock().unwrap();
+    let server_rss = collect_tree(server_pid, &mut snap.server_by_name_hwm_kib);
+    let worker_rss = collect_tree(worker_pid, &mut snap.worker_by_name_hwm_kib);
+    snap.peak_server_tree_kib = snap.peak_server_tree_kib.max(server_rss);
+    snap.peak_worker_tree_kib = snap.peak_worker_tree_kib.max(worker_rss);
+    snap.peak_combined_tree_kib = snap
+        .peak_combined_tree_kib
+        .max(server_rss.saturating_add(worker_rss));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_proc_trees(_server_pid: u32, _worker_pid: u32, _stats: &Mutex<MemorySnapshot>) {}
+
+fn parse_header_imports(source: &str) -> Vec<&str> {
+    let mut imports = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("import ") {
+            if let Some(module) = rest.split_whitespace().next() {
+                imports.push(module);
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with("--") {
+            break;
+        }
+    }
+    imports
+}
+
+fn edge_vars_packs(state: &Path, host_origin: &str, packs: &[PackRef]) -> Vars {
+    let mut vars = edge_vars(state, host_origin, &unused_pack());
+    let file = state.join("environments.json");
+    let environments = json!({
+        "env-v1": {
+            "toolchain": TOOLCHAIN,
+            "base_packs": packs,
+        },
+    });
+    fs::write(&file, environments.to_string()).unwrap();
+    vars.insert(
+        "PM_VERIFY_EDGE_ENVIRONMENTS".into(),
+        file.to_str().unwrap().into(),
+    );
+    vars
+}
+
+/// Real cross-process full-Mathlib end-to-end test in D46 official-only mode (no `PMEV_SIEVE`):
+/// - `pmev-worker` downloads signed Mathlib packs over HTTP, compiles real `p11.lean`
+///   (`companionMat_apply_ite`) inside the Linux sandbox, exports `.kproof` via `kproof-export`,
+///   and uploads it to `pmev-server`.
+/// - `pmev-server` verifies via `guard_v2` + sandbox `CenterCompiler` + `statement_lock` +
+///   official Lean 4.36.0 `kproof-replay` (preloaded with `Mathlib`) and signs a `Passed`
+///   receipt validated by unmodified upstream `pm_host_judge::verify_signed_status`.
+/// - Negative check on the same live Mathlib server: replaying the valid `p11` `.kproof`
+///   against a mutated false Mathlib statement is rejected (`invalid` metric increments,
+///   never signed `Passed`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN, PMEV_MATHLIB_PATH, PMEV_KPROOF_EXPORT and PMEV_REPLAY (about 12 GiB RAM)"]
+async fn real_worker_real_lean_real_server_mathlib_official_only() {
+    let e2e_start = Instant::now();
+    let mathlib_dirs: Vec<PathBuf> = std::env::split_paths(&setting("PMEV_MATHLIB_PATH")).collect();
+    assert!(
+        !mathlib_dirs.is_empty(),
+        "PMEV_MATHLIB_PATH must contain at least one directory"
+    );
+    let preload: Vec<String> = std::env::var("PMEV_PRELOAD")
+        .unwrap_or_else(|_| "Mathlib".into())
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(!preload.is_empty(), "PMEV_PRELOAD must not be empty");
+
+    let cases_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pmev-arbiter/src/final_review/tests/mathlib_cases");
+    let p11_source = fs::read_to_string(cases_dir.join("p11.lean")).unwrap();
+    let p11_signature = fs::read_to_string(cases_dir.join("p11.signature")).unwrap();
+    let root_imports = parse_header_imports(&p11_source);
+    assert!(
+        !root_imports.is_empty(),
+        "failed to parse imports from p11.lean"
+    );
+
+    // 1. Build signed Mathlib transitive-closure packs for the worker and serve them over HTTP.
+    let pack_start = Instant::now();
+    let published = publish_mathlib_closure(&mathlib_dirs, &root_imports).await;
+    let pack_elapsed = pack_start.elapsed();
+    println!(
+        "[mathlib-e2e] worker closure: {} modules in {} signed packs ({:.1} MiB raw -> {:.1} MiB .lcas) in {:.1?}",
+        published.module_count,
+        published.packs.len(),
+        published.raw_bytes as f64 / MIB_U64 as f64,
+        published.packed_bytes as f64 / MIB_U64 as f64,
+        pack_elapsed,
+    );
+
+    // 2. Build D46 official-only central.json referencing Lean + Mathlib directly (no copy).
+    let dir = tempfile::tempdir().unwrap();
+    let origin = identity_host().await;
+    let central_dir = tempfile::tempdir().unwrap();
+    let sign_start = Instant::now();
+    let review = install_mathlib_official_only(
+        central_dir.path(),
+        "env-v1",
+        TOOLCHAIN,
+        &mathlib_dirs,
+        &preload,
+        &published.key,
+    );
+    let sign_elapsed = sign_start.elapsed();
+    println!(
+        "[mathlib-e2e] signed central manifests for {} Mathlib dirs + Lean stdlib (preload={preload:?}) in {:.1?}",
+        mathlib_dirs.len(),
+        sign_elapsed,
+    );
+
+    let trust = dir.path().join("trust.json");
+    fs::write(&trust, published.root.to_string()).unwrap();
+    let mut vars = edge_vars_packs(dir.path(), &origin, &published.packs);
+    vars.insert(
+        "PM_VERIFY_EDGE_PACK_TRUST_ROOT".into(),
+        trust.to_str().unwrap().into(),
+    );
+    vars.insert(
+        "PM_VERIFY_CENTRAL_REVIEW".into(),
+        review.to_str().unwrap().into(),
+    );
+
+    // 3. Start REAL pmev-server (D46 official-only mode, inside delegated cgroup scope).
+    let server_start = Instant::now();
+    let mut server_cmd = sandboxing(Path::new(env!("CARGO_BIN_EXE_pmev-server")));
+    server_cmd.envs(&vars);
+    let server = Process::spawn(server_cmd);
+    let monitor = ProcessTreeMonitor::start(server.child.id());
+
+    let host = Host::new(server.address("L1"), SUBMIT);
+    let edge_addr = server.address("edge");
+    let admin = Host::new(server.address("admin"), ADMIN);
+
+    // Wait for central review (LeanInstall::verify + BaseInventory::verify + kproof-replay
+    // full Mathlib preload + 7 counterexample self-tests) to become ready.
+    let ready_deadline = Instant::now() + Duration::from_secs(360);
+    loop {
+        let log = server.log();
+        if log.contains("no central review;") {
+            panic!("central review failed to initialize:\n{log}");
+        }
+        if log.contains("central review is ready") {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "central review did not become ready within 360s:\n{log}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let central_ready_elapsed = server_start.elapsed();
+    assert!(
+        server
+            .log()
+            .contains("official-only mode without secondary kernel (D46)"),
+        "expected D46 official-only startup notice in server log:\n{}",
+        server.log()
+    );
+    println!(
+        "[mathlib-e2e] pmev-server central review ready (preload={preload:?}) in {:.1?}",
+        central_ready_elapsed,
+    );
+
+    // 4. Enqueue real Mathlib p11 formal job and start real pmev-worker.
+    let mut good = payload_for("mathlib-p11-good", FORMAL, "env-v1", &p11_source);
+    good["signatures"] = json!([p11_signature]);
+    good["allowed_imports"] = json!([]);
+    assert_eq!(host.enqueue(&good).await.0, 200);
+
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("worker.json");
+    let exporter = setting("PMEV_KPROOF_EXPORT");
+    let worker_cfg = json!({
+        "server_url": format!("http://{edge_addr}"),
+        "toolchains": { TOOLCHAIN: setting("PMEV_TEST_LEAN") },
+        "pack_trust_root": published.root,
+        "disk_reserve_gb": 1,
+        "yield": { "when_active": false, "pause_on_battery": false, "min_battery_percent": 0 },
+        "kproof_export": {
+            "program": exporter,
+            "sha256": sha256(&exporter),
+            "lean_version": "4.36.0",
+        },
+    });
+    fs::write(&config, worker_cfg.to_string()).unwrap();
+
+    let worker_start = Instant::now();
+    let worker = start_worker(home.path(), &config);
+    monitor.set_worker_pid(worker.child.id());
+    let both = [&server, &worker];
+
+    // Wait for the worker's real .kproof to arrive at the server.
+    let attachments = dir.path().join("edge").join("attachments");
+    let certificate = until(
+        360,
+        "worker did not deliver p11 certificate",
+        both,
+        async || find_certificate(&attachments),
+    )
+    .await;
+    let worker_prove_elapsed = worker_start.elapsed();
+    println!(
+        "[mathlib-e2e] pmev-worker downloaded signed packs, compiled p11.lean, exported & uploaded .kproof ({} bytes) in {:.1?}",
+        certificate.len(),
+        worker_prove_elapsed,
+    );
+
+    // Wait for pmev-server to finish central review (guard_v2 + sandbox CenterCompiler +
+    // statement_lock + official kproof-replay) and sign Passed.
+    let review_start = Instant::now();
+    let status = until(360, "no central verdict on mathlib p11", both, async || {
+        let status = judged(&host, &good).await;
+        (!matches!(status, TrustedJobStatus::Pending { .. })).then_some(status)
+    })
+    .await;
+    let central_review_elapsed = review_start.elapsed();
+    assert!(
+        matches!(&status, TrustedJobStatus::Completed { outcome, .. } if outcome == "passed"),
+        "expected Passed on mathlib p11, got {status:?}\nserver:\n{}\nworker:\n{}",
+        server.log(),
+        worker.log(),
+    );
+    println!(
+        "[mathlib-e2e] pmev-server signed Passed (verified by pm_host_judge) in {:.1?}",
+        central_review_elapsed,
+    );
+
+    let worker_log = worker.log();
+    drop(worker);
+
+    // 5. Negative case on the same live Mathlib server: mutate companionMat_apply_ite to a
+    // well-typed false theorem and replay the valid p11 .kproof against it.
+    let mutated_source = p11_source.replace(
+        "if i.1 = j.1 + 1 then 1 else if",
+        "if i.1 = j.1 + 1 then 2 else if",
+    );
+    let mutated_sig = p11_signature.replace(
+        "if i.1 = j.1 + 1 then 1 else if",
+        "if i.1 = j.1 + 1 then 2 else if",
+    );
+    assert_ne!(
+        mutated_source, p11_source,
+        "p11.lean mutation must take effect"
+    );
+    assert_ne!(
+        mutated_sig, p11_signature,
+        "p11.signature mutation must take effect"
+    );
+    let mut tampered = payload_for("mathlib-p11-tampered", FORMAL, "env-v1", &mutated_source);
+    tampered["signatures"] = json!([mutated_sig]);
+    tampered["allowed_imports"] = json!([]);
+    assert_eq!(host.enqueue(&tampered).await.0, 200);
+
+    let negative_start = Instant::now();
+    Node::new(&server, OTHER_TOKEN).deliver(&certificate).await;
+    let reject_deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let (code, metrics) = admin.get("/metrics").await;
+        assert_eq!(code, 200);
+        if metrics.contains("pmev_central_reviews_total{result=\"invalid\"} 1\n") {
+            assert!(
+                metrics.contains("pmev_central_reviews_total{result=\"passed\"} 1\n"),
+                "passed metric must remain 1:\n{metrics}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < reject_deadline,
+            "server did not reject tampered Mathlib proof:\n{}",
+            server.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let negative_elapsed = negative_start.elapsed();
+    let tampered_status = judged(&host, &tampered).await;
+    assert!(
+        matches!(tampered_status, TrustedJobStatus::Pending { .. }),
+        "tampered Mathlib job must never be signed Passed: {tampered_status:?}\n{}",
+        server.log()
+    );
+    println!(
+        "[mathlib-e2e] tampered Mathlib statement rejected (invalid=1, passed=1, never signed Passed) in {:.1?}",
+        negative_elapsed,
+    );
+
+    let mem = monitor.finish();
+    let total_elapsed = e2e_start.elapsed();
+    println!(
+        "[mathlib-e2e] SUMMARY:\n  \
+         preload={preload:?}\n  \
+         closure_pack={pack_elapsed:.1?} central_sign={sign_elapsed:.1?}\n  \
+         server_ready={central_ready_elapsed:.1?} worker_prove={worker_prove_elapsed:.1?} \
+         central_review={central_review_elapsed:.1?} negative_reject={negative_elapsed:.1?} \
+         total={total_elapsed:.1?}\n  \
+         peak_server_tree_rss={:.1} MiB peak_worker_tree_rss={:.1} MiB peak_combined_rss={:.1} MiB\n  \
+         server_proc_hwm_mib={:?}\n  \
+         worker_proc_hwm_mib={:?}",
+        mem.peak_server_tree_kib as f64 / 1024.0,
+        mem.peak_worker_tree_kib as f64 / 1024.0,
+        mem.peak_combined_tree_kib as f64 / 1024.0,
+        mem.server_by_name_hwm_kib
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v / 1024))
+            .collect::<BTreeMap<_, _>>(),
+        mem.worker_by_name_hwm_kib
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v / 1024))
+            .collect::<BTreeMap<_, _>>(),
+    );
+
+    let server_log = server.log();
+    assert!(
+        !server_log.contains(WORKER_TOKEN)
+            && !worker_log.contains(WORKER_TOKEN)
+            && !server_log.contains(OTHER_TOKEN)
+            && !worker_log.contains(OTHER_TOKEN),
+        "secret token leaked into logs"
+    );
 }

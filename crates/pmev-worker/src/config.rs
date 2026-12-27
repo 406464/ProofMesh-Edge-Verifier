@@ -6,15 +6,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use pmev_contract::edge_v2::MAX_CLAIM_TOOLCHAINS;
+use pmev_contract::edge_v2::{NatType, MAX_CLAIM_TOOLCHAINS};
 use pmev_contract::pm_v1::{is_valid_identifier, is_valid_lean_toolchain};
 use serde::Deserialize;
+use url::{Host, Url};
 
 pub const TOKEN_ENV: &str = "PMEV_WORKER_TOKEN";
 const MAX_TOKEN_BYTES: usize = 512;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_TRUST_ROOT_URL_BYTES: usize = 2_048;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -273,6 +276,45 @@ pub struct KproofExport {
     pub lean_version: String,
 }
 
+/// 机主主动开启的 P2P 依赖分发配置（D37）。
+///
+/// 默认关闭（`enabled: false`），中心不能远程开启。开启后，本机与其他同样开启的
+/// 成员节点直连互传，对方会看到本机的公网 IP。`Debug` 隐藏绑定的 IP 地址。
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct P2pConfig {
+    /// 默认关闭（D37 §1）。
+    pub enabled: bool,
+    /// 可选的 UDP 监听地址，例如 `"0.0.0.0:41234"` 或 `"[::]:41234"`。
+    pub bind: Option<String>,
+    /// 本机 NAT 类型；缺省视为 `Symmetric`（只下载不上传）。
+    pub nat_type: Option<NatType>,
+    /// 实测物理上行带宽（kbps），0 表示未知（只下载不上传）。
+    pub uplink_kbps: u32,
+    /// 自设上传速率上限（字节/秒），内部封顶 2 MB/s，0 表示只下载。
+    pub max_upload_bytes_per_sec: Option<u64>,
+}
+
+impl P2pConfig {
+    /// 解析已通过配置校验的 UDP 监听地址。
+    #[cfg(any(test, feature = "p2p"))]
+    pub fn parsed_bind(&self) -> Option<SocketAddr> {
+        self.bind.as_deref().and_then(|raw| raw.parse().ok())
+    }
+}
+
+impl fmt::Debug for P2pConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("P2pConfig")
+            .field("enabled", &self.enabled)
+            .field("bind_configured", &self.bind.is_some())
+            .field("nat_type", &self.nat_type)
+            .field("uplink_kbps", &self.uplink_kbps)
+            .field("max_upload_bytes_per_sec", &self.max_upload_bytes_per_sec)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -304,9 +346,17 @@ pub struct Config {
     #[serde(default, rename = "yield")]
     pub yield_policy: YieldPolicy,
     #[serde(default)]
+    pub p2p: P2pConfig,
+    #[serde(default)]
     pub mmap_lock: MmapLockMode,
+    /// 可选的草案（`lean4:l1-draft`）自动 T1 `module` 内存优化（默认关闭，绝不影响正式档 `lean4:l1`）。
+    #[serde(default)]
+    pub draft_auto_module: bool,
     #[serde(default)]
     pub pack_trust_root: Option<PackTrustRoot>,
+    /// 信任根轮转文档（`v<N>.pmroot`）的基地址；须为 HTTPS（或本机回环 HTTP）。
+    #[serde(default)]
+    pub trust_root_base_url: Option<String>,
     #[serde(default)]
     pub update_feed_url: Option<String>,
     #[serde(default = "default_update_hours")]
@@ -394,6 +444,19 @@ impl Config {
             "too many toolchains",
         )?;
         require(
+            self.trust_root_base_url
+                .as_deref()
+                .is_none_or(is_valid_trust_root_base_url),
+            "trust_root_base_url must be an https (or loopback http) URL without credentials, query, fragment or control characters",
+        )?;
+        require(
+            self.p2p
+                .bind
+                .as_deref()
+                .is_none_or(|addr| addr.parse::<SocketAddr>().is_ok()),
+            "p2p.bind must be a valid socket address such as 0.0.0.0:41234",
+        )?;
+        require(
             self.kproof_export.as_ref().is_none_or(|export| {
                 export.program.is_absolute()
                     && export.sha256.len() == 64
@@ -406,6 +469,33 @@ impl Config {
             "kproof_export needs an absolute program path, its SHA-256 and a Lean version",
         )
     }
+}
+
+/// 校验信任根轮转文档的基地址：只接受 HTTPS 或字面回环 HTTP，禁止凭据、查询串、片段和控制字符。
+fn is_valid_trust_root_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_TRUST_ROOT_URL_BYTES
+        || !value.bytes().all(|b| b.is_ascii_graphic())
+        || value.contains('\\')
+    {
+        return false;
+    }
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
 }
 
 #[cfg(test)]
@@ -423,8 +513,51 @@ mod tests {
         assert!(config.yield_policy.when_active && config.yield_policy.pause_on_battery);
         assert!(config.max_memory_mb.is_none() && config.update_feed_url.is_none());
         assert_eq!(config.mmap_lock, MmapLockMode::Auto);
+        assert!(!config.p2p.enabled);
+        assert!(config.p2p.bind.is_none());
+        assert!(config.p2p.nat_type.is_none());
+        assert_eq!(config.p2p.uplink_kbps, 0);
+        assert!(config.p2p.max_upload_bytes_per_sec.is_none());
         let on = parse(r#","mmap_lock":"on""#).unwrap();
         assert_eq!(on.mmap_lock, MmapLockMode::On);
+    }
+
+    #[test]
+    fn p2p_config_validates_bind_and_redacts_ip_in_debug() {
+        let cfg = parse(
+            r#","p2p":{"enabled":true,"bind":"93.184.216.34:41234","nat_type":"public_v4","uplink_kbps":100000,"max_upload_bytes_per_sec":1500000}"#,
+        )
+        .unwrap();
+        assert!(cfg.p2p.enabled);
+        assert_eq!(
+            cfg.p2p.parsed_bind(),
+            Some("93.184.216.34:41234".parse().unwrap())
+        );
+        assert_eq!(cfg.p2p.nat_type, Some(NatType::PublicV4));
+        assert_eq!(cfg.p2p.uplink_kbps, 100_000);
+        assert_eq!(cfg.p2p.max_upload_bytes_per_sec, Some(1_500_000));
+
+        let rendered = format!("{:?}", cfg.p2p);
+        assert!(!rendered.contains("93.184.216.34"), "{rendered}");
+        assert!(!rendered.contains("41234"), "{rendered}");
+        assert!(rendered.contains("bind_configured: true"), "{rendered}");
+
+        // IPv6 bind and download-only config parse cleanly.
+        let v6 = parse(r#","p2p":{"enabled":true,"bind":"[::]:0","max_upload_bytes_per_sec":0}"#)
+            .unwrap();
+        assert_eq!(v6.p2p.parsed_bind(), Some("[::]:0".parse().unwrap()));
+        assert_eq!(v6.p2p.max_upload_bytes_per_sec, Some(0));
+
+        // Invalid bind or unknown fields rejected cleanly.
+        for bad in [
+            r#","p2p":{"enabled":true,"bind":"not-a-socket"}"#,
+            r#","p2p":{"enabled":true,"bind":"0.0.0.0"}"#,
+            r#","p2p":{"enabled":true,"bind":" 0.0.0.0:41234"}"#,
+            r#","p2p":{"enabled":true,"nat_type":"invalid"}"#,
+            r#","p2p":{"enabled":true,"unknown_field":1}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -447,6 +580,37 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!error.contains("pmt_"), "{error}");
+    }
+
+    #[test]
+    fn trust_root_base_url_accepts_only_clean_https_or_loopback_http() {
+        for good in [
+            "https://releases.example.org/trust-roots",
+            "https://releases.example.org/trust-roots/",
+            "http://127.0.0.1:8792/roots",
+            "http://[::1]:8792/roots",
+        ] {
+            let config = parse(&format!(r#","trust_root_base_url":"{good}""#)).unwrap();
+            assert_eq!(config.trust_root_base_url.as_deref(), Some(good));
+        }
+        for bad in [
+            "http://releases.example.org/roots",
+            "http://localhost:8792/roots",
+            "ftp://releases.example.org/roots",
+            "https://user:pmt_secret@releases.example.org/roots",
+            "https://releases.example.org/roots?token=pmt_secret",
+            "https://releases.example.org/roots#frag",
+            "https://releases.example.org/roots\\x",
+            "https://releases.example.org/roots with space",
+            "",
+            "/relative/path",
+        ] {
+            let encoded = serde_json::to_string(bad).unwrap();
+            let err = parse(&format!(r#","trust_root_base_url":{encoded}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("pmt_secret"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -37,6 +37,10 @@ pub enum StoreError {
     RevisionConflict,
     #[error("database is busy")]
     Busy,
+    /// A read snapshot exceeded its execution deadline and was interrupted to avoid
+    /// pinning SQLite WAL frames on tmpfs.
+    #[error("read query exceeded snapshot timeout")]
+    ReadTimeout,
     #[error("store directory is in use by another process")]
     AlreadyOpen,
     #[error("database schema {found} is newer than supported version {supported}")]
@@ -66,6 +70,7 @@ impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         match err.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            Some(ErrorCode::OperationInterrupted) => Self::ReadTimeout,
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
                 Self::DatabaseCorrupt(err.to_string())
             }

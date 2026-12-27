@@ -5,7 +5,7 @@ use crate::kproof_exporter::ExportTool;
 use crate::loop_runner::tests::{drive, job, quick, wait_until, Center, FakeHost, TOOLCHAIN};
 use ed25519_dalek::SigningKey;
 use pmev_cas::packfile::{
-    build_pack, sign_manifest, FileInput, ModuleInput, ModuleLayout, PackSpec,
+    build_pack, sign_manifest, sign_trust_root, FileInput, ModuleInput, ModuleLayout, PackSpec,
 };
 use pmev_cas::r2_fetcher::FetchConfig;
 use pmev_cas::relocator::relocate_group;
@@ -110,19 +110,35 @@ impl Bench {
         &self,
         respond: impl Fn(&ExecSpec, &Limits) -> ExecReport + Send + Sync + 'static,
         exporter: Option<Box<dyn KproofExporter>>,
-        trust: Option<TrustStore>,
+        trust: Option<TrustRoot>,
+    ) -> LeanEngine {
+        self.engine_with_trust_url(respond, exporter, trust, None)
+    }
+
+    fn trust_dir(&self) -> PathBuf {
+        self.dir.path().join("state/trust-roots")
+    }
+
+    fn engine_with_trust_url(
+        &self,
+        respond: impl Fn(&ExecSpec, &Limits) -> ExecReport + Send + Sync + 'static,
+        exporter: Option<Box<dyn KproofExporter>>,
+        trust: Option<TrustRoot>,
+        trust_root_base_url: Option<String>,
     ) -> LeanEngine {
         let toolchain = Toolchain::locate(TOOLCHAIN, &self.dir.path().join("toolchain")).unwrap();
         let sandbox = FakeSandbox {
             respond: Box::new(respond),
             runs: Arc::clone(&self.runs),
         };
+        let ledger = trust.map(|root| TrustRootLedger::open(root, self.trust_dir()).unwrap());
         let config = EngineConfig {
             toolchains: BTreeMap::from([(TOOLCHAIN.to_owned(), toolchain)]),
             store: LocalStore::open(self.dir.path().join("cas"), GIB).unwrap(),
             jobs_root: self.jobs(),
             fetcher: local_fetcher(),
-            trust,
+            trust: ledger,
+            trust_root_base_url,
             threads: 2,
             home: None,
         };
@@ -402,9 +418,9 @@ fn signing_key(seed: u8) -> SigningKey {
 }
 
 /// 只信任 `signing_key(1)`。
-fn test_trust() -> TrustStore {
+fn test_trust() -> TrustRoot {
     let key = |seed| hex::encode(signing_key(seed).verifying_key().to_bytes());
-    trust_store(&PackTrustRoot {
+    trust_root(&PackTrustRoot {
         version: 1,
         base_keys: vec![key(1)],
         base_threshold: 1,
@@ -498,7 +514,12 @@ fn verified_packs_reach_the_library_directory() {
     let mut cache = crate::loop_runner::CacheReporter::new(1);
     for (job, files, reported) in [(single, 1, one_file), (whole, 2, root)] {
         let prepared = engine.prepare(&job, &control()).unwrap();
-        assert_eq!(prepared.files.len(), files);
+        let materialized = prepared.files.len()
+            + prepared
+                .base_view
+                .as_ref()
+                .map_or(0, |view| view.file_hashes.len());
+        assert_eq!(materialized, files);
         // 只有一部分文件时逐个上报，齐了才报整包。
         assert_eq!(
             cache.held(engine.store().unwrap()),
@@ -824,7 +845,8 @@ fn real_lean_jobs_run_through_the_whole_worker() {
         store,
         jobs_root: base.join("jobs"),
         fetcher: local_fetcher(),
-        trust: Some(test_trust()),
+        trust: Some(TrustRootLedger::open(test_trust(), base.join("trust-roots")).unwrap()),
+        trust_root_base_url: None,
         threads: 2,
         home: None,
     };
@@ -971,4 +993,1136 @@ fn real_lean_jobs_run_through_the_whole_worker() {
             assert_eq!(constants, ["t"]);
         }
     });
+}
+
+// ---------------------------------------------------------------- 信任根轮转与反扣留（O1）
+
+fn root_with_key(version: u64, seed: u8) -> TrustRoot {
+    trust_root(&PackTrustRoot {
+        version,
+        base_keys: vec![hex::encode(signing_key(seed).verifying_key().to_bytes())],
+        base_threshold: 1,
+        extension_keys: Vec::new(),
+        extension_threshold: 1,
+        reserved_namespaces: Vec::new(),
+    })
+    .unwrap()
+}
+
+/// 可动态切换是否提供文件的本地 HTTP 服务，用于模拟轮转文档先被扣留（404）后恢复。
+fn serve_dynamic(handler: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handler = Arc::new(handler);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = Arc::clone(&handler);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let Some(Ok(first)) = lines.next() else {
+                    return;
+                };
+                for line in lines.map_while(Result::ok) {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let path = first.split(' ').nth(1).unwrap_or_default();
+                let (status, body) = match handler(path) {
+                    Some(bytes) => ("200 OK", bytes),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            });
+        }
+    });
+    base
+}
+
+#[test]
+fn worker_rotates_trust_root_multi_step_and_replays_from_disk_after_restart() {
+    let v1 = root_with_key(1, 1);
+    let v2 = root_with_key(2, 2);
+    let v3 = root_with_key(3, 3);
+    let doc2 = sign_trust_root(&v2, &[signing_key(1), signing_key(2)]).unwrap();
+    let doc3 = sign_trust_root(&v3, &[signing_key(2), signing_key(3)]).unwrap();
+
+    let roots_url = serve_files(BTreeMap::from([
+        ("/roots/v2.pmroot", doc2),
+        ("/roots/v3.pmroot", doc3),
+    ]));
+
+    let data_v3 = olean(1);
+    let data_revoked = olean(2);
+    let pack_v3 = publish(make_pack(&[("Dep.A", &data_v3)], 3));
+    // 用已吊销的 v1 密钥签发一个不同内容的包，确保旋转到 v3 后无法再被接受。
+    let pack_v1 = publish(make_pack(&[("Dep.A", &data_revoked)], 1));
+
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(v1.clone()));
+    assert_eq!(engine.trust_root_version(), Some(1));
+
+    let center = Center::new();
+    center.with(|inner| {
+        inner.min_trust_root_version = Some(3);
+        inner.trust_root_base_url = Some(format!("{roots_url}/roots"));
+        inner.jobs.push_back(importing("Dep.A", &pack_v3));
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("v3 pack job submission", |inner| {
+            !inner.submissions.is_empty()
+        });
+        wait_until("heartbeat reporting v3", Duration::from_secs(10), || {
+            center.with(|inner| {
+                inner
+                    .heartbeats
+                    .iter()
+                    .any(|h| h.trust_root_version == Some(3))
+            })
+        });
+    });
+
+    assert_eq!(engine.trust_root_version(), Some(3));
+    center.with(|inner| {
+        assert!(matches!(
+            inner.submissions[0].1.result,
+            EdgeResult::DraftPassed(_)
+        ));
+    });
+    // 旧 v1 密钥签发的包已被吊销。
+    assert_eq!(
+        engine
+            .prepare(&importing("Dep.A", &pack_v1), &control())
+            .err(),
+        Some(DeclineReason::DependencyUnavailable)
+    );
+
+    // 模拟进程重启：用同一创世根 v1 重新打开本地账本，无需网络即可恢复到 v3。
+    drop(engine);
+    let restarted = bench.engine(compile_dependency, None, Some(v1));
+    assert_eq!(restarted.trust_root_version(), Some(3));
+    let prepared = restarted
+        .prepare(&importing("Dep.A", &pack_v3), &control())
+        .expect("restarted worker accepts v3 pack from replayed ledger");
+    let result = *restarted
+        .execute(prepared, &importing("Dep.A", &pack_v3), &control())
+        .result;
+    assert!(matches!(result, EdgeResult::DraftPassed(_)), "{result:?}");
+}
+
+#[test]
+fn withheld_trust_root_pauses_claims_fail_closed_and_recovers_when_available() {
+    let v1 = root_with_key(1, 1);
+    let v2 = root_with_key(2, 2);
+    let doc2 = sign_trust_root(&v2, &[signing_key(1), signing_key(2)]).unwrap();
+
+    let serve_v2 = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&serve_v2);
+    let roots_url = serve_dynamic(move |path| {
+        if path == "/roots/v2.pmroot" && flag.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(doc2.clone())
+        } else {
+            None
+        }
+    });
+
+    let data = olean(1);
+    let pack_v2 = publish(make_pack(&[("Dep.A", &data)], 2));
+
+    let bench = Bench::new();
+    let engine = bench.engine_with_trust_url(
+        compile_dependency,
+        None,
+        Some(v1),
+        Some(format!("{roots_url}/roots")),
+    );
+
+    let center = Center::new();
+    center.with(|inner| {
+        inner.min_trust_root_version = Some(2);
+        // 不下发 trust_root_base_url，验证本地 config.trust_root_base_url 生效。
+        inner.jobs.push_back(importing("Dep.A", &pack_v2));
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        wait_until(
+            "heartbeats while v2.pmroot is withheld",
+            Duration::from_secs(10),
+            || center.with(|inner| inner.heartbeats.len() >= 2),
+        );
+        center.with(|inner| {
+            assert!(
+                inner.claims.is_empty(),
+                "worker must stay fail-closed and claim nothing while rotation is withheld"
+            );
+            assert_eq!(inner.heartbeats[0].trust_root_version, Some(1));
+            assert_eq!(inner.heartbeats[1].trust_root_version, Some(1));
+            assert_eq!(inner.heartbeats[1].sandbox_slots_free, 0);
+        });
+        assert!(!bench.trust_dir().join("v2.pmroot").exists());
+
+        // 恢复提供 v2.pmroot 后，worker 自动轮转、落盘并恢复领单完成任务。
+        serve_v2.store(true, std::sync::atomic::Ordering::SeqCst);
+        center.wait("job submission after v2.pmroot served", |inner| {
+            !inner.submissions.is_empty()
+        });
+        wait_until("heartbeat reporting v2", Duration::from_secs(10), || {
+            center.with(|inner| {
+                inner
+                    .heartbeats
+                    .iter()
+                    .any(|h| h.trust_root_version == Some(2))
+            })
+        });
+    });
+
+    assert_eq!(engine.trust_root_version(), Some(2));
+    assert!(bench.trust_dir().join("v2.pmroot").is_file());
+    center.with(|inner| {
+        assert!(matches!(
+            inner.submissions[0].1.result,
+            EdgeResult::DraftPassed(_)
+        ));
+    });
+}
+
+#[test]
+fn forged_trust_root_rotation_keeps_worker_fail_closed_without_writing_disk() {
+    let v1 = root_with_key(1, 1);
+    let forged_v2 = root_with_key(2, 9);
+    // 只用攻击者密钥签发，缺少旧根 key(1) 签名。
+    let forged_doc = sign_trust_root(&forged_v2, &[signing_key(9)]).unwrap();
+    let roots_url = serve_files(BTreeMap::from([("/roots/v2.pmroot", forged_doc)]));
+
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(v1));
+
+    let center = Center::new();
+    center.with(|inner| {
+        inner.min_trust_root_version = Some(2);
+        inner.trust_root_base_url = Some(format!("{roots_url}/roots"));
+        inner.jobs.push_back(draft("theorem t : True := trivial"));
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        wait_until(
+            "two heartbeats against forged root",
+            Duration::from_secs(10),
+            || center.with(|inner| inner.heartbeats.len() >= 2),
+        );
+        center.with(|inner| {
+            assert!(
+                inner.claims.is_empty(),
+                "must refuse claims on forged rotation"
+            );
+            assert_eq!(inner.heartbeats[1].trust_root_version, Some(1));
+            assert_eq!(inner.heartbeats[1].sandbox_slots_free, 0);
+        });
+    });
+
+    assert_eq!(engine.trust_root_version(), Some(1));
+    assert!(!bench.trust_dir().join("v2.pmroot").exists());
+}
+
+// ---------------------------------------------------------------- P0-1 pids 串行重试
+
+type ExportRespond =
+    dyn Fn(usize, &ExportRequest<'_>) -> Result<ExportOutcome, SandboxError> + Send + Sync;
+
+struct RecordingExporter {
+    calls: Arc<Mutex<Vec<Vec<OsString>>>>,
+    respond: Box<ExportRespond>,
+}
+
+impl KproofExporter for RecordingExporter {
+    fn export(
+        &self,
+        request: &ExportRequest<'_>,
+        _: &dyn SandboxRunner,
+        _: &JobControl,
+    ) -> Result<ExportOutcome, SandboxError> {
+        let mut calls = self.calls.lock().unwrap();
+        let attempt = calls.len();
+        calls.push(request.lean_args.to_vec());
+        drop(calls);
+        (self.respond)(attempt, request)
+    }
+}
+
+fn has_flag(args: &[OsString], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
+}
+
+fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .and_then(|pair| pair[1].to_str())
+}
+
+#[test]
+fn draft_retries_serially_after_pids_limit_and_preserves_stdin() {
+    let bench = Bench::new();
+    let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempt_in = Arc::clone(&attempt);
+    let engine = bench.engine(
+        move |_, _| {
+            if attempt_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let mut r = report(Termination::Exited(1), "");
+                r.process_limit_hits = 3;
+                r
+            } else {
+                proved()
+            }
+        },
+        None,
+        None,
+    );
+    let mut job = draft("theorem t : True := trivial");
+    job.execution_spec.timeout_secs = 60;
+    assert!(matches!(run(&engine, &job), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(flag_value(&runs[0].args, "-j"), Some("2"));
+    assert!(!has_flag(&runs[0].args, "-DElab.async=false"));
+    assert_eq!(flag_value(&runs[1].args, "-j"), Some("1"));
+    assert!(has_flag(&runs[1].args, "-DElab.async=false"));
+    assert_eq!(runs[0].stdin, runs[1].stdin);
+    assert_eq!(runs[1].stdin, b"theorem t : True := trivial");
+}
+
+#[test]
+fn draft_retries_serially_on_eagain_stderr_even_without_cgroup_counter() {
+    let bench = Bench::new();
+    let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempt_in = Arc::clone(&attempt);
+    let engine = bench.engine(
+        move |_, _| {
+            if attempt_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let mut r = report(Termination::Signaled(6), "");
+                r.stderr.bytes =
+                    b"terminate called after throwing 'std::system_error': Resource temporarily unavailable\n"
+                        .to_vec();
+                r
+            } else {
+                proved()
+            }
+        },
+        None,
+        None,
+    );
+    let mut job = draft("theorem t : True := trivial");
+    job.execution_spec.timeout_secs = 60;
+    assert!(matches!(run(&engine, &job), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(flag_value(&runs[1].args, "-j"), Some("1"));
+    assert!(has_flag(&runs[1].args, "-DElab.async=false"));
+}
+
+#[test]
+fn formal_retries_serially_after_pids_limit_and_uploads_certificate() {
+    let bench = Bench::new();
+    let calls: Arc<Mutex<Vec<Vec<OsString>>>> = Arc::default();
+    let exporter = RecordingExporter {
+        calls: Arc::clone(&calls),
+        respond: Box::new(|attempt, request| {
+            assert_eq!(
+                fs::read_dir(request.workspace.scratch_dir())
+                    .unwrap()
+                    .count(),
+                0
+            );
+            if attempt == 0 {
+                let mut r = report(Termination::Exited(1), "");
+                r.process_limit_hits = 2;
+                Ok(ExportOutcome {
+                    compile: r,
+                    certificate: None,
+                })
+            } else {
+                let cert = request.workspace.scratch_dir().join("certificate.kproof");
+                let mut bytes = KPROOF_MAGIC.to_vec();
+                bytes.extend_from_slice(b"valid-cert-body");
+                fs::write(&cert, bytes).unwrap();
+                Ok(ExportOutcome {
+                    compile: proved(),
+                    certificate: Some(Certificate::Written(cert)),
+                })
+            }
+        }),
+    };
+    let engine = bench.engine(|_, _| unreachable!(), Some(Box::new(exporter)), None);
+    let mut job = formal("theorem t : True := trivial");
+    job.execution_spec.timeout_secs = 60;
+    assert!(matches!(run(&engine, &job), EdgeResult::KproofUploaded(_)));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(flag_value(&calls[0], "-j"), Some("2"));
+    assert!(!has_flag(&calls[0], "-DElab.async=false"));
+    assert_eq!(flag_value(&calls[1], "-j"), Some("1"));
+    assert!(has_flag(&calls[1], "-DElab.async=false"));
+}
+
+#[test]
+fn pids_retry_stops_after_one_retry_and_skips_non_pids_or_short_budget() {
+    // Persistent pids limit: exactly 2 attempts, then ResourceLimit.
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |_, _| {
+            let mut r = report(Termination::Exited(1), "");
+            r.process_limit_hits = 1;
+            r
+        },
+        None,
+        None,
+    );
+    let mut job = draft("theorem t : True := trivial");
+    job.execution_spec.timeout_secs = 60;
+    let (class, _) = fault(&run(&engine, &job));
+    assert_eq!(class, FailureClass::ResourceLimit);
+    assert_eq!(bench.runs().len(), 2);
+
+    // Proof rejection without pids hits: never retried.
+    let bench2 = Bench::new();
+    let engine2 = bench2.engine(
+        |_, _| report(Termination::Exited(1), &message("error", "type mismatch")),
+        None,
+        None,
+    );
+    assert!(matches!(run(&engine2, &job), EdgeResult::Failed(_)));
+    assert_eq!(bench2.runs().len(), 1);
+
+    // Remaining time below MIN_PID_RETRY_TIME: never retried, stays ResourceLimit.
+    let bench3 = Bench::new();
+    let engine3 = bench3.engine(
+        |_, _| {
+            let mut r = report(Termination::Exited(1), "");
+            r.process_limit_hits = 1;
+            r
+        },
+        None,
+        None,
+    );
+    let mut short_job = draft("theorem t : True := trivial");
+    short_job.execution_spec.timeout_secs = 2;
+    let (class, _) = fault(&run(&engine3, &short_job));
+    assert_eq!(class, FailureClass::ResourceLimit);
+    assert_eq!(bench3.runs().len(), 1);
+}
+
+#[test]
+fn dependency_build_retries_serially_after_pids_limit() {
+    let bench = Bench::new();
+    let olean_bytes = b"compiled-olean-payload";
+    let expected_hash = blake3::hash(olean_bytes).to_hex().to_string();
+    let dep_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dep_calls_in = Arc::clone(&dep_calls);
+    let engine = bench.engine(
+        move |spec, _| {
+            if spec.outputs.iter().any(|p| p == Path::new("module.olean")) {
+                if dep_calls_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let mut r = report(Termination::Exited(1), "");
+                    r.process_limit_hits = 1;
+                    return r;
+                }
+                fs::write(spec.scratch.join("module.olean"), olean_bytes).unwrap();
+                let mut r = report(Termination::Exited(0), "");
+                r.outputs = vec![PathBuf::from("module.olean")];
+                return r;
+            }
+            proved()
+        },
+        None,
+        None,
+    );
+    let mut job = draft("import Local.Dep\ntheorem t : True := trivial");
+    job.execution_spec.timeout_secs = 60;
+    job.dependency_plan
+        .compile_from_source_modules
+        .push(SourceModule {
+            module: "Local.Dep".into(),
+            source_zst_b64: pack_source(b"def x := 1"),
+            expected_public_olean_blake3: expected_hash,
+        });
+    assert!(matches!(run(&engine, &job), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(flag_value(&runs[0].args, "-j"), Some("2"));
+    assert_eq!(flag_value(&runs[1].args, "-j"), Some("1"));
+    // Dependency builds verify expected_public_olean_blake3, so serial retry must keep
+    // Elab.async=true to preserve bit-exact .olean output (EXP W11).
+    assert!(!has_flag(&runs[1].args, "-DElab.async=false"));
+    assert_eq!(flag_value(&runs[2].args, "-j"), Some("2"));
+}
+
+#[test]
+fn single_thread_target_disables_async_and_skips_redundant_serial_retry() {
+    let bench = Bench::new();
+    let toolchain = Toolchain::locate(TOOLCHAIN, &bench.dir.path().join("toolchain")).unwrap();
+    let sandbox = FakeSandbox {
+        respond: Box::new(|_, _| proved()),
+        runs: Arc::clone(&bench.runs),
+    };
+    let config = EngineConfig {
+        toolchains: BTreeMap::from([(TOOLCHAIN.to_owned(), toolchain)]),
+        store: LocalStore::open(bench.dir.path().join("cas"), GIB).unwrap(),
+        jobs_root: bench.jobs(),
+        fetcher: local_fetcher(),
+        trust: None,
+        trust_root_base_url: None,
+        threads: 1,
+        home: None,
+    };
+    let engine = LeanEngine::new(config, Box::new(sandbox)).unwrap();
+    let job = draft("theorem t : True := trivial");
+    assert!(matches!(run(&engine, &job), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(flag_value(&runs[0].args, "-j"), Some("1"));
+    assert!(has_flag(&runs[0].args, "-DElab.async=false"));
+
+    // When threads == 1 already, a pids hit must NOT waste a duplicate identical retry.
+    let bench2 = Bench::new();
+    let tc2 = Toolchain::locate(TOOLCHAIN, &bench2.dir.path().join("toolchain")).unwrap();
+    let sandbox2 = FakeSandbox {
+        respond: Box::new(|_, _| {
+            let mut r = report(Termination::Exited(1), "");
+            r.process_limit_hits = 1;
+            r
+        }),
+        runs: Arc::clone(&bench2.runs),
+    };
+    let cfg2 = EngineConfig {
+        toolchains: BTreeMap::from([(TOOLCHAIN.to_owned(), tc2)]),
+        store: LocalStore::open(bench2.dir.path().join("cas"), GIB).unwrap(),
+        jobs_root: bench2.jobs(),
+        fetcher: local_fetcher(),
+        trust: None,
+        trust_root_base_url: None,
+        threads: 1,
+        home: None,
+    };
+    let engine2 = LeanEngine::new(cfg2, Box::new(sandbox2)).unwrap();
+    let mut pids_job = draft("theorem t : True := trivial");
+    pids_job.execution_spec.timeout_secs = 60;
+    let (class, _) = fault(&run(&engine2, &pids_job));
+    assert_eq!(class, FailureClass::ResourceLimit);
+    assert_eq!(
+        bench2.runs().len(),
+        1,
+        "threads=1 must not repeat the exact same serial command"
+    );
+}
+
+#[test]
+fn canonical_header_enforces_zero_tolerance_and_pch_key_binds_all_d_options() {
+    // Pure single-line Classic imports pass.
+    assert_eq!(
+        extract_canonical_header(b"import Mathlib\ntheorem t : True := trivial\n"),
+        Some(CanonicalHeader {
+            kind: HeaderKind::Classic,
+            text: "import Mathlib\n".to_owned(),
+        })
+    );
+    assert_eq!(
+        extract_canonical_header(b"import Init\r\nimport Std\r\n\r\ntheorem t : True := trivial\r\n"),
+        Some(CanonicalHeader {
+            kind: HeaderKind::Classic,
+            text: "import Init\nimport Std\n".to_owned(),
+        })
+    );
+
+    // Pure Lean 4.36.0 `module` headers (including `public`, `meta`, `public meta`, same-line
+    // Draft T1 `module import`, CRLF, and `public meta def` in body) pass as HeaderKind::Module.
+    assert_eq!(
+        extract_canonical_header(b"module\npublic import Mathlib\ntheorem t : True := trivial\n"),
+        Some(CanonicalHeader {
+            kind: HeaderKind::Module,
+            text: "module\npublic import Mathlib\n".to_owned(),
+        })
+    );
+    assert_eq!(
+        extract_canonical_header(
+            b"module\r\npublic import Std\r\nmeta import Lean\r\npublic meta import Init\r\n\r\npublic meta def x := 1\r\n"
+        ),
+        Some(CanonicalHeader {
+            kind: HeaderKind::Module,
+            text: "module\npublic import Std\nmeta import Lean\npublic meta import Init\n".to_owned(),
+        })
+    );
+    assert_eq!(
+        extract_canonical_header(b"module import Lean\ntheorem t : True := trivial\n"),
+        Some(CanonicalHeader {
+            kind: HeaderKind::Module,
+            text: "module import Lean\n".to_owned(),
+        })
+    );
+
+    // Leading trivia, comments, BOM, multi-line imports, tab-separated modifiers, double spaces,
+    // invalid module modifiers, `import all`, and stray body imports MUST return None
+    // (preventing 11x-13.8x PeakWS / 4.4x-9.4x latency mismatch explosions).
+    for rejected in [
+        b"-- leading comment\nimport Mathlib\ntheorem t : True := trivial\n".as_slice(),
+        b"-- leading comment\nmodule\npublic import Mathlib\n".as_slice(),
+        b"\nimport Mathlib\ntheorem t : True := trivial\n".as_slice(),
+        b"  import Mathlib\ntheorem t : True := trivial\n".as_slice(),
+        "\u{feff}import Mathlib\ntheorem t : True := trivial\n".as_bytes(),
+        b"import Mathlib -- trailing comment\ntheorem t : True := trivial\n".as_slice(),
+        b"import\nMathlib\ntheorem t : True := trivial\n".as_slice(),
+        b"import Init\nimport\nMathlib\ntheorem t : True := trivial\n".as_slice(),
+        b"import Init\npublic\timport Mathlib\ntheorem t : True := trivial\n".as_slice(),
+        b"public\timport Mathlib\ntheorem t : True := trivial\n".as_slice(),
+        b"module -- trailing comment\npublic import Mathlib\n".as_slice(),
+        b"module\n\npublic import Mathlib\n".as_slice(),
+        b"module\n-- comment\npublic import Mathlib\n".as_slice(),
+        b"module\npublic  import Mathlib\n".as_slice(),
+        b"module\nimport all Lean\ntheorem t : True := trivial\n".as_slice(),
+        b"module\npublic import all Lean\ntheorem t : True := trivial\n".as_slice(),
+        b"module\nprivate import Lean\ntheorem t : True := trivial\n".as_slice(),
+        b"module\nmeta public import Lean\ntheorem t : True := trivial\n".as_slice(),
+        b"module\ntheorem no_imports : True := trivial\n".as_slice(),
+        b"module  import Lean\ntheorem t : True := trivial\n".as_slice(),
+        b"prelude\nimport Init.Core\n".as_slice(),
+        b"module\nprelude\npublic import Init.Core\n".as_slice(),
+        b"/- block -/\nimport Mathlib\n".as_slice(),
+        b"import Init\n\nimport Std\ntheorem t : True := trivial\n".as_slice(),
+        b"module\npublic import Init\n\npublic import Std\n".as_slice(),
+    ] {
+        assert_eq!(
+            extract_canonical_header(rejected),
+            None,
+            "must reject header: {:?}",
+            String::from_utf8_lossy(rejected)
+        );
+    }
+
+    // pch_cache_key must bind ALL -D options (order-independently) plus toolchain/pack/header.
+    let k1 = pch_cache_key(
+        "4.36.0",
+        "bao_a",
+        "import Mathlib\n",
+        &["-DautoImplicit=false", "-DmaxHeartbeats=200000"],
+    );
+    let k1_reordered = pch_cache_key(
+        "4.36.0",
+        "bao_a",
+        "import Mathlib\n",
+        &["-DmaxHeartbeats=200000", "-DautoImplicit=false"],
+    );
+    assert_eq!(k1, k1_reordered, "-D option order must canonicalize");
+
+    let k_hb = pch_cache_key(
+        "4.36.0",
+        "bao_a",
+        "import Mathlib\n",
+        &["-DautoImplicit=false", "-DmaxHeartbeats=400000"],
+    );
+    let k_async = pch_cache_key(
+        "4.36.0",
+        "bao_a",
+        "import Mathlib\n",
+        &[
+            "-DautoImplicit=false",
+            "-DmaxHeartbeats=200000",
+            "-DElab.async=false",
+        ],
+    );
+    let k_auto = pch_cache_key(
+        "4.36.0",
+        "bao_a",
+        "import Mathlib\n",
+        &["-DmaxHeartbeats=200000"],
+    );
+    let k_pack = pch_cache_key(
+        "4.36.0",
+        "bao_b",
+        "import Mathlib\n",
+        &["-DautoImplicit=false", "-DmaxHeartbeats=200000"],
+    );
+    assert_ne!(k1, k_hb, "maxHeartbeats must participate in PCH cache key");
+    assert_ne!(k1, k_async, "Elab.async must participate in PCH cache key");
+    assert_ne!(k1, k_auto, "autoImplicit must participate in PCH cache key");
+    assert_ne!(k1, k_pack, "base pack bao_root must participate in PCH cache key");
+
+    assert!(is_light_submission(b"import Mathlib\ntheorem t : True := trivial\n"));
+    let heavy = (0..6)
+        .map(|i| format!("theorem t{i} : True := trivial\n"))
+        .collect::<String>();
+    assert!(!is_light_submission(heavy.as_bytes()));
+}
+
+#[test]
+fn pch_cache_warms_header_only_reuses_snapshot_and_poisons_on_crash() {
+    use crate::pch_cache::{PchCache, PchCacheConfig, DEPS_OUTPUT_NAME, SNAP_OUTPUT_NAME};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bench = Bench::new();
+    let pch_loads = Arc::new(AtomicUsize::new(0));
+    let pch_loads_cb = Arc::clone(&pch_loads);
+
+    let mut engine = bench.engine(
+        move |spec, _| {
+            if spec
+                .args
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--incr-header-save="))
+            {
+                // Invariant #4: header-only build must NEVER receive user proof body.
+                assert_eq!(spec.stdin, b"import Lean\n");
+                fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"FAKE_OLEAN_V3_SNAP").unwrap();
+                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/toolchain/Lean.olean\n").unwrap();
+                let mut r = report(Termination::Exited(0), "");
+                r.outputs = vec![
+                    PathBuf::from(SNAP_OUTPUT_NAME),
+                    PathBuf::from(DEPS_OUTPUT_NAME),
+                ];
+                return r;
+            }
+            if spec
+                .args
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--incr-load="))
+            {
+                assert_eq!(
+                    spec.env.get(&OsString::from("LEAN_IMPORT_WORKERS")),
+                    Some(&OsString::from("4"))
+                );
+                let n = pch_loads_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    // Job 3: normal proof rejection must NOT poison healthy snapshot.
+                    return report(
+                        Termination::Exited(1),
+                        &message("error", "type mismatch in user proof"),
+                    );
+                }
+                if n == 2 {
+                    // Job 4: simulated corrupt-snap SIGSEGV (0xC0000005 / Signal 11) must poison
+                    // and trigger one automatic cold retry.
+                    return report(Termination::Signaled(11), "");
+                }
+            }
+            proved()
+        },
+        None,
+        None,
+    );
+    let cache = PchCache::open(PchCacheConfig::new(bench.dir.path().join("pch"))).unwrap();
+    engine.enable_pch_cache(cache);
+
+    // Job 1 (1st hit < min_hits=2): cold run only.
+    let job1 = draft("import Lean\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &job1), EdgeResult::DraftPassed(_)));
+    assert_eq!(bench.runs().len(), 1);
+    assert!(!bench.runs()[0]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-")));
+
+    // Job 2 (2nd hit): warms header-only snapshot, then immediately executes with --incr-load.
+    let job2 = draft("import Lean\ntheorem t : 1 + 1 = 2 := rfl\n");
+    assert!(matches!(run(&engine, &job2), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[1]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-header-save=")));
+    assert!(runs[2]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+
+    // Job 3 (user proof error): uses --incr-load, returns Failed, does NOT poison cache.
+    let job3 = draft("import Lean\ntheorem t : 1 = 2 := rfl\n");
+    assert!(matches!(run(&engine, &job3), EdgeResult::Failed(_)));
+    assert_eq!(bench.runs().len(), 4);
+
+    // Job 4 (SIGSEGV on --incr-load): poisons snapshot and automatically retries cold -> passes!
+    let job4 = draft("import Lean\ntheorem t : 2 + 2 = 4 := rfl\n");
+    assert!(matches!(run(&engine, &job4), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 6);
+    assert!(runs[4]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+    assert!(
+        !runs[5]
+            .args
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("--incr-")),
+        "cold retry after SIGSEGV must not pass --incr-load"
+    );
+
+    // Job 5 (leading comment): zero-tolerance gate skips PCH completely.
+    let commented = draft("-- leading comment\nimport Lean\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &commented), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 7);
+    assert!(!runs[6]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-")));
+}
+
+#[test]
+fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
+    use crate::pch_cache::{PchCache, PchCacheConfig, DEPS_OUTPUT_NAME, SNAP_OUTPUT_NAME};
+
+    struct CapturingExporter(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl KproofExporter for CapturingExporter {
+        fn export(
+            &self,
+            request: &ExportRequest<'_>,
+            _: &dyn SandboxRunner,
+            _: &JobControl,
+        ) -> Result<ExportOutcome, SandboxError> {
+            self.0.lock().unwrap().push(request.source.to_vec());
+            let path = request.workspace.scratch_dir().join("cert.kproof");
+            let mut body = KPROOF_MAGIC.to_vec();
+            body.extend_from_slice(b"ok");
+            fs::write(&path, body).unwrap();
+            Ok(ExportOutcome {
+                compile: proved(),
+                certificate: Some(Certificate::Written(path)),
+            })
+        }
+    }
+
+    let bench = Bench::new();
+    let exported_sources = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let exporter = Box::new(CapturingExporter(Arc::clone(&exported_sources)));
+
+    let mut engine = bench.engine(
+        move |spec, _| {
+            if spec
+                .args
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--incr-header-save="))
+            {
+                fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"MOD_SNAP").unwrap();
+                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/tc/Lean.olean\n").unwrap();
+                let mut r = report(Termination::Exited(0), "");
+                r.outputs = vec![
+                    PathBuf::from(SNAP_OUTPUT_NAME),
+                    PathBuf::from(DEPS_OUTPUT_NAME),
+                ];
+                return r;
+            }
+            // Simulate a non-module upstream failure on `import Std.LegacyTest` to verify
+            // automatic Classic fallback with zero false rejections.
+            if spec.stdin.starts_with(b"module import Std.LegacyTest\n") {
+                return report(
+                    Termination::Exited(1),
+                    &message(
+                        "error",
+                        "cannot import non-`module` Std.LegacyTest from `module`",
+                    ),
+                );
+            }
+            proved()
+        },
+        Some(exporter),
+        None,
+    );
+
+    let mut cfg = PchCacheConfig::new(bench.dir.path().join("pch"));
+    cfg.min_hits_to_build = 1;
+    engine.enable_pch_cache(PchCache::open(cfg).unwrap());
+    engine.enable_draft_auto_module(true);
+
+    // 1. Draft (`lean4:l1-draft`) on Lean stdlib receives same-line `"module "` T1 prefix
+    //    (zero line shift!) and immediately builds + hits a `Module` PCH snapshot.
+    let d1 = draft("import Lean\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &d1), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].stdin, b"module import Lean\n");
+    assert_eq!(runs[1].stdin, b"module import Lean\ntheorem t : True := trivial\n");
+    assert!(runs[1]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+
+    // 2. Formal (`lean4:l1`) with identical source MUST NEVER receive `"module "` T1!
+    let f1 = formal("import Lean\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &f1), EdgeResult::KproofUploaded(_)));
+    let captured = exported_sources.lock().unwrap();
+    assert_eq!(
+        captured.last().unwrap().as_slice(),
+        b"import Lean\ntheorem t : True := trivial\n",
+        "lean4:l1 formal jobs MUST NEVER receive Draft T1 module injection"
+    );
+
+    // 3. Native `module\npublic import Lean\n` builds and reuses its own isolated Module PCH.
+    let m1 = draft("module\npublic import Lean\npublic section\ntheorem t : True := trivial\nend\n");
+    assert!(matches!(run(&engine, &m1), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs[2].stdin, b"import Lean\n");
+    assert_eq!(runs[3].stdin, b"module\npublic import Lean\n");
+    assert!(runs[4]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+
+    // 4. Draft importing non-module CLI driver (`Leanc`) or non-stdlib (`Mathlib` with empty
+    //    `prepared.files`, guarding against vacuous truth with BaseViewCache) skips T1 completely.
+    for untouched in [
+        "import Leanc\ntheorem t : True := trivial\n",
+        "import Mathlib\ntheorem t : True := trivial\n",
+    ] {
+        let j = draft(untouched);
+        assert!(matches!(run(&engine, &j), EdgeResult::DraftPassed(_)));
+        assert_eq!(bench.runs().last().unwrap().stdin, untouched.as_bytes());
+    }
+
+    // 5. Draft hitting unexpected `cannot import non-module` auto-falls back to Classic source.
+    let fallback_draft = draft("import Std.LegacyTest\ntheorem t : True := trivial\n");
+    assert!(matches!(
+        run(&engine, &fallback_draft),
+        EdgeResult::DraftPassed(_)
+    ));
+    assert_eq!(
+        bench.runs().last().unwrap().stdin,
+        b"import Std.LegacyTest\ntheorem t : True := trivial\n"
+    );
+
+    // 6. `all_dependencies_are_module` rejects empty slice (zero vacuous truth!) and enforces D7
+    //    `.olean` <-> `.olean.private` pairing.
+    let store = LocalStore::open(bench.dir.path().join("cas-mod-check"), GIB).unwrap();
+    let f_ol_plain = store.put_bytes(blake3::hash(b"ol-plain"), b"ol-plain").unwrap();
+    let f_ol_mod = store.put_bytes(blake3::hash(b"ol-mod"), b"ol-mod").unwrap();
+    let f_pr_mod = store.put_bytes(blake3::hash(b"pr-mod"), b"pr-mod").unwrap();
+    assert!(!all_dependencies_are_module(&[]));
+    assert!(!all_dependencies_are_module(&[ResolvedFile {
+        kind: FileKind::Olean,
+        target: "Mathlib/Basic.olean".into(),
+        file: f_ol_plain,
+    }]));
+    assert!(all_dependencies_are_module(&[
+        ResolvedFile {
+            kind: FileKind::Olean,
+            target: "Mathlib/Basic.olean".into(),
+            file: f_ol_mod,
+        },
+        ResolvedFile {
+            kind: FileKind::OleanPrivate,
+            target: "Mathlib/Basic.olean.private".into(),
+            file: f_pr_mod,
+        },
+    ]));
+}
+
+#[test]
+fn draft_t1_binary_ismodule_probe_four_quadrants_and_unexposed_fallback() {
+    let make_olean_v2 = |is_module: bool| -> Vec<u8> {
+        let mut buf = vec![0u8; 160];
+        buf[0..5].copy_from_slice(b"olean");
+        buf[5] = 2;
+        let base_addr: u64 = 0x20_0000;
+        let root_off: u64 = 96;
+        buf[80..88].copy_from_slice(&base_addr.to_le_bytes());
+        buf[88..96].copy_from_slice(&(base_addr + root_off).to_le_bytes());
+        buf[100..102].copy_from_slice(&56u16.to_le_bytes());
+        buf[102] = 5;
+        buf[144] = u8::from(is_module);
+        buf
+    };
+
+    let bench = Bench::new();
+    let tc_lib = bench.dir.path().join("toolchain/lib/lean");
+    fs::create_dir_all(&tc_lib).unwrap();
+    // Q1: Classic external `.olean` (isModule = 0x00).
+    fs::write(tc_lib.join("ClassicExt.olean"), make_olean_v2(false)).unwrap();
+    // Q2: 1-part stripped `module` external `.olean` (isModule = 0x01, NO `.olean.private`!).
+    fs::write(tc_lib.join("ModMathlib.olean"), make_olean_v2(true)).unwrap();
+    // Q3: Truncated/malformed `.olean` (must fail closed without panic).
+    fs::write(tc_lib.join("CorruptExt.olean"), &make_olean_v2(true)[..40]).unwrap();
+    // Q4: 1-part `module` `.olean` whose upstream `def` lacks `@[expose]`.
+    fs::write(tc_lib.join("UnexposedMod.olean"), make_olean_v2(true)).unwrap();
+
+    let mut engine = bench.engine(
+        move |spec, _| {
+            if spec.stdin.starts_with(b"module import UnexposedMod\n") {
+                return report(
+                    Termination::Exited(1),
+                    &message(
+                        "error",
+                        "Invalid `⟨...⟩` notation: The expected type `ChunkOK 2` is not an inductive type",
+                    ),
+                );
+            }
+            proved()
+        },
+        None,
+        None,
+    );
+    engine.enable_draft_auto_module(true);
+
+    // Quadrant 1: Classic `.olean` -> 105B probe returns false -> T1 skipped.
+    let q1 = draft("import ClassicExt\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &q1), EdgeResult::DraftPassed(_)));
+    assert_eq!(
+        bench.runs().last().unwrap().stdin,
+        b"import ClassicExt\ntheorem t : True := trivial\n"
+    );
+
+    // Quadrant 2: 1-part stripped `module` `.olean` (NO `.olean.private`!) -> 105B probe returns
+    // true -> T1 automatically enabled with 7-byte `"module "`!
+    let q2 = draft("import ModMathlib\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &q2), EdgeResult::DraftPassed(_)));
+    assert_eq!(
+        bench.runs().last().unwrap().stdin,
+        b"module import ModMathlib\ntheorem t : True := trivial\n"
+    );
+
+    // Quadrant 3: Corrupt/truncated `.olean` -> fail-closed -> T1 skipped cleanly.
+    let q3 = draft("import CorruptExt\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &q3), EdgeResult::DraftPassed(_)));
+    assert_eq!(
+        bench.runs().last().unwrap().stdin,
+        b"import CorruptExt\ntheorem t : True := trivial\n"
+    );
+
+    // Quadrant 4: Missing `@[expose]` upstream error under T1 -> automatic Classic fallback passes!
+    let q4 = draft("import UnexposedMod\ntheorem t : True := trivial\n");
+    assert!(matches!(run(&engine, &q4), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(
+        runs[runs.len() - 2].stdin,
+        b"module import UnexposedMod\ntheorem t : True := trivial\n"
+    );
+    assert_eq!(
+        runs[runs.len() - 1].stdin,
+        b"import UnexposedMod\ntheorem t : True := trivial\n"
+    );
+}
+
+#[test]
+fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
+    use crate::pch_cache::{PchCache, PchCacheConfig, DEPS_OUTPUT_NAME, SNAP_OUTPUT_NAME};
+
+    let make_olean_v2 = |is_module: bool| -> Vec<u8> {
+        let mut buf = vec![0u8; 160];
+        buf[0..5].copy_from_slice(b"olean");
+        buf[5] = 2;
+        let base_addr: u64 = 0x20_0000;
+        let root_off: u64 = 96;
+        buf[80..88].copy_from_slice(&base_addr.to_le_bytes());
+        buf[88..96].copy_from_slice(&(base_addr + root_off).to_le_bytes());
+        buf[100..102].copy_from_slice(&56u16.to_le_bytes());
+        buf[102] = 5;
+        buf[144] = u8::from(is_module);
+        buf
+    };
+
+    let mod_olean = make_olean_v2(true);
+    let classic_olean = make_olean_v2(false);
+    let pack = publish(make_pack(
+        &[("Goldbach.Base", &mod_olean), ("Legacy.Base", &classic_olean)],
+        1,
+    ));
+
+    let bench = Bench::new();
+    let mut engine = bench.engine(
+        move |spec, _| {
+            if spec
+                .args
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--incr-header-save="))
+            {
+                fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"BASE_VIEW_SNAP").unwrap();
+                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/base/Goldbach/Base.olean\n")
+                    .unwrap();
+                let mut r = report(Termination::Exited(0), "");
+                r.outputs = vec![
+                    PathBuf::from(SNAP_OUTPUT_NAME),
+                    PathBuf::from(DEPS_OUTPUT_NAME),
+                ];
+                return r;
+            }
+            proved()
+        },
+        None,
+        Some(test_trust()),
+    );
+    let mut cfg = PchCacheConfig::new(bench.dir.path().join("pch"));
+    cfg.min_hits_to_build = 1;
+    engine.enable_pch_cache(PchCache::open(cfg).unwrap());
+    engine.enable_draft_auto_module(true);
+
+    let with_base = |src: &str| {
+        let mut j = draft(src);
+        j.dependency_plan.base_packs = vec![pack.clone()];
+        j
+    };
+
+    // 1. Draft importing 1-part stripped `module` `.olean` from `#9 CachedBaseView`:
+    //    105B probe resolves `base_lib/Goldbach/Base.olean` -> 0x01 -> injects 7B `"module "` ->
+    //    `StableLibScope::with_base_view` warms & loads a Module PCH bound to `CachedBaseView`!
+    let j1 = with_base("import Goldbach.Base\ntheorem t1 : True := trivial\n");
+    assert!(matches!(run(&engine, &j1), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].stdin, b"module import Goldbach.Base\n");
+    assert!(runs[0]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-header-save=")));
+    assert_eq!(
+        runs[1].stdin,
+        b"module import Goldbach.Base\ntheorem t1 : True := trivial\n"
+    );
+    assert!(runs[1]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+    assert!(
+        runs[1]
+            .read_only
+            .iter()
+            .any(|p| p.to_string_lossy().contains("base-")),
+        "CachedBaseView lib_dir must be mounted read-only alongside PCH snapshot"
+    );
+
+    // 2. Second Draft against the same `CachedBaseView` directly hits the warm Module PCH (1 run!).
+    let j2 = with_base("import Goldbach.Base\ntheorem t2 : 1 + 1 = 2 := rfl\n");
+    assert!(matches!(run(&engine, &j2), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 3, "second job must hit warm Module PCH in 1 run");
+    assert!(runs[2]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+
+    // 3. Draft importing Classic `.olean` from the same `CachedBaseView`:
+    //    105B probe reads `0x00` -> skips T1 -> warms & hits an isolated Classic PCH!
+    let j3 = with_base("import Legacy.Base\ntheorem t3 : True := trivial\n");
+    assert!(matches!(run(&engine, &j3), EdgeResult::DraftPassed(_)));
+    let runs = bench.runs();
+    assert_eq!(runs.len(), 5);
+    assert_eq!(runs[3].stdin, b"import Legacy.Base\n");
+    assert_eq!(
+        runs[4].stdin,
+        b"import Legacy.Base\ntheorem t3 : True := trivial\n"
+    );
+    assert!(runs[4]
+        .args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--incr-load=")));
+
+    // 4. Draft importing BOTH `Goldbach.Base` (`0x01`) and `Legacy.Base` (`0x00`):
+    //    105B probe returns HasClassicOrInvalid -> fail-closed skips T1!
+    let j4 = with_base("import Goldbach.Base\nimport Legacy.Base\ntheorem t4 : True := trivial\n");
+    assert!(matches!(run(&engine, &j4), EdgeResult::DraftPassed(_)));
+    assert_eq!(
+        bench.runs().last().unwrap().stdin,
+        b"import Goldbach.Base\nimport Legacy.Base\ntheorem t4 : True := trivial\n"
+    );
 }

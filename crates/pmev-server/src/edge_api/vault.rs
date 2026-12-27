@@ -7,8 +7,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Those no job needs any more. Results that wait for the center keep theirs longer.
-const KEEP: Duration = Duration::from_secs(48 * 60 * 60);
+/// Grace period for certificates no job needs any more. Pending central reviews and
+/// open quorums are always protected by `wanted` in [`Vault::sweep`]. Keeping 30 minutes
+/// preserves an operational debugging window while [`MAX_VAULT_BYTES`] enforces a strict
+/// LRU upper bound so high-throughput bursts can never exhaust a 6 GiB tmpfs.
+const KEEP: Duration = Duration::from_secs(30 * 60);
+/// Hard LRU upper bound for the vault directory (512 MiB). Unwanted files beyond this
+/// cap are evicted oldest-mtime-first even within `KEEP`, except files younger than
+/// [`MIN_INFLIGHT_GRACE`] (which may have been persisted by `keep()` before `store.submit()`
+/// committed their `pending_verifications` reference); `wanted` files are never evicted.
+const MAX_VAULT_BYTES: u64 = 512 << 20;
+/// Minimum age before an unwanted file becomes eligible for LRU-cap eviction. Protects
+/// in-flight `vault.keep()` -> `store.submit()` uploads even if `wanted >= MAX_VAULT_BYTES`.
+const MIN_INFLIGHT_GRACE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct Vault {
@@ -33,6 +44,11 @@ impl Vault {
             if !path.is_file() {
                 return Err(failed.error);
             }
+            // Refresh mtime so a concurrent sweep cannot evict a re-submitted duplicate
+            // before SQLite commits the new `pending_verifications` reference.
+            if let Ok(existing) = OpenOptions::new().write(true).open(&path) {
+                let _ = existing.set_modified(SystemTime::now());
+            }
         }
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
@@ -46,19 +62,57 @@ impl Vault {
         open_regular(&path)
     }
 
-    /// Delete old attachments that no job in `wanted` needs.
+    /// Delete old attachments that no job in `wanted` needs, then enforce [`MAX_VAULT_BYTES`]
+    /// via oldest-mtime-first LRU over remaining unwanted files.
     pub(super) fn sweep(&self, wanted: &HashSet<String>, now: SystemTime) -> io::Result<usize> {
+        self.sweep_with_cap(wanted, now, MAX_VAULT_BYTES)
+    }
+
+    fn sweep_with_cap(
+        &self,
+        wanted: &HashSet<String>,
+        now: SystemTime,
+        max_bytes: u64,
+    ) -> io::Result<usize> {
         let mut removed = 0;
+        let mut total_bytes: u64 = 0;
+        let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|n| self.path(n).is_some()) else {
                 continue;
             };
-            let age = now.duration_since(entry.metadata()?.modified()?);
-            if !wanted.contains(name) && age.is_ok_and(|age| age > KEEP) {
+            let meta = entry.metadata()?;
+            let len = meta.len();
+            let modified = meta.modified()?;
+            if wanted.contains(name) {
+                total_bytes = total_bytes.saturating_add(len);
+                continue;
+            }
+            let age = now.duration_since(modified);
+            if age.is_ok_and(|age| age > KEEP) {
                 fs::remove_file(entry.path())?;
                 removed += 1;
+            } else {
+                total_bytes = total_bytes.saturating_add(len);
+                // Protect fresh uploads in the `vault.keep()` -> `store.submit()` window
+                // (and any future-dated clock skew) even when `wanted >= max_bytes`.
+                if age.is_ok_and(|age| age >= MIN_INFLIGHT_GRACE) {
+                    candidates.push((modified, len, entry.path()));
+                }
+            }
+        }
+        if total_bytes > max_bytes {
+            candidates.sort_unstable_by_key(|(modified, _, _)| *modified);
+            for (_, len, path) in candidates {
+                if total_bytes <= max_bytes {
+                    break;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(len);
+                    removed += 1;
+                }
             }
         }
         Ok(removed)
@@ -104,5 +158,73 @@ mod tests {
         assert!(vault.read(&old).is_err() && vault.read(&wanted).is_ok());
         assert!(dir.path().join("other").exists());
         assert!(vault.read("../other").is_err());
+    }
+
+    #[test]
+    fn sweeping_enforces_lru_cap_for_unwanted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().to_owned()).unwrap();
+        let (a, b, c) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
+        let now = SystemTime::now();
+        for (idx, name) in [a.as_str(), b.as_str(), c.as_str()].iter().enumerate() {
+            let p = dir.path().join(name);
+            fs::write(&p, vec![0u8; 1024]).unwrap();
+            let f = OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(300 - idx as u64 * 60))
+                .unwrap();
+        }
+        // `a` is oldest (300s), `b` middle (240s), `c` newest (180s), all within KEEP=30m.
+        // Cap 2048 B with `c` wanted: must evict oldest unwanted `a` only.
+        let wanted = HashSet::from([c.clone()]);
+        assert_eq!(vault.sweep_with_cap(&wanted, now, 2048).unwrap(), 1);
+        assert!(vault.read(&a).is_err());
+        assert!(vault.read(&b).is_ok());
+        assert!(vault.read(&c).is_ok());
+    }
+
+    #[test]
+    fn sweeping_spares_inflight_upload_even_when_wanted_exceeds_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().to_owned()).unwrap();
+        let (wanted_big, inflight_fresh, old_settled) =
+            ("4".repeat(64), "5".repeat(64), "6".repeat(64));
+        let now = SystemTime::now();
+
+        let p_wanted = dir.path().join(&wanted_big);
+        fs::write(&p_wanted, vec![0u8; 2048]).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&p_wanted)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(600))
+            .unwrap();
+
+        // Persisted 5ms ago, not yet committed into SQLite `wanted` set.
+        let p_inflight = dir.path().join(&inflight_fresh);
+        fs::write(&p_inflight, vec![0u8; 1024]).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&p_inflight)
+            .unwrap()
+            .set_modified(now - Duration::from_millis(5))
+            .unwrap();
+
+        // Settled 5 minutes ago (>= MIN_INFLIGHT_GRACE, < KEEP): eligible for LRU cap eviction.
+        let p_old = dir.path().join(&old_settled);
+        fs::write(&p_old, vec![0u8; 1024]).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&p_old)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(300))
+            .unwrap();
+
+        let wanted = HashSet::from([wanted_big.clone()]);
+        // Cap is 1024 B while `wanted_big` alone is 2048 B: must evict `old_settled`,
+        // must NEVER evict `wanted_big` or the 5ms-old `inflight_fresh` upload.
+        assert_eq!(vault.sweep_with_cap(&wanted, now, 1024).unwrap(), 1);
+        assert!(vault.read(&old_settled).is_err());
+        assert!(vault.read(&wanted_big).is_ok());
+        assert!(vault.read(&inflight_fresh).is_ok());
     }
 }

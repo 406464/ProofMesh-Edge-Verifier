@@ -12,7 +12,7 @@
 //!
 //! # Calls by role
 //!
-//! - Host side: [`Store::enqueue`], [`Store::job_status`], [`Store::lane_stats`].
+//! - Host side: [`Store::enqueue`], [`Store::job_status`], [`Store::host_stats`], [`Store::lane_stats`].
 //! - Workers: [`Store::register_worker`], [`Store::touch_worker`],
 //!   [`Store::active_leases`], [`Store::candidates`], [`Store::claim`],
 //!   [`Store::leased_payload`], [`Store::decline`], [`Store::give_back`], [`Store::start`], [`Store::renew`],
@@ -32,7 +32,13 @@
 //!   [`Store::open_quorum`], [`Store::update_quorum`], [`Store::quorum`],
 //!   [`Store::open_quorums`].
 //! - DAGs: [`Store::enqueue_dag`], [`Store::dag_source`], [`Store::dag`],
-//!   [`Store::save_dag`], [`Store::open_dags`], then [`Store::settle_dag`] and `complete`.
+//!   [`Store::save_dag`], [`Store::open_dags`], [`Store::conclude_dag_module`], then
+//!   [`Store::settle_dag`] with `complete` (failures/faults) or
+//!   [`Store::complete_dag_passed`] (full-closure verified pass).
+//! - Strategy-B module index (D38): [`verify_against_manifest_hashes`],
+//!   [`Store::put_modules`], [`Store::import_verified_modules`], [`Store::module`],
+//!   [`Store::modules_named`], [`Store::modules_for_names`],
+//!   [`Store::list_environment_modules`], [`Store::delete_environment_modules`].
 //! - Canaries: [`Store::insert_canary`], [`Store::ready_canaries`],
 //!   [`Store::outstanding_canary`], [`Store::assign_canary`], [`Store::member_saw_work`],
 //!   [`Store::reported_canaries`], [`Store::settle_canary`], [`Store::conclude_canary`],
@@ -62,13 +68,18 @@ pub use error::{Result, StoreError};
 pub use job_repo::{
     CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate, JobEscalation,
     JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup, LeaseRecord, LeaseState,
-    MemberFaults, NewJob, PendingVerification, Postponed, QueueCounts, ReapSummary,
-    ResourceDecision, Submission, SubmitOutcome, SubmitReply, Verdict, VerificationMode,
-    WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT,
+    MemberFaultStatus, MemberFaults, NewJob, PendingVerification, Postponed, QueueCounts,
+    ReapSummary, ResourceDecision, Submission, SubmitOutcome, SubmitReply, Verdict,
+    VerificationMode, WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT, PRIORITY_BACKGROUND,
+    PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL, PRIORITY_TIMEOUT_RETRY,
+    PRIORITY_TRUSTED_CONFIRM,
 };
-pub use module_repo::ModuleArtifact;
+pub use module_repo::{
+    verify_against_manifest_hashes, ManifestModuleDigests, ModuleArtifact, ModuleIndexEntry,
+};
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
 pub use worker_repo::{
-    QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord, WorkerTrust,
+    HostStats, HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord,
+    WorkerTrust,
 };

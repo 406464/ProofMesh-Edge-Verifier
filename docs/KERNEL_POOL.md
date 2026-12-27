@@ -1,10 +1,10 @@
-# 双内核终审：实现、证据与复现
+# 中心内核终审：实现、证据与复现
 
-代码在 `crates/pmev-arbiter/src/`：`kernel_pool.rs`（固定版 sieve 的常驻进程池与单次模式）、`official_replay.rs`（官方 Lean 4.36.0 内核重放池）、`final_review.rs`（终审编排与签发）。规则见 `docs/DECISIONS.md` 的 D15 至 D18、D22、D25、D27、D29、D33、D34、D40。
+代码在 `crates/pmev-arbiter/src/`：`kernel_pool.rs`（可选第二独立内核如固定版 sieve 的常驻进程池与单次模式）、`official_replay.rs`（必选的官方 Lean 4.36.0 内核重放池）、`final_review.rs`（终审编排与签发）。规则见 `docs/DECISIONS.md` 的 D15 至 D18、D22、D25、D27、D29、D33、D34、D40、D46。
 
 ## 签发条件
 
-`passed` 只能由 `FinalReviewer::review` 产生，要求守卫、题面锁、sieve、官方重放四项都确认同一份字节。接受凭据的类型字段私有，构造函数只对测试开放，没有跳过某一步的配置项。
+`passed` 只能由 `FinalReviewer::review` 产生，强制要求守卫、中心题面编译与题面锁、官方 Lean 4.36.0 重放三者确认同一份字节；当配置了独立第二内核（如 `sieve`）时，还要求其与官方重放同时接受同一份字节（D46）。接受凭据的类型字段私有，构造函数只对测试开放，没有跳过守卫、题面锁或官方重放的配置项。
 
 | 情形 | 依据 `Basis` | 类别 | 成立的判断函数 |
 |---|---|---|---|

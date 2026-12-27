@@ -14,23 +14,28 @@ mod chunks;
 pub(crate) mod dispatch;
 mod handle;
 mod limits;
+pub mod p2p_directory;
 mod packs;
 pub(crate) mod settle;
+pub mod strategy_b;
 mod upload;
 mod vault;
 
 pub use assign::EdgeEnvironment;
-pub use canary::Checkers;
+pub use canary::{CanaryDesk, Checkers};
+pub use p2p_directory::P2pDirectory;
 pub use packs::PackIndex;
+pub use strategy_b::{ModuleIndexCatalog, StrategyBIndexDoc};
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
 
-use crate::config::{ConfigError, ConnectionLimits, Env, LaneConfig};
+use crate::config::{validate_artifact_base_url, ConfigError, ConnectionLimits, Env, LaneConfig};
 use crate::http_util::{read_body, stopped, ApiError, BlockingGate};
+use crate::internal_api::StatusWaiters;
 use crate::metrics::{FormalLimit, Metrics};
 use crate::now_ms;
 use crate::scheduling::{fault_rate_exceeded, Advice, Scheduler, FAULT_WINDOW_MS};
-use assign::{assemble, memory_cap_mb, Refusal, MIN_MEMORY_CAP_MB};
+use assign::{build_assignment_with_dependencies, memory_cap_mb, Refusal, MIN_MEMORY_CAP_MB};
 use auth::{AccessToken, AuthError, HostAuth, Identity};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -39,15 +44,15 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use canary::CanaryDesk;
 use chunks::{Chunks, Sender};
 use dispatch::{Demand, Dispatcher, Offer};
 use handle::Handles;
 use hyper::body::Body as _;
-use limits::{client_address, source_key, RateLimiter};
+use limits::{client_address, p2p_source_ip, source_key, RateLimiter};
 use pmev_arbiter::guard_v2::{guard, GuardInput};
 use pmev_arbiter::receipt_signer::SignerError;
-use pmev_cas::packfile::TrustStore;
+use pmev_cas::fetch_policy::ArtifactFetchPolicy;
+use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
     ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
@@ -93,6 +98,54 @@ const EDGE_ATTEMPT: u32 = 1;
 /// until the oldest one is over.
 const MAX_INVALID_CERTIFICATES: u32 = 3;
 const INVALID_CERTIFICATE_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// Anti-forged-certificate-flood cap: baseline limit of unverified `.kproof` certificates
+/// simultaneously awaiting central review per untrusted member. Trusted central machines
+/// are never capped.
+const BASE_MAX_PENDING_CERTS: u32 = 4;
+/// Adaptive ceiling for proven clean multi-slot donor members (e.g., 32–44 core community
+/// servers). Prevents Little's Law (`L = lambda * W`) throttling while keeping brand-new,
+/// small, suspect, or cooldown members pinned at `BASE_MAX_PENDING_CERTS`.
+const ADAPTIVE_MAX_PENDING_CERTS: u32 = 16;
+/// 24-hour cleanliness and verified-work window for adaptive donor cap expansion.
+const ADAPTIVE_DONOR_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// Minimum centrally-verified accepted formal certificates in the last 24h required
+/// before an untrusted member may expand past `BASE_MAX_PENDING_CERTS` (blocks Sybils).
+const ADAPTIVE_MIN_VERIFIED_ACCEPTED: u32 = 10;
+/// Minimum reported worker concurrency slots before adaptive expansion engages.
+const ADAPTIVE_MIN_SLOTS: u32 = 4;
+
+/// Dynamic in-flight unverified certificate cap for an untrusted member.
+///
+/// Defaults to [`BASE_MAX_PENDING_CERTS`] (4) for all members. Expands up to
+/// `(slots * 2).clamp(4, 16)` ONLY when ALL four anti-Sybil conditions hold:
+///   1. Zero rejected certificates in the last 24h (`invalid_24h == 0`, instant
+///      first-offense circuit-breaker drops back to 4 on the very first forged cert);
+///   2. At least 10 centrally-verified accepted formal certificates in the last 24h
+///      (`has_min_verified_24h == true`, blocks brand-new Sybil accounts);
+///   3. Member is NOT in slow-lane or cooldown (`!in_slow_or_cooldown`);
+///   4. Reported concurrency slots >= 4 (`slots >= 4`).
+fn pending_certificates_cap(
+    slots: u32,
+    invalid_24h: u32,
+    has_min_verified_24h: bool,
+    in_slow_or_cooldown: bool,
+) -> u32 {
+    if invalid_24h == 0
+        && has_min_verified_24h
+        && !in_slow_or_cooldown
+        && slots >= ADAPTIVE_MIN_SLOTS
+    {
+        slots
+            .saturating_mul(2)
+            .clamp(BASE_MAX_PENDING_CERTS, ADAPTIVE_MAX_PENDING_CERTS)
+    } else {
+        BASE_MAX_PENDING_CERTS
+    }
+}
+/// R1 Byzantine pending-timeout blackhole cap: an untrusted member with this many
+/// wall-clock-elapsed formal `timeout` reports still awaiting trusted center adjudication
+/// pauses formal claims until the center confirms or disproves at least one.
+const MAX_UNCONFIRMED_TIMEOUTS: u32 = 3;
 /// Leases one node may hold at once.
 const MAX_ACTIVE_LEASES: u16 = 16;
 /// A role checked this recently is good enough to hand out a job.
@@ -105,12 +158,20 @@ const MAX_UPLOADS: usize = 16;
 /// A member with many nodes must not take all of them.
 const MAX_MEMBER_UPLOADS: usize = 4;
 /// Announced sizes of all unfinished uploads in chunks together.
-const CHUNKED_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Bounded to 1.5 GiB (6 concurrent max-size 256 MiB formal proofs or 400+ typical proofs)
+/// so chunked uploads cannot over-subscribe a shared 6 GiB center tmpfs alongside
+/// Vault (512 MiB), Custody (1 GiB), header snapshots, and SQLite/payloads.
+const CHUNKED_UPLOAD_BYTES: u64 = 1_536 * 1024 * 1024;
 /// Slowest uplink that is given the time for a certificate, see decision D36.
 const UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
 /// Before a job is offered again after the store failed on it.
 const TROUBLE_PAUSE_MS: u64 = 5_000;
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Vault & dead-chunk sweep interval. Running every 5 minutes (down from 60 minutes)
+/// closes the 59-minute unbounded Vault burst overshoot window so `MAX_VAULT_BYTES`
+/// (512 MiB) actively protects a shared 6 GiB tmpfs during submission spikes.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Frequent eviction of stale in-memory P2P peer IPs (Audit MEDIUM #7).
+const P2P_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 const PACK_RETRY: Duration = Duration::from_secs(300);
 const MAX_ENVIRONMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRACKED_KEYS: usize = 65_536;
@@ -140,6 +201,14 @@ pub struct EdgeConfig {
     pub max_kproof_bytes: u64,
     /// Keys that sign pack manifests. Without them the sizes in packs are unknown.
     pub pack_trust: Option<TrustStore>,
+    /// Base URL where signed `v<N>.pmroot` rotation documents are published (O1 / D42).
+    pub trust_root_base_url: Option<String>,
+    /// Minimum pack trust root version announced to nodes (O1 / D42).
+    pub min_trust_root_version: Option<u64>,
+    /// Pre-validated offline `pmev-module-index-v1` documents to load into the
+    /// Strategy-B catalog and import into the store once their `.ltoc` manifests
+    /// are signature-verified by [`PackIndex`] (D38).
+    pub module_indexes: Arc<Vec<StrategyBIndexDoc>>,
 }
 
 impl EdgeConfig {
@@ -169,12 +238,57 @@ impl EdgeConfig {
             .map_err(|reason| {
                 ConfigError::new(format!("PM_VERIFY_EDGE_PACK_TRUST_ROOT {reason}"))
             })?;
+        let trust_root_base_url = env
+            .optional("PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL")?
+            .map(|raw| {
+                if pack_trust.is_none() {
+                    return Err(ConfigError::new(
+                        "PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL requires PM_VERIFY_EDGE_PACK_TRUST_ROOT",
+                    ));
+                }
+                validate_artifact_base_url("PM_VERIFY_EDGE_TRUST_ROOT_BASE_URL", &raw)
+            })
+            .transpose()?;
+        let min_trust_root_version = match env.optional("PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION")? {
+            None => None,
+            Some(raw) => {
+                if pack_trust.is_none() {
+                    return Err(ConfigError::new(
+                        "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION requires PM_VERIFY_EDGE_PACK_TRUST_ROOT",
+                    ));
+                }
+                match raw.parse::<u64>() {
+                    Ok(version) if version >= 1 => Some(version),
+                    _ => {
+                        return Err(ConfigError::new(
+                            "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION must be an integer >= 1",
+                        ))
+                    }
+                }
+            }
+        };
+        let environments = read_environments(Path::new(&file)).map_err(|reason| {
+            ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}"))
+        })?;
+        let module_index_paths = env.list("PM_VERIFY_EDGE_MODULE_INDEXES")?;
+        let module_indexes = if module_index_paths.is_empty() {
+            Arc::new(Vec::new())
+        } else {
+            if pack_trust.is_none() {
+                return Err(ConfigError::new(
+                    "PM_VERIFY_EDGE_MODULE_INDEXES requires PM_VERIFY_EDGE_PACK_TRUST_ROOT",
+                ));
+            }
+            Arc::new(
+                read_module_indexes(&module_index_paths, &environments).map_err(|reason| {
+                    ConfigError::new(format!("PM_VERIFY_EDGE_MODULE_INDEXES {reason}"))
+                })?,
+            )
+        };
         let number = |name, range, default| env.number(name, range, default);
         Ok(Some(Self {
             bind,
-            environments: read_environments(Path::new(&file)).map_err(|reason| {
-                ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}"))
-            })?,
+            environments,
             trusted_proxies,
             central_members,
             auth_ttl: Duration::from_secs(number("PM_VERIFY_EDGE_AUTH_TTL_SECS", 0..=300, 60)?),
@@ -197,6 +311,9 @@ impl EdgeConfig {
                 64,
             )? << 20,
             pack_trust,
+            trust_root_base_url,
+            min_trust_root_version,
+            module_indexes,
         }))
     }
 
@@ -222,15 +339,20 @@ fn read_environments(path: &Path) -> Result<BTreeMap<String, EdgeEnvironment>, &
     let environments: BTreeMap<String, EdgeEnvironment> =
         serde_json::from_slice(&text).map_err(|_| "is not valid JSON of the expected shape")?;
     for (id, environment) in &environments {
-        let packs = &environment.base_packs;
-        let ids: HashSet<&str> = packs.iter().map(|pack| pack.pack_id.as_str()).collect();
+        let base = &environment.base_packs;
+        let all_packs: Vec<PackRef> = base
+            .iter()
+            .chain(&environment.extension_packs)
+            .cloned()
+            .collect();
+        let ids: HashSet<&str> = all_packs.iter().map(|pack| pack.pack_id.as_str()).collect();
         if !pmev_contract::pm_v1::is_valid_identifier(id)
             || !is_valid_lean_toolchain(&environment.toolchain)
-            || packs.is_empty()
-            || packs.len() > pmev_contract::edge_v2::MAX_PACKS
-            || ids.len() != packs.len()
-            || packs.chunks(MAX_PREWARM_PACKS).any(|packs| {
-                heartbeat_answer(false, false, Advice::default(), packs)
+            || base.is_empty()
+            || all_packs.len() > pmev_contract::edge_v2::MAX_PACKS
+            || ids.len() != all_packs.len()
+            || all_packs.chunks(MAX_PREWARM_PACKS).any(|packs| {
+                heartbeat_answer(false, false, Advice::default(), packs, None, None)
                     .encode()
                     .is_err()
             })
@@ -239,6 +361,97 @@ fn read_environments(path: &Path) -> Result<BTreeMap<String, EdgeEnvironment>, &
         }
     }
     Ok(environments)
+}
+
+fn read_module_indexes(
+    entries: &[String],
+    environments: &BTreeMap<String, EdgeEnvironment>,
+) -> Result<Vec<StrategyBIndexDoc>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for raw in entries {
+        let path = Path::new(raw);
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| "contains a path that cannot be read".to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err("refuses symlink paths".to_owned());
+        }
+        if meta.is_dir() {
+            let mut dir_files: Vec<PathBuf> = Vec::new();
+            let read_dir = std::fs::read_dir(path)
+                .map_err(|_| "contains a directory that cannot be read".to_owned())?;
+            for entry in read_dir {
+                let entry = entry
+                    .map_err(|_| "contains a directory entry that cannot be read".to_owned())?;
+                let child = entry.path();
+                if child.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let child_meta = std::fs::symlink_metadata(&child)
+                    .map_err(|_| "contains an unreadable index file".to_owned())?;
+                if child_meta.file_type().is_symlink() || !child_meta.is_file() {
+                    return Err("refuses non-regular or symlink index files".to_owned());
+                }
+                dir_files.push(child);
+            }
+            dir_files.sort();
+            files.extend(dir_files);
+        } else if meta.is_file() {
+            files.push(path.to_path_buf());
+        } else {
+            return Err("contains a non-regular file".to_owned());
+        }
+        if files.len() > pmev_contract::edge_v2::MAX_PACKS {
+            return Err("lists more module index files than allowed".to_owned());
+        }
+    }
+
+    let mut docs = Vec::with_capacity(files.len());
+    let mut seen_packs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut catalog = ModuleIndexCatalog::new();
+    for file in files {
+        let doc = ModuleIndexCatalog::load_index_file(&file)
+            .map_err(|err| format!("contains an invalid module index ({err})"))?;
+        let Some(env) = environments.get(&doc.environment_id) else {
+            return Err(format!(
+                "references unknown environment `{}`",
+                doc.environment_id
+            ));
+        };
+        if doc.toolchain != env.toolchain {
+            return Err(format!(
+                "toolchain mismatch for pack `{}` in environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        }
+        let Some(pack) = env
+            .base_packs
+            .iter()
+            .chain(&env.extension_packs)
+            .find(|p| p.pack_id == doc.pack_id)
+        else {
+            return Err(format!(
+                "pack `{}` is not configured in environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        };
+        if doc.bao_root_hash != pack.bao_root || doc.lcas_len != pack.size {
+            return Err(format!(
+                "pack `{}` metadata does not match environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        }
+        if !seen_packs.insert((doc.environment_id.clone(), doc.pack_id.clone())) {
+            return Err(format!(
+                "duplicate module index for pack `{}` in environment `{}`",
+                doc.pack_id, doc.environment_id
+            ));
+        }
+        catalog
+            .register_doc(&doc)
+            .map_err(|err| format!("has conflicting module entries ({err})"))?;
+        docs.push(doc);
+    }
+    Ok(docs)
 }
 
 // ------------------------------------------------------------------- hooks
@@ -268,6 +481,8 @@ pub struct Center {
 #[derive(Default)]
 pub struct EdgeHooks {
     pub review: Option<Arc<dyn FinalReview>>,
+    /// Optional targeted `/v1/status` long-poll wakeup registry.
+    pub status_waiters: Option<Arc<StatusWaiters>>,
     /// Trusted central checkers by environment id. Canaries are confirmed with them
     /// before use, so environments without one get none.
     ///
@@ -275,6 +490,10 @@ pub struct EdgeHooks {
     /// the two sources, a new node is always tested early, and a node that is
     /// quarantined knows which result did it.
     pub checkers: Checkers,
+    /// Optional Strategy-B verified module source & dependency catalog (D38).
+    pub module_catalog: Option<Arc<ModuleIndexCatalog>>,
+    /// Optional shared settler notification so enqueue-time guard rejections wake `Settler`.
+    pub settle: Option<Arc<Notify>>,
 }
 
 // ------------------------------------------------------------------ errors
@@ -363,7 +582,7 @@ impl From<StoreError> for EdgeError {
             StoreError::Invalid(_) | StoreError::VerdictNotPermitted(_) => Self::INVALID,
             // Send a heartbeat with a profile first.
             StoreError::UnknownWorker => Self::busy(5),
-            StoreError::Busy | StoreError::Closed => Self::busy(2),
+            StoreError::Busy | StoreError::ReadTimeout | StoreError::Closed => Self::busy(2),
             // The operator is told once, elsewhere.
             StoreError::DatabaseCorrupt(_) => Self::busy(60),
             StoreError::Corrupt(_)
@@ -471,6 +690,9 @@ struct Edge {
     uploading: Mutex<HashMap<String, String>>,
     dispatcher: Arc<Dispatcher>,
     scheduler: Arc<Scheduler>,
+    packs: Option<Arc<PackIndex>>,
+    module_catalog: Option<Arc<ModuleIndexCatalog>>,
+    p2p: Arc<P2pDirectory>,
     vault: Vault,
     chunks: Arc<Chunks>,
     staging: PathBuf,
@@ -480,6 +702,7 @@ struct Edge {
     judge: Arc<Notify>,
     handles: Handles,
     wake: Arc<Notify>,
+    status_waiters: Option<Arc<StatusWaiters>>,
     metrics: Arc<Metrics>,
     shutdown: watch::Receiver<bool>,
 }
@@ -512,12 +735,16 @@ pub struct EdgeService {
     /// `None` without a pack trust root.
     pub packs: Option<Arc<PackIndex>>,
     pub scheduler: Arc<Scheduler>,
+    pub canaries: Arc<CanaryDesk>,
+    pub p2p: Arc<P2pDirectory>,
 }
 
 #[derive(Debug)]
 pub enum EdgeSetupError {
     Io(std::io::Error),
     Signer(SignerError),
+    TrustRoot(TrustRootLedgerError),
+    ModuleIndex(String),
     HostClient,
 }
 
@@ -526,6 +753,8 @@ impl std::fmt::Display for EdgeSetupError {
         match self {
             Self::Io(error) => write!(f, "state directory: {error}"),
             Self::Signer(error) => write!(f, "receipt keys: {error}"),
+            Self::TrustRoot(error) => write!(f, "pack trust root ledger: {error}"),
+            Self::ModuleIndex(error) => write!(f, "module index catalog: {error}"),
             Self::HostClient => f.write_str("cannot set up the Host client"),
         }
     }
@@ -556,7 +785,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let handles =
         Handles::open(&state_dir.join("edge").join("handle.key")).map_err(EdgeSetupError::Io)?;
     let settler = Settler::new(store.clone(), state_dir, lanes)
-        .map(Arc::new)
+        .map(|s| Arc::new(s.with_status_waiters(hooks.status_waiters.clone())))
         .map_err(EdgeSetupError::Signer)?;
     let mut served: Vec<EdgeLane> = Vec::new();
     for lane in lanes {
@@ -592,18 +821,56 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             prewarm.push(pack.clone());
         }
     }
-    let desk = Arc::new(CanaryDesk::new(
-        store.clone(),
-        &served,
-        hooks.checkers,
-        metrics.clone(),
-    ));
-    let packs = config.pack_trust.clone().map(|trust| {
-        Arc::new(PackIndex::new(
-            trust,
-            HttpFetcher::new(FetchConfig::default()),
-        ))
-    });
+    let judge = Arc::new(Notify::new());
+    let p2p = Arc::new(P2pDirectory::new());
+    let desk = Arc::new(
+        CanaryDesk::new(
+            store.clone(),
+            &served,
+            hooks.checkers,
+            metrics.clone(),
+            judge.clone(),
+        )
+        .with_p2p(p2p.clone()),
+    );
+    let packs = config
+        .pack_trust
+        .clone()
+        .map(|trust| {
+            PackIndex::with_rotation(
+                trust,
+                HttpFetcher::new(FetchConfig::default()),
+                Some(state_dir.join("trust-roots")),
+                config.trust_root_base_url.clone(),
+                Some(metrics.clone()),
+            )
+            .map(Arc::new)
+            .map_err(EdgeSetupError::TrustRoot)
+        })
+        .transpose()?;
+    let module_indexes = config.module_indexes.clone();
+    let module_catalog = match (hooks.module_catalog, module_indexes.is_empty()) {
+        (Some(catalog), true) => Some(catalog),
+        (Some(catalog), false) => {
+            let mut merged = (*catalog).clone();
+            for doc in module_indexes.iter() {
+                merged
+                    .register_doc(doc)
+                    .map_err(|error| EdgeSetupError::ModuleIndex(error.to_string()))?;
+            }
+            Some(Arc::new(merged))
+        }
+        (None, true) => None,
+        (None, false) => {
+            let mut catalog = ModuleIndexCatalog::new();
+            for doc in module_indexes.iter() {
+                catalog
+                    .register_doc(doc)
+                    .map_err(|error| EdgeSetupError::ModuleIndex(error.to_string()))?;
+            }
+            Some(Arc::new(catalog))
+        }
+    };
     let environments = config.environments.clone();
     // Only files of a pack with a checked manifest can be asked about.
     let references = packs
@@ -625,8 +892,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         desk.clone(),
         wake.clone(),
     ));
-    let settle = Arc::new(Notify::new());
-    let judge = Arc::new(Notify::new());
+    let settle = hooks.settle.unwrap_or_else(|| Arc::new(Notify::new()));
     let edge = Arc::new(Edge {
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
@@ -649,6 +915,9 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         uploading: Mutex::default(),
         dispatcher: dispatcher.clone(),
         scheduler: scheduler.clone(),
+        packs: packs.clone(),
+        module_catalog,
+        p2p: p2p.clone(),
         vault: vault.clone(),
         chunks: chunks.clone(),
         staging,
@@ -657,7 +926,8 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         settle: settle.clone(),
         judge: judge.clone(),
         handles,
-        wake,
+        wake: wake.clone(),
+        status_waiters: hooks.status_waiters,
         metrics,
         shutdown: shutdown.clone(),
         store: store.clone(),
@@ -667,14 +937,24 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let mut tasks: Vec<Task> = vec![
         Box::pin(dispatcher.run(shutdown.clone())),
         Box::pin(settler.run(settle, shutdown.clone())),
-        Box::pin(sweep_files(store, vault.clone(), chunks, shutdown.clone())),
+        Box::pin(sweep_files(
+            store.clone(),
+            vault.clone(),
+            chunks,
+            p2p.clone(),
+            shutdown.clone(),
+        )),
+        Box::pin(evict_p2p_peers(p2p.clone(), shutdown.clone())),
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
-        Box::pin(canary::run_stock(desk, shutdown.clone())),
+        Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
     if let Some(packs) = &packs {
         tasks.push(Box::pin(load_packs(
             packs.clone(),
+            store,
             environments,
+            module_indexes,
+            wake,
             shutdown.clone(),
         )));
         let references = scheduler.clone().keep_references(packs.clone(), shutdown);
@@ -687,6 +967,8 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         vault,
         packs,
         scheduler,
+        canaries: desk,
+        p2p,
     })
 }
 
@@ -719,23 +1001,62 @@ fn new_scheduler(
     })
 }
 
-/// Load the manifests once, repeating those that fail.
+/// Load the manifests once, repeating those that fail, and synchronize any configured
+/// Strategy-B module indexes into `store` once their signed `.ltoc` manifests are
+/// verified by `packs`. When trust root rotation polling is enabled, continues polling
+/// periodically after manifests are loaded.
 async fn load_packs(
     packs: Arc<PackIndex>,
+    store: Store,
     environments: BTreeMap<String, EdgeEnvironment>,
+    module_indexes: Arc<Vec<StrategyBIndexDoc>>,
+    wake: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     let environments = Arc::new(environments);
+    let poll_rotations = packs.polls_trust_root();
+    let sync_state = Arc::new(Mutex::new((
+        packs.trust_root_version(),
+        HashSet::<(String, String)>::new(),
+        HashSet::<String>::new(),
+    )));
     loop {
-        let (index, wanted) = (packs.clone(), environments.clone());
-        let work = gate.run(move || Ok::<_, ApiError>(index.refresh(&wanted)));
-        let failed = tokio::select! {
+        let (index, wanted, store_ref, docs, state_ref) = (
+            packs.clone(),
+            environments.clone(),
+            store.clone(),
+            module_indexes.clone(),
+            sync_state.clone(),
+        );
+        let work = gate.run(move || {
+            let failed = index.refresh(&wanted);
+            let mut guard = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+            let current_version = index.trust_root_version();
+            if current_version != guard.0 {
+                guard.0 = current_version;
+                guard.1.clear();
+                guard.2.clear();
+            }
+            let (imported_now, pending) = if docs.is_empty() {
+                (0, 0)
+            } else {
+                let (_, ref mut synced, ref mut reconciled) = *guard;
+                sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
+            };
+            Ok::<_, ApiError>((failed, imported_now, pending))
+        });
+        let outcome = tokio::select! {
             () = stopped(&mut shutdown) => return,
-            failed = work => failed,
+            outcome = work => outcome,
         };
-        if failed == Ok(0) {
-            return stopped(&mut shutdown).await;
+        if let Ok((failed, imported_now, pending)) = outcome {
+            if imported_now > 0 {
+                wake.notify_waiters();
+            }
+            if failed == 0 && pending == 0 && !poll_rotations {
+                return stopped(&mut shutdown).await;
+            }
         }
         tokio::select! {
             () = stopped(&mut shutdown) => return,
@@ -744,14 +1065,137 @@ async fn load_packs(
     }
 }
 
+pub(crate) fn sync_module_indexes(
+    packs: &PackIndex,
+    store: &Store,
+    environments: &BTreeMap<String, EdgeEnvironment>,
+    module_indexes: &[StrategyBIndexDoc],
+    synced: &mut HashSet<(String, String)>,
+    reconciled_envs: &mut HashSet<String>,
+) -> (usize, usize) {
+    let mut by_env: BTreeMap<&str, Vec<&StrategyBIndexDoc>> = BTreeMap::new();
+    for doc in module_indexes {
+        by_env
+            .entry(doc.environment_id.as_str())
+            .or_default()
+            .push(doc);
+    }
+
+    let mut imported_now = 0usize;
+    let mut pending = 0usize;
+
+    for (env_id, docs) in by_env {
+        let fallback_url = |pack_id: &str| -> Option<&str> {
+            environments.get(env_id).and_then(|env| {
+                env.base_packs
+                    .iter()
+                    .chain(&env.extension_packs)
+                    .find(|p| p.pack_id == pack_id)
+                    .map(|p| p.r2_url.as_str())
+            })
+        };
+
+        let all_manifests_ready = docs
+            .iter()
+            .all(|doc| packs.manifest(&doc.bao_root_hash).is_some());
+
+        if all_manifests_ready && !reconciled_envs.contains(env_id) {
+            let mut env_modules = 0usize;
+            let mut env_ok = true;
+            for (idx, doc) in docs.iter().enumerate() {
+                let Some(manifest) = packs.manifest(&doc.bao_root_hash) else {
+                    env_ok = false;
+                    pending += 1;
+                    break;
+                };
+                match strategy_b::import_index_into_store(
+                    store,
+                    doc,
+                    &manifest,
+                    fallback_url(&doc.pack_id),
+                    idx == 0,
+                ) {
+                    Ok(count) => {
+                        env_modules += count;
+                        synced.insert((doc.environment_id.clone(), doc.pack_id.clone()));
+                        imported_now += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            environment = %doc.environment_id,
+                            pack = %doc.pack_id,
+                            %error,
+                            "cannot import Strategy-B module index into store"
+                        );
+                        env_ok = false;
+                        pending += 1;
+                    }
+                }
+            }
+            if env_ok {
+                reconciled_envs.insert(env_id.to_owned());
+                tracing::info!(
+                    environment = %env_id,
+                    packs = docs.len(),
+                    modules = env_modules,
+                    "reconciled verified Strategy-B module indexes"
+                );
+            }
+            continue;
+        }
+
+        for doc in docs {
+            let key = (doc.environment_id.clone(), doc.pack_id.clone());
+            if synced.contains(&key) {
+                continue;
+            }
+            let Some(manifest) = packs.manifest(&doc.bao_root_hash) else {
+                pending += 1;
+                continue;
+            };
+            match strategy_b::import_index_into_store(
+                store,
+                doc,
+                &manifest,
+                fallback_url(&doc.pack_id),
+                false,
+            ) {
+                Ok(count) => {
+                    synced.insert(key);
+                    imported_now += 1;
+                    tracing::info!(
+                        environment = %doc.environment_id,
+                        pack = %doc.pack_id,
+                        modules = count,
+                        "imported verified Strategy-B module index"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        environment = %doc.environment_id,
+                        pack = %doc.pack_id,
+                        %error,
+                        "cannot import Strategy-B module index into store"
+                    );
+                    pending += 1;
+                }
+            }
+        }
+    }
+
+    (imported_now, pending)
+}
+
 async fn sweep_files(
     store: Store,
     vault: Vault,
     chunks: Arc<Chunks>,
+    p2p: Arc<P2pDirectory>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     loop {
+        p2p.evict_stale(now_ms());
         let (store, vault, chunks) = (store.clone(), vault.clone(), chunks.clone());
         let _: Result<(), ApiError> = gate
             .run(move || {
@@ -770,6 +1214,18 @@ async fn sweep_files(
             () = stopped(&mut shutdown) => return,
             () = tokio::time::sleep(SWEEP_INTERVAL) => {}
         }
+    }
+}
+
+/// Periodically evict stale P2P peer IP entries from memory so disconnected volunteers'
+/// addresses are not retained for up to an hour (D37 §4 / Audit MEDIUM #7).
+async fn evict_p2p_peers(p2p: Arc<P2pDirectory>, mut shutdown: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            () = tokio::time::sleep(P2P_EVICT_INTERVAL) => {}
+        }
+        p2p.evict_stale(now_ms());
     }
 }
 
@@ -979,9 +1435,13 @@ impl Edge {
     }
 
     /// Tell whoever has to act on a new state.
-    fn announce(&self, outcome: &SubmitOutcome) {
+    fn announce(&self, request_id: &str, outcome: &SubmitOutcome) {
         match outcome {
-            SubmitOutcome::DraftCompleted => {}
+            SubmitOutcome::DraftCompleted => {
+                if let Some(waiters) = &self.status_waiters {
+                    waiters.notify_request(request_id);
+                }
+            }
             SubmitOutcome::NeedsReceipt { .. } => self.settle.notify_one(),
             SubmitOutcome::VerifyingCentral => {
                 if let Some(review) = &self.review {
@@ -1002,6 +1462,8 @@ fn heartbeat_answer(
     need_profile: bool,
     advice: Advice,
     packs: &[PackRef],
+    min_trust_root_version: Option<u64>,
+    trust_root_base_url: Option<String>,
 ) -> HeartbeatResponse {
     HeartbeatResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
@@ -1011,6 +1473,8 @@ fn heartbeat_answer(
         need_baseline: advice.need_baseline,
         custody_challenge: advice.custody_challenge,
         prewarm_packs: packs.to_vec(),
+        min_trust_root_version,
+        trust_root_base_url,
     }
 }
 
@@ -1026,13 +1490,32 @@ async fn heartbeat(
         .await?;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
+    let reported_trust_root = request.trust_root_version;
+    let p2p_src_ip = p2p_source_ip(peer.ip(), &headers, &edge.config.trusted_proxies);
+    let p2p_status = request.p2p.clone();
     let Identity {
         worker_id,
         member_id,
         trusted,
     } = caller.identity;
+    let worker_id_p2p = worker_id.clone();
     if trusted {
         edge.metrics.node_toolchains(&worker_id, None);
+    }
+    let (min_trust_root_version, trust_root_base_url) = match &edge.packs {
+        Some(packs) => {
+            let current = packs.trust_root_version();
+            let min_ver = edge
+                .config
+                .min_trust_root_version
+                .map_or(current, |floor| current.max(floor));
+            (Some(min_ver), edge.config.trust_root_base_url.clone())
+        }
+        None => (None, None),
+    };
+    if let Some(min_ver) = min_trust_root_version {
+        let outdated = reported_trust_root.is_none_or(|version| version < min_ver);
+        edge.metrics.trust_root_status(&worker_id, outdated);
     }
     let (state, advice) = blocking(&edge.writes, move || {
         let result = match request.profile.clone() {
@@ -1053,7 +1536,13 @@ async fn heartbeat(
                 },
                 now_ms(),
             ),
-            None => store.touch_worker(&worker_id, now_ms()),
+            None => {
+                // Edge heartbeats arrive every 15 s while `ONLINE_WINDOW_MS` is 120 s;
+                // throttling `last_seen_at_ms` DB writes to 30 s cuts heartbeat writer ops
+                // in half while still reading live `TrustState::Quarantined` every call.
+                const WORKER_TOUCH_THROTTLE_MS: u64 = 30_000;
+                store.touch_worker_throttled(&worker_id, now_ms(), WORKER_TOUCH_THROTTLE_MS)
+            }
         };
         match result {
             Ok(TrustState::Quarantined) => Ok((Some(TrustState::Quarantined), Advice::default())),
@@ -1063,13 +1552,30 @@ async fn heartbeat(
         }
     })
     .await?;
-    message(&heartbeat_answer(
+    let now = now_ms();
+    if state.is_none() || state == Some(TrustState::Quarantined) {
+        edge.p2p.remove(&worker_id_p2p);
+    } else {
+        edge.p2p
+            .record_heartbeat(&worker_id_p2p, p2p_src_ip, &p2p_status, &[], now);
+    }
+    // D37 §4 / Audit HIGH #2: P2P peer lists are handed out ONLY with dispatched
+    // ClaimAssignments, never on heartbeat prewarm_packs (prevents IP harvesting
+    // and avoids blocking Tokio async threads on Scheduler mutex lookups).
+    let mut response = message(&heartbeat_answer(
         // The only thing a node learns about its standing.
         state == Some(TrustState::Quarantined),
         state.is_none(),
         advice,
         &edge.prewarm,
-    ))
+        min_trust_root_version,
+        trust_root_base_url,
+    ))?;
+    response.headers_mut().insert(
+        header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
+        HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
+    );
+    Ok(response)
 }
 
 // ------------------------------------------------------------------- claim
@@ -1091,32 +1597,83 @@ async fn claim(
     let until = Instant::now() + Duration::from_secs(u64::from(request.wait_secs.max(1)));
     let (store, worker_id) = (edge.store.clone(), caller.identity.worker_id.clone());
     let member_id = caller.identity.member_id.clone();
-    let (record, active, invalid, faulty) = blocking(&edge.reads, move || {
-        let now = now_ms();
-        let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
-        let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
-        let invalid = store.invalid_certificates(&member_id, since)?;
-        let since = now.saturating_sub(FAULT_WINDOW_MS);
-        let recent = store.member_faults(&member_id, since)?;
-        let faulty = fault_rate_exceeded(recent.runs, recent.faults);
-        let active = store.active_leases(&worker_id, now)?;
-        Ok((record, active, invalid, faulty))
-    })
-    .await?;
+    let central = edge.is_central(&caller.identity);
+    let (record, active, invalid, pending_certs, pending_certs_cap, faulty, slots) =
+        blocking(&edge.reads, move || {
+            let now = now_ms();
+            let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
+            let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
+            let invalid = store.invalid_certificates(&member_id, since)?;
+            let pending_certs = store.pending_certificates(&member_id)?;
+            let since = now.saturating_sub(FAULT_WINDOW_MS);
+            // Wave 12 RT-1: pass `min_faults = 1` (0 extra SQL on the 99% clean path where
+            // `total_faults == 0`; indexed ~5.8 us covering scan only when `faults >= 1`) so
+            // ANY recent countable fault immediately revokes W8 adaptive `cap > 4` expansion
+            // without triggering D33 below `MIN_FAULTS = 5`.
+            let fault_status = store.member_fault_status(&member_id, since, 1)?;
+            let faulty = fault_status.unconfirmed_timeouts >= MAX_UNCONFIRMED_TIMEOUTS
+                || fault_status
+                    .faults
+                    .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
+            let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
+            let slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
+            let in_slow_or_cooldown = invalid > 0
+                || faulty
+                || fault_status.unconfirmed_timeouts > 0
+                || has_recent_faults;
+            // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
+            // central/small/cooldown) and run 0 extra SQLite queries. Only clean multi-slot
+            // untrusted donors reaching the base cap of 4 pay the indexed 24h check (<20 us).
+            let pending_certs_cap = if !central
+                && pending_certs >= BASE_MAX_PENDING_CERTS
+                && !in_slow_or_cooldown
+                && slots >= ADAPTIVE_MIN_SLOTS
+            {
+                let donor_since = now.saturating_sub(ADAPTIVE_DONOR_WINDOW_MS);
+                let invalid_24h = store.invalid_certificates(&member_id, donor_since)?;
+                let has_min_verified_24h = if invalid_24h == 0 {
+                    store.has_verified_accepted_certificates(
+                        &member_id,
+                        donor_since,
+                        ADAPTIVE_MIN_VERIFIED_ACCEPTED,
+                    )?
+                } else {
+                    false
+                };
+                pending_certificates_cap(
+                    slots,
+                    invalid_24h,
+                    has_min_verified_24h,
+                    in_slow_or_cooldown,
+                )
+            } else {
+                BASE_MAX_PENDING_CERTS
+            };
+            let active = store.active_leases(&worker_id, now)?;
+            Ok((
+                record,
+                active,
+                invalid,
+                pending_certs,
+                pending_certs_cap,
+                faulty,
+                slots,
+            ))
+        })
+        .await?;
     if record.trust_state == TrustState::Quarantined {
+        edge.p2p.remove(&caller.identity.worker_id);
         return Err(EdgeError::QUARANTINED);
     }
     let limits = [
         // The center spends minutes on each certificate, valid or not.
         (
             FormalLimit::Certificates,
-            invalid >= MAX_INVALID_CERTIFICATES,
+            invalid >= MAX_INVALID_CERTIFICATES
+                || (!central && pending_certs >= pending_certs_cap),
         ),
         // The center keeps its own machines in order, and their results are final.
-        (
-            FormalLimit::Faults,
-            faulty && !edge.is_central(&caller.identity),
-        ),
+        (FormalLimit::Faults, faulty && !central),
     ];
     let mut formal = caller.identity.trusted;
     for (reason, limited) in limits {
@@ -1134,12 +1691,12 @@ async fn claim(
     }
     let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
     let demand = Arc::new(Demand {
-        trusted: edge.is_central(&caller.identity),
+        trusted: central,
         worker_id: caller.identity.worker_id.clone(),
         filters: edge.filters(&caller, &request, formal, memory_cap_mb),
         memory_cap_mb,
         active_leases: active,
-        slots: u32::from(profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES)),
+        slots,
     });
     let mut shutdown = edge.shutdown.clone();
     if active >= demand.slots || memory_cap_mb < MIN_MEMORY_CAP_MB || demand.filters.is_empty() {
@@ -1177,7 +1734,12 @@ async fn claim(
             }
             Ok(Prepared::Ready(assignment)) => {
                 offer.keep();
-                return Ok(answer(StatusCode::OK, assignment));
+                let mut response = answer(StatusCode::OK, assignment);
+                response.headers_mut().insert(
+                    header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
+                    HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
+                );
+                return Ok(response);
             }
             Ok(Prepared::Refused(refusal)) => edge.refuse(offer, refusal).await?,
         }
@@ -1218,21 +1780,70 @@ impl Edge {
                 }
                 payload => payload?,
             };
-            let environment = &claimed.job.request.environment_id;
-            let assembled = match edge.config.environments.get(environment) {
+            let env_id = &claimed.job.request.environment_id;
+            let assembled = match edge.config.environments.get(env_id) {
                 Some(environment) => {
+                    let extra_plan = if payload.required_modules.is_empty() {
+                        None
+                    } else {
+                        let req = strategy_b::PlanRequest {
+                            store: &edge.store,
+                            environment_id: env_id,
+                            environment,
+                            extension_packs: &environment.extension_packs,
+                            required_modules: &payload.required_modules,
+                            pack_index: edge.packs.as_deref(),
+                            catalog: edge.module_catalog.as_deref(),
+                            policy: ArtifactFetchPolicy::default(),
+                            // D20 / D38 §2-3 / Audit HIGH #4: keep source-compile disabled
+                            // on live relocated packs until worker-side relocation + full D7
+                            // triad verification and fallback-to-pack download are wired.
+                            allow_source_compile: false,
+                        };
+                        match strategy_b::plan_dependencies(&req, |key| {
+                            edge.scheduler.worker_has_key(&lease.worker_id, key)
+                        }) {
+                            Ok(plan) => Some(plan),
+                            Err(strategy_b::StrategyBError::DependencyUnavailable(_)) => {
+                                return Ok(Prepared::Refused(Refusal::Fault(
+                                    "dependency_unavailable".into(),
+                                )));
+                            }
+                            Err(strategy_b::StrategyBError::ManifestsPending(_)) => {
+                                tracing::warn!(
+                                    environment = %env_id,
+                                    "base pack manifests not yet loaded; postponing job with required_modules"
+                                );
+                                return Ok(Prepared::Trouble);
+                            }
+                            Err(strategy_b::StrategyBError::Store(_)) => {
+                                tracing::error!("strategy-b module lookup failed");
+                                return Ok(Prepared::Trouble);
+                            }
+                        }
+                    };
                     let lane = &claimed.job.lane_id;
                     let handle = edge.handles.seal(lane, &lease.request_id, lease.epoch);
                     // The same input would panic for every node.
                     catch_unwind(AssertUnwindSafe(|| {
-                        assemble(
+                        let mut assignment = build_assignment_with_dependencies(
                             &claimed,
                             handle,
                             &payload,
                             environment,
                             &profile,
                             memory_cap_mb,
-                        )
+                            extra_plan,
+                        )?;
+                        edge.p2p.enrich_dependency_plan(
+                            &lease.worker_id,
+                            &mut assignment.dependency_plan,
+                            now_ms(),
+                            |worker, key| edge.scheduler.worker_has_key(worker, key),
+                        );
+                        assignment
+                            .encode()
+                            .map_err(|_| Refusal::Fault("assignment_not_encodable".into()))
                     }))
                     .unwrap_or_else(|_| Err(Refusal::Fault("assignment_failed".into())))
                 }
@@ -1274,10 +1885,11 @@ impl Edge {
             })
         })
         .await;
+        let request_id = offer.claimed.job.request.request_id.clone();
         match settled {
             Ok(outcome) => {
                 offer.keep();
-                self.announce(&outcome);
+                self.announce(&request_id, &outcome);
                 Ok(())
             }
             Err(error) => {
@@ -1511,6 +2123,7 @@ async fn submit_result(
         Checked::New(submission) => {
             edge.receive_attachments(&caller, &request, upload).await?;
             let shared = edge.clone();
+            let request_id = submission.lease.request_id.clone();
             let reply = blocking(&edge.writes, move || {
                 let lease_id = submission.lease.lease_id.clone();
                 let reply = shared.store.submit(*submission, now_ms())?;
@@ -1519,7 +2132,7 @@ async fn submit_result(
             })
             .await?;
             if !reply.replayed {
-                edge.announce(&reply.outcome);
+                edge.announce(&request_id, &reply.outcome);
                 edge.judge.notify_one();
             }
             reply
@@ -1769,5 +2382,37 @@ impl Edge {
         }
         let mut parts = upload.receive(vec![spec], &self.staging).await?;
         parts.pop().ok_or(EdgeError::INVALID)
+    }
+}
+
+#[cfg(test)]
+mod adaptive_cap_tests {
+    use super::{pending_certificates_cap, ADAPTIVE_MAX_PENDING_CERTS, BASE_MAX_PENDING_CERTS};
+
+    #[test]
+    fn adaptive_pending_cert_cap_covers_all_four_quadrants() {
+        // Q1: Brand-new Sybil (even claiming 32/44 cores) stays pinned at 4 until >=10 verified.
+        assert_eq!(pending_certificates_cap(16, 0, false, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(4, 0, false, false), BASE_MAX_PENDING_CERTS);
+
+        // Q2: Proven clean multi-slot donors scale `clamp(slots * 2, 4, 16)`; small (<4) stay at 4.
+        assert_eq!(pending_certificates_cap(1, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(2, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(3, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(4, 0, true, false), 8);
+        assert_eq!(pending_certificates_cap(6, 0, true, false), 12);
+        assert_eq!(pending_certificates_cap(8, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(16, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(32, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+
+        // Q3: First-offense circuit-breaker: a single invalid cert in 24h drops straight back to 4.
+        assert_eq!(pending_certificates_cap(16, 1, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(8, 2, true, false), BASE_MAX_PENDING_CERTS);
+
+        // Q4: Slow-lane or cooldown member (including `has_recent_faults` RT-1 revocation)
+        // never gets expanded cap even with 0 invalid certs in 24h.
+        assert_eq!(pending_certificates_cap(16, 0, true, true), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(8, 0, true, true), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(4, 0, true, true), BASE_MAX_PENDING_CERTS);
     }
 }

@@ -6,6 +6,8 @@ After=network.target pm-host.service
 User=proofmesh
 Group=proofmesh
 EnvironmentFile=/etc/proofmesh/pmev-server.env
+# Cap glibc per-thread malloc arenas on 44-64 core hosts (prevents 150-600 MiB idle arena bloat).
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/pmev/pmev-server
 Restart=on-failure
 RestartSec=3

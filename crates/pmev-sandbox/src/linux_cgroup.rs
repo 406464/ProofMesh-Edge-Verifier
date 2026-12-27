@@ -15,8 +15,18 @@ use crate::outcome::SandboxError;
 
 const MOUNT: &str = "/sys/fs/cgroup";
 const SUPERVISOR: &str = "pmev-supervisor";
+const JOBS: &str = "pmev-jobs";
 const JOB_PREFIX: &str = "pmev-job-";
 const CONTROLLERS: [&str; 2] = ["memory", "pids"];
+const MAX_JOB_DIR_ATTEMPTS: u32 = 1024;
+
+/// Aggregate hard memory ceiling for the shared `pmev-jobs` cgroup: half of total host RAM.
+/// Kept independent of momentary `MemAvailable` so starting a second job never lowers the
+/// ceiling underneath an already running job; cumulative 60%-available admission is enforced
+/// per reservation by [`crate::limits::reserve_memory_cap`].
+pub(crate) fn aggregate_jobs_memory_cap(host: HostMemory) -> u64 {
+    host.total_bytes / 2
+}
 
 /// Reads `MemTotal` and `MemAvailable`.
 pub fn host_memory() -> Result<HostMemory, SandboxError> {
@@ -78,10 +88,13 @@ fn parse_swaps(text: &str) -> Option<SwapDevices> {
     Some(devices)
 }
 
-/// A delegated subtree. Jobs become its direct children.
+/// A delegated subtree. Jobs are created under its `pmev-jobs` child so an
+/// aggregate `memory.max` caps all concurrent sandboxes without starving the
+/// supervisor leaf.
 #[derive(Debug)]
 pub struct CgroupRoot {
     dir: PathBuf,
+    jobs_dir: PathBuf,
 }
 
 impl CgroupRoot {
@@ -95,13 +108,20 @@ impl CgroupRoot {
         })?;
         let own = Path::new(MOUNT).join(relative);
         if own.file_name().is_some_and(|name| name == SUPERVISOR) {
+            let dir = own.parent().unwrap_or(Path::new(MOUNT)).to_path_buf();
             let root = Self {
-                dir: own.parent().unwrap_or(Path::new(MOUNT)).to_path_buf(),
+                jobs_dir: dir.join(JOBS),
+                dir,
             };
+            root.require_controllers()?;
             root.enable_controllers()?;
+            root.setup_jobs_group()?;
             return Ok(root);
         }
-        let root = Self { dir: own };
+        let root = Self {
+            jobs_dir: own.join(JOBS),
+            dir: own,
+        };
         root.require_controllers()?;
         let leaf = root.dir.join(SUPERVISOR);
         match fs::create_dir(&leaf) {
@@ -118,7 +138,7 @@ impl CgroupRoot {
                 Err(_) => attempt += 1,
             }
         }
-        root.remove_stale_jobs();
+        root.setup_jobs_group()?;
         Ok(root)
     }
 
@@ -152,22 +172,48 @@ impl CgroupRoot {
             .map_err(not_delegated)
     }
 
+    /// Creates `pmev-jobs`, cleans stale job cgroups from previous dead workers
+    /// (both under `pmev-jobs` and legacy direct children of `self.dir`), enables
+    /// `+memory +pids` for job leaves, and enforces an aggregate `memory.max`.
+    fn setup_jobs_group(&self) -> Result<(), SandboxError> {
+        match fs::create_dir(&self.jobs_dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(not_delegated(e)),
+            _ => {}
+        }
+        self.remove_stale_jobs();
+        write_control(
+            &self.jobs_dir.join("cgroup.subtree_control"),
+            "+memory +pids",
+        )
+        .map_err(not_delegated)?;
+        let cap = aggregate_jobs_memory_cap(host_memory()?);
+        write_control(&self.jobs_dir.join("memory.max"), &cap.to_string()).map_err(|e| {
+            SandboxError::unsupported("cgroup aggregate limit", format!("memory.max: {e}"))
+        })?;
+        Ok(())
+    }
+
     /// Best effort: groups left behind by a worker that was killed.
     fn remove_stale_jobs(&self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let owner = name
-                .to_str()
-                .and_then(|n| n.strip_prefix(JOB_PREFIX))
-                .and_then(|n| n.split('-').next())
-                .and_then(|n| n.parse::<u32>().ok());
-            if owner.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
-                let _ = write_control(&entry.path().join("cgroup.kill"), "1");
-                remove_group(&entry.path());
-            }
+        remove_stale_jobs_in(&self.jobs_dir);
+        remove_stale_jobs_in(&self.dir);
+    }
+}
+
+fn remove_stale_jobs_in(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(JOB_PREFIX))
+            .and_then(|n| n.split('-').next())
+            .and_then(|n| n.parse::<u32>().ok());
+        if owner.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = write_control(&entry.path().join("cgroup.kill"), "1");
+            remove_group(&entry.path());
         }
     }
 }
@@ -224,11 +270,28 @@ impl JobCgroup {
             0 => 0,
             requested => swap_devices()?.allowance(requested),
         };
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = root
-            .dir
-            .join(format!("{JOB_PREFIX}{}-{id}", std::process::id()));
-        fs::create_dir(&dir).map_err(not_delegated)?;
+        let mut dir = None;
+        for _ in 0..MAX_JOB_DIR_ATTEMPTS {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let candidate = root
+                .jobs_dir
+                .join(format!("{JOB_PREFIX}{}-{id}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                // After an in-place exec the PID stays the same while NEXT resets to 0.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(not_delegated(e)),
+            }
+        }
+        let dir = dir.ok_or_else(|| {
+            not_delegated(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a unique job cgroup name",
+            ))
+        })?;
         let handle = match File::open(&dir) {
             Ok(handle) => handle,
             Err(e) => {
@@ -408,5 +471,62 @@ mod tests {
         assert_eq!(parse_own_cgroup("12:pids:/x\n0::/x\n"), None);
         assert_eq!(parse_own_cgroup("0::/x\n1:name=systemd:/x\n"), None);
         assert_eq!(parse_own_cgroup("0::/../x\n"), None);
+    }
+
+    #[test]
+    fn aggregate_cap_is_half_of_host_total_memory() {
+        assert_eq!(
+            aggregate_jobs_memory_cap(HostMemory {
+                total_bytes: 32 << 30,
+                available_bytes: 20 << 30,
+            }),
+            16 << 30
+        );
+        assert_eq!(
+            aggregate_jobs_memory_cap(HostMemory {
+                total_bytes: 0,
+                available_bytes: 0,
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn stale_jobs_are_removed_from_both_jobs_subdir_and_legacy_root() {
+        let nonce = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("pmev-cgroup-stale-{}-{nonce}", std::process::id()));
+        let jobs = base.join(JOBS);
+        fs::create_dir_all(&jobs).unwrap();
+
+        // Pick a PID that does not exist on this host.
+        let dead_pid = (999_000_000u32..999_001_000u32)
+            .find(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            .expect("unused pid");
+        let self_pid = std::process::id();
+
+        let stale_new = jobs.join(format!("{JOB_PREFIX}{dead_pid}-0"));
+        let stale_legacy = base.join(format!("{JOB_PREFIX}{dead_pid}-1"));
+        let live_job = jobs.join(format!("{JOB_PREFIX}{self_pid}-0"));
+        let supervisor = base.join(SUPERVISOR);
+        for d in [&stale_new, &stale_legacy, &live_job, &supervisor] {
+            fs::create_dir(d).unwrap();
+        }
+
+        let root = CgroupRoot {
+            dir: base.clone(),
+            jobs_dir: jobs.clone(),
+        };
+        root.remove_stale_jobs();
+
+        assert!(!stale_new.exists());
+        assert!(!stale_legacy.exists());
+        assert!(live_job.exists());
+        assert!(supervisor.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

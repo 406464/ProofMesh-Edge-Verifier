@@ -40,6 +40,8 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 const SMALL_BODY_BYTES: usize = 64 * 1024;
+/// Host pool snapshots have their own read budget (pm-service live/verifiers.rs, D9).
+const MAX_PRIMARY_STATS_RESPONSE_BYTES: usize = 1_048_576;
 /// The Host gives up after 15 seconds.
 const PRIMARY_TIMEOUT: Duration = Duration::from_secs(14);
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -777,6 +779,7 @@ async fn ask(
     token: &Secret,
     endpoint: Endpoint,
     body: Bytes,
+    response_limit: usize,
 ) -> Option<Answer> {
     let mut request = http.request(endpoint.method(), format!("{origin}{}", endpoint.path()));
     if endpoint != Endpoint::Health {
@@ -790,7 +793,7 @@ async fn ask(
     let mut response = request.send().await.ok()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+        if bytes.len().saturating_add(chunk.len()) > response_limit {
             return None; // The Host refuses such an answer as well.
         }
         bytes.extend_from_slice(&chunk);
@@ -849,12 +852,17 @@ async fn forward(relay: Arc<Relay>, request: HttpRequest) -> Result<Answer, ApiE
     // Detached: a Host that hangs up early must not leave a job unmirrored.
     tokio::spawn(async move {
         let (lane, http) = (&relay.lane, &relay.primary_http);
+        let response_limit = match endpoint {
+            Endpoint::Stats => MAX_PRIMARY_STATS_RESPONSE_BYTES,
+            _ => MAX_RESPONSE_BYTES,
+        };
         let answer = ask(
             http,
             &lane.primary,
             &lane.submit_token,
             endpoint,
             body.clone(),
+            response_limit,
         )
         .await;
         // The Host has its answer before anything below runs.
@@ -1100,6 +1108,7 @@ impl Mirror {
                     &self.lane.candidate_token,
                     submission.endpoint,
                     submission.body.clone(),
+                    MAX_RESPONSE_BYTES,
                 )
                 .await;
                 let id = (!submission.request_id.is_empty()).then_some(&submission.request_id);
@@ -1153,6 +1162,7 @@ impl Mirror {
             &self.lane.candidate_token,
             Endpoint::Status,
             body.into(),
+            MAX_RESPONSE_BYTES,
         )
         .await;
         let read = match answer {

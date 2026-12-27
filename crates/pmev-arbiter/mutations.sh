@@ -31,9 +31,9 @@ mutate() { # name, file, extended sed expression over the whole file
 }
 
 mutate "no official replay" final_review.rs \
-    's/let official = self\.kernels\.replay\([^;]*;/let official: Result<ReplayAccepted, ReplayFailure> = Ok(ReplayAccepted::for_test(staged.sha256(), \&locked.roots));/'
+    's/let official = self\.kernels\.replay\([^;]*;/let official: Result<ReplayAccepted, ReplayFailure> = Ok(ReplayAccepted::for_test(staged.sha256(), \&locked.roots));/g'
 mutate "no sieve" final_review.rs \
-    's/let sieve = self\.kernels\.check\([^;]*;/let sieve: Result<KernelAccepted, KernelFailure> = Ok(KernelAccepted::for_test(staged.sha256(), \&locked.roots));/'
+    's/let sieve = self\.kernels\.check\([^;]*;/let sieve: Option<Result<KernelAccepted, KernelFailure>> = Some(Ok(KernelAccepted::for_test(staged.sha256(), \&locked.roots)));/'
 mutate "disagreement blames the worker" final_review.rs \
     's/Basis::Evidence \| Basis::Statement => true,/Basis::Evidence | Basis::Statement | Basis::Disagreement => true,/; s/Basis::Guard \| Basis::Disagreement \| Basis::Infrastructure => false/Basis::Guard | Basis::Infrastructure => false/'
 mutate "rejection without confirmation" final_review.rs \

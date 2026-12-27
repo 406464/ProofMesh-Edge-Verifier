@@ -22,6 +22,9 @@ pub(crate) struct Inner {
     pub jobs: VecDeque<ClaimAssignment>,
     pub heartbeats: Vec<HeartbeatRequest>,
     pub claims: Vec<ClaimRequest>,
+    claim_times: Vec<Instant>,
+    pending_claims: usize,
+    peak_claims: usize,
     pub starts: Vec<LeaseRef>,
     /// 记下开工之后、答复之前等待的时间。
     pub start_delay: Duration,
@@ -38,6 +41,8 @@ pub(crate) struct Inner {
     pub cancel: bool,
     pub drain: bool,
     pub custody: Option<CustodyChallenge>,
+    pub min_trust_root_version: Option<u64>,
+    pub trust_root_base_url: Option<String>,
     pub lease_ms: u64,
     pub poll_ms: u64,
     /// 收到的凭证块，以及每次分块请求带的序号。
@@ -245,21 +250,28 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
                 prewarm_packs: Vec::new(),
+                min_trust_root_version: state.min_trust_root_version,
+                trust_root_base_url: state.trust_root_base_url.clone(),
             }
             .encode()
         }
         PATH_CLAIM => {
             state.claims.push(ClaimRequest::decode(body).unwrap());
+            state.claim_times.push(Instant::now());
+            state.pending_claims += 1;
+            state.peak_claims = state.peak_claims.max(state.pending_claims);
             let until = Instant::now() + Duration::from_millis(state.poll_ms);
             loop {
                 if let Some(mut job) = state.jobs.pop_front() {
+                    state.pending_claims -= 1;
                     job.lease.expires_at_ms = system_now_ms() + state.lease_ms;
                     break job.encode();
                 }
-                drop(state);
                 if Instant::now() >= until {
+                    state.pending_claims -= 1;
                     return Ok(None);
                 }
+                drop(state);
                 thread::sleep(Duration::from_millis(5));
                 state = lock(inner);
             }
@@ -607,6 +619,74 @@ fn a_job_runs_from_claim_to_submission() {
 }
 
 #[test]
+fn empty_claim_delay_is_short_and_only_for_early_replies() {
+    let center = Center::new();
+    let engine = FakeEngine::new(|_, _| passed());
+    let host = FakeHost::default();
+    let shutdown = AtomicBool::new(false);
+    let mut runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        profile(),
+        quick(),
+        &shutdown,
+    );
+    runner.settings.claim_wait_secs = 2;
+    let base = runner.settings.backoff_base;
+    for _ in 0..5 {
+        let delay = runner.empty_claim_delay(Duration::from_millis(120));
+        assert!((base / 2..=base).contains(&delay));
+    }
+    for elapsed in [1, 2, 3] {
+        assert_eq!(
+            runner.empty_claim_delay(Duration::from_secs(elapsed)),
+            Duration::ZERO
+        );
+    }
+    runner.settings.claim_wait_secs = 0;
+    assert_eq!(runner.empty_claim_delay(Duration::ZERO), Duration::ZERO);
+}
+
+#[test]
+fn one_poll_per_node_backs_off_on_early_empty_then_fills_all_slots() {
+    for slots in [1, 2, 8] {
+        let center = Center::new();
+        let engine = FakeEngine::new(until_cancelled);
+        let settings = Settings {
+            slots,
+            claim_wait_secs: MAX_CLAIM_WAIT_SECS,
+            backoff_base: Duration::from_millis(200),
+            ..quick()
+        };
+        let min_backoff = settings.backoff_base / 2;
+        drive(&center, &engine, &FakeHost::default(), settings, |_| {
+            center.wait("second claim", |inner| inner.claims.len() >= 2);
+            center.with(|inner| {
+                // 第一次空答远早于请求的等待上限，其他空槽也必须遵守退避。
+                let interval = inner.claim_times[1] - inner.claim_times[0];
+                assert_eq!(inner.peak_claims, 1, "{slots} slots");
+                assert!(
+                    interval >= Duration::from_millis(inner.poll_ms) + min_backoff,
+                    "{slots} slots: {interval:?}"
+                );
+                inner.jobs.extend((1..=u64::from(slots)).map(job));
+            });
+            // 每个任务均等到停机才结束，必须交出领单权才能填满其余槽位。
+            wait_until("all jobs executing", PATIENCE, || {
+                engine.executed() == usize::from(slots)
+            });
+            center.with(|inner| {
+                assert_eq!(inner.peak_claims, 1);
+                assert_eq!(inner.pending_claims, 0);
+                assert_eq!(inner.starts.len(), usize::from(slots));
+            });
+        });
+        assert_eq!(engine.live.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
 fn slots_run_in_parallel_within_the_memory_budget() {
     let center = Center::new();
     center.with(|inner| {
@@ -695,6 +775,84 @@ fn a_cap_derived_from_the_claim_still_fits_when_the_job_arrives() {
         host.free_mb.store(u64::from(first), Ordering::SeqCst);
         assert!(runner.reserve(first).is_none(), "{case}");
     }
+}
+
+#[test]
+fn cumulative_memory_reservation_enforces_60_percent_available_cap() {
+    // 复现审查发现 O3：32 GiB 总内存、20 GiB 可用时，60% 规则上限为 12 GiB。
+    // 第一个槽预留 12 GiB 后，第二个槽即使主机尚未扣减可用内存，也不能再预留 4.8 GiB。
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let shutdown = AtomicBool::new(false);
+    let host = FakeHost {
+        total_mb: 32_768,
+        free_mb: AtomicU64::new(20_000),
+        ..FakeHost::default()
+    };
+    let settings = Settings {
+        slots: 3,
+        ..quick()
+    };
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        profile(),
+        settings,
+        &shutdown,
+    );
+
+    let first = runner
+        .reserve(12_000)
+        .expect("12_000 MiB fits 60% of 20_000");
+    assert!(
+        runner.reserve(4_800).is_none(),
+        "second slot must not push cumulative reservation past 60% of available memory"
+    );
+    assert!(runner.reserve(256).is_none());
+    drop(first);
+
+    // 部分拆分时，合计仍不得超过 60%（12_000 MiB）。
+    let a = runner.reserve(8_000).expect("8_000 MiB fits");
+    assert!(runner.reserve(4_001).is_none());
+    let b = runner.reserve(4_000).expect("8_000 + 4_000 == 12_000 fits");
+    assert!(runner.reserve(256).is_none());
+    drop((a, b));
+
+    // 可用内存很高时，受限于总内存 50%（16_384 MiB）。
+    host.free_mb.store(30_000, Ordering::SeqCst);
+    let c = runner.reserve(10_000).expect("10_000 MiB fits");
+    assert!(runner.reserve(6_385).is_none());
+    let d = runner
+        .reserve(6_384)
+        .expect("10_000 + 6_384 == 16_384 fits");
+    drop((c, d));
+}
+
+#[test]
+fn missing_trust_root_fails_closed_when_center_requires_minimum_version() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.min_trust_root_version = Some(1);
+        inner.jobs.push_back(job(1));
+    });
+    // FakeEngine 未配置信任根（trust_root_version() == None）。
+    let engine = FakeEngine::new(|_, _| passed());
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        wait_until("two heartbeats while outdated", PATIENCE, || {
+            center.with(|inner| inner.heartbeats.len() >= 2)
+        });
+        center.with(|inner| {
+            assert!(inner.claims.is_empty(), "must not claim without trust root");
+            assert_eq!(inner.heartbeats[0].trust_root_version, None);
+            assert_eq!(inner.heartbeats[1].sandbox_slots_free, 0);
+            // 清除要求后恢复领单。
+            inner.min_trust_root_version = None;
+        });
+        center.wait("submission after requirement cleared", |inner| {
+            !inner.submissions.is_empty()
+        });
+    });
 }
 
 // ---------------------------------------------------------------- 断网
@@ -1145,23 +1303,62 @@ fn shutdown_reports_a_started_job_as_a_fault() {
 
 #[test]
 fn shutdown_is_prompt_offline_and_returns_late_claims() {
+    for slots in [1, 2, 8] {
+        let center = Center::new();
+        center.with(|inner| inner.poll_ms = 4_000);
+        let engine = FakeEngine::new(|_, _| passed());
+        let mut asked = Instant::now();
+        let settings = Settings { slots, ..quick() };
+        drive(&center, &engine, &FakeHost::default(), settings, |_| {
+            center.wait("claim", |inner| !inner.claims.is_empty());
+            asked = Instant::now();
+        });
+        // 长轮询还挂着，不应拖住退出。等待领单权的槽位也不能再发请求。
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            asked.elapsed()
+        );
+        center.with(|inner| inner.jobs.push_back(job(1)));
+        center.wait("decline", |inner| !inner.declines.is_empty());
+        center.with(|inner| {
+            assert_eq!(inner.claims.len(), 1);
+            assert_eq!(inner.declines, [DeclineReason::ShuttingDown]);
+        });
+        assert_eq!(engine.executed(), 0);
+    }
+}
+
+#[test]
+fn shutdown_during_claim_returns_the_assignment_before_start() {
     let center = Center::new();
     center.with(|inner| inner.poll_ms = 4_000);
     let engine = FakeEngine::new(|_, _| passed());
-    let mut asked = Instant::now();
-    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
-        center.wait("claim", |inner| !inner.claims.is_empty());
-        asked = Instant::now();
-    });
-    // 长轮询还挂着，不应拖住退出。
-    assert!(
-        asked.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        asked.elapsed()
+    let settings = Settings {
+        slots: 8,
+        ..quick()
+    };
+    drive(
+        &center,
+        &engine,
+        &FakeHost::default(),
+        settings,
+        |shutdown| {
+            center.wait("claim", |inner| !inner.claims.is_empty());
+            center.with(|inner| {
+                shutdown.store(true, Ordering::SeqCst);
+                inner.jobs.push_back(job(1));
+            });
+        },
     );
-    center.with(|inner| inner.jobs.push_back(job(1)));
-    center.wait("decline", |inner| !inner.declines.is_empty());
-    center.with(|inner| assert_eq!(inner.declines, [DeclineReason::ShuttingDown]));
+    center.wait("claim outcome", |inner| {
+        !inner.declines.is_empty() || !inner.starts.is_empty()
+    });
+    center.with(|inner| {
+        assert_eq!(inner.claims.len(), 1);
+        assert_eq!(inner.declines, [DeclineReason::ShuttingDown]);
+        assert!(inner.starts.is_empty());
+    });
     assert_eq!(engine.executed(), 0);
 }
 

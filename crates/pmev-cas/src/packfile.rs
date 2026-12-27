@@ -81,6 +81,9 @@ pub enum PackError {
 
 use PackError::Malformed;
 
+mod ledger;
+pub use ledger::{TrustRootLedger, TrustRootLedgerError};
+
 #[cfg(any(test, feature = "publisher"))]
 pub mod signing;
 

@@ -40,6 +40,15 @@ pmev-pack merge roots - from-a from-b            # 得到 roots/root1；- 表示
        --relocator pmev-relocate --packer pmev-pack --epoch 7
    ```
 
+   如果要在已发布的基座包（或其它兄弟包）之上单独打包扩展包，用 `--reserve` 传入已有包的输出目录或 `slots.txt`（可重复），
+   底层会向 `pmev-relocate` 传递 `--reserve-slots` 锁定已有地址段而不写入扩展包自己的 `slots.txt`，保证 39-bit 地址池零碰撞：
+
+   ```sh
+   python deploy/scripts/cook_base_pack.py --lib …/ext/lib/lean --out EXT_OUT \
+       --reserve BASE_OUT/slots.txt --pack-prefix ext-e1 \
+       --relocator pmev-relocate --packer pmev-pack --epoch 1
+   ```
+
 2. 把 `*.ltoc.draft` 交给各持钥人。每人在离线机器上签名：
 
    ```sh

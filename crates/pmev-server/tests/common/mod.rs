@@ -433,6 +433,7 @@ pub fn first_heartbeat(worker_id: &str) -> HeartbeatRequest {
         sandbox_slots_free: 1,
         p2p: P2pStatus {
             iroh_node_id: None,
+            listen_port: None,
             nat_type: NatType::Cone,
             uplink_kbps: 20_000,
             upload_limit_kbps: 4_000,
@@ -440,6 +441,7 @@ pub fn first_heartbeat(worker_id: &str) -> HeartbeatRequest {
         cache: CacheReport::default(),
         profile: Some(node_profile()),
         custody_response: None,
+        trust_root_version: None,
     }
 }
 

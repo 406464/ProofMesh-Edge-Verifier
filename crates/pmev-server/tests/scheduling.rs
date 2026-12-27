@@ -228,6 +228,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
     let environment = EdgeEnvironment {
         toolchain: TOOLCHAIN.into(),
         base_packs: vec![pack.public.clone()],
+        extension_packs: vec![],
     };
     let edge = EdgeConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -245,6 +246,9 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         max_kproof_bytes: 64 << 20,
         upload_stall: Duration::from_secs(120),
         pack_trust: Some(pack.trust.clone()),
+        trust_root_base_url: None,
+        min_trust_root_version: None,
+        module_indexes: Arc::default(),
     };
     // A server that was just stopped may take a moment to let go of the store.
     let end = Instant::now() + Duration::from_secs(20);
@@ -668,6 +672,7 @@ async fn every_forged_digest_is_caught() {
     let environment = EdgeEnvironment {
         toolchain: TOOLCHAIN.into(),
         base_packs: vec![rig.pack.public.clone()],
+        extension_packs: vec![],
     };
     let scheduler = Scheduler::new(
         rig.store.clone(),

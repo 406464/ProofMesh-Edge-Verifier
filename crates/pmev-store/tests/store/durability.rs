@@ -24,7 +24,7 @@ fn crash_child() {
     f.store
         .register_worker(profile("a", pmev_contract::tier::MemoryTier::T1_16G), T0)
         .unwrap();
-    for n in 0.. {
+    for n in 0u64..=u64::MAX {
         let id = format!("r{n}");
         f.enqueue(&id);
         println!("ACK enqueued {id}");
@@ -119,6 +119,74 @@ fn leases_and_central_work_survive_a_restart() {
         .renew(&running.lease_ref(), "a", TTL, T0 + 1)
         .unwrap();
     f.submit(&running, kproof(), T0 + 2).unwrap();
+}
+
+#[test]
+fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
+    let f = Fixture::new();
+    f.enqueue("done");
+    let done = f.run("a", T0);
+    f.submit(&done, kproof(), T0).unwrap();
+    f.settle(&done, Outcome::Passed, None, T0).unwrap();
+    let history = f.store.lease_history(LANE, "done").unwrap();
+    let status = f.store.job_status(LANE, "done").unwrap().unwrap();
+    assert!(status.view.signed.is_some());
+    for id in ["first", "second", "third"] {
+        f.enqueue(id);
+        f.submit(&f.run("a", T0), kproof(), T0).unwrap();
+    }
+    f.enqueue("queued");
+    // Roll the on-disk schema back to v1 so reopening exercises v1 -> v2 -> v3
+    // with completed (immutable), verifying_central, and queued rows present.
+    f.sql()
+        .execute_batch(
+            "DROP INDEX idx_leases_pending_verifications;
+             DROP INDEX idx_jobs_dispatch;
+             DROP INDEX idx_jobs_waiting;
+             ALTER TABLE jobs DROP COLUMN queue_at_ms;
+             CREATE INDEX idx_jobs_dispatch
+                 ON jobs (lane_id, capability, min_memory_tier, priority DESC, created_at_ms)
+                 WHERE state = 'queued' AND canary_kind IS NULL;
+             CREATE INDEX idx_jobs_waiting
+                 ON jobs (lane_id, priority DESC, created_at_ms)
+                 WHERE state = 'queued' AND canary_kind IS NULL;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    let pending = f.store.pending_verifications(None, 10).unwrap();
+    assert_eq!(pending.len(), 3);
+
+    let f = f.reopen();
+    let version: i64 = f
+        .sql()
+        .query_row(
+            "SELECT user_version FROM pragma_user_version, pragma_index_list('job_leases')
+             WHERE name = 'idx_leases_pending_verifications' AND partial = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 6);
+    assert_eq!(f.store.lease_history(LANE, "done").unwrap(), history);
+    assert_eq!(f.store.job_status(LANE, "done").unwrap(), Some(status));
+    let waiting = f.store.waiting_jobs(LANE, None, 10, T0).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].request_id, "queued");
+    assert_eq!(waiting[0].created_at_ms, T0);
+
+    let mut after = None;
+    for expected in pending.chunks(2) {
+        let page = f.store.pending_verifications(after, 2).unwrap();
+        assert_eq!(page, expected);
+        for item in page {
+            f.settle(&item.lease, Outcome::Passed, None, T0 + TTL)
+                .unwrap();
+        }
+        after = Some(expected.last().unwrap().lease.lease_id.as_str());
+    }
+    let f = f.reopen();
+    assert!(f.store.pending_verifications(None, 10).unwrap().is_empty());
+    f.store.integrity_check().unwrap();
 }
 
 #[test]
@@ -241,6 +309,29 @@ fn pruning_is_explicit_and_keeps_shared_payloads() {
 }
 
 #[test]
+fn striped_prune_and_sweep_handle_many_files_and_optimize() {
+    let f = Fixture::new();
+    f.enqueue("live");
+    // Limit 0 and idle windows must be no-ops.
+    assert_eq!(f.store.prune_settled(T0 + 10, 0).unwrap(), []);
+    assert_eq!(f.store.prune_settled(T0 + 10, 128).unwrap(), []);
+
+    // Create 40 orphan blobs spanning all 16 payload lock stripes and multiple chunks.
+    let blobs_dir = f.dir.path().join("blobs/payloads");
+    for i in 0..40u32 {
+        fs::write(
+            blobs_dir.join(format!("{}.zst", sha(&format!("orphan-{i}")))),
+            b"x",
+        )
+        .unwrap();
+    }
+    assert_eq!(f.store.sweep_payloads().unwrap(), 40);
+    f.store.load_payload(LANE, "live").unwrap();
+    f.store.optimize().unwrap();
+    f.store.integrity_check().unwrap();
+}
+
+#[test]
 fn payloads_of_another_encoding_are_compared_by_content() {
     let f = Fixture::new();
     f.enqueue("r");
@@ -295,7 +386,7 @@ fn refuses_shared_foreign_and_newer_databases() {
         open(dir.path()),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 1
+            supported: 4
         })
     );
 

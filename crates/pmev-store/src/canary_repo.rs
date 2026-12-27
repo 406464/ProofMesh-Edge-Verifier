@@ -138,13 +138,15 @@ impl Store {
         check(job.schedule.canary_kind.is_some(), "canary_kind is missing")?;
         let now = int(now_ms)?;
         let (job, bytes) = prepare_job(job)?;
-        let _held = self.inner.payloads.hold();
+        let _held = self.inner.payloads.hold_one(&job.sha256);
         self.inner.payloads.put(&job.sha256, &bytes)?;
         self.write(Durability::Normal, move |conn, ctx| {
             let taken: bool = conn
                 .prepare_cached(
                     "SELECT EXISTS (SELECT 1 FROM canaries WHERE canary_id = ?1)
-                         OR EXISTS (SELECT 1 FROM jobs WHERE content_sha256 = ?2)
+                         OR EXISTS (SELECT 1 FROM jobs
+                                    WHERE SUBSTR(content_sha256, 1, 16) = SUBSTR(?2, 1, 16)
+                                      AND content_sha256 = ?2)
                          OR EXISTS (SELECT 1 FROM jobs WHERE lane_id = ?3 AND request_id = ?4)",
                 )?
                 .query_row(
@@ -411,7 +413,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<LeanPayload>> {
         // Keeps `prune_settled` from removing the files in between.
-        let _held = self.inner.payloads.hold();
+        let _held = self.inner.payloads.hold_all();
         let digests: Vec<String> = self.read(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT payload_sha256 FROM jobs

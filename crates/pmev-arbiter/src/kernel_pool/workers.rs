@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 use super::process::{Fault, LineProcess, Watch};
 
+/// Grace window before confirming a soft high-watermark recycle, giving allocators such as
+/// mimalloc (`MIMALLOC_PURGE_DELAY=200`) time to return freed segments to the OS so transient
+/// heavy-proof spikes do not trigger unnecessary restarts.
+const RECYCLE_PURGE_GRACE: Duration = Duration::from_millis(300);
+
 /// Bounds of one pool. All of them are finite on purpose.
 #[derive(Debug, Clone)]
 pub struct PoolLimits {
@@ -22,6 +27,14 @@ pub struct PoolLimits {
     pub ping_timeout: Duration,
     /// Per process. Sampled about ten times a second, so short peaks can exceed it.
     pub memory_limit_bytes: u64,
+    /// Optional soft RSS ceiling checked AFTER a process finishes serving (or on idle ping).
+    /// When strictly above the process's freshly-warmed baseline, exceeding this ceiling after
+    /// [`RECYCLE_PURGE_GRACE`] cleanly replaces the worker without recording an error or backoff.
+    pub recycle_memory_bytes: Option<u64>,
+    /// Optional soft RSS growth ceiling above each worker's freshly-warmed baseline.
+    /// Automatically prevents a single giant proof from leaving a resident kernel bloated for
+    /// hours, while remaining immune to boot-thrash loops on any base size.
+    pub recycle_growth_bytes: Option<u64>,
     pub backoff_min: Duration,
     pub backoff_max: Duration,
 }
@@ -31,6 +44,12 @@ impl PoolLimits {
         let sane = (1..=64).contains(&self.workers)
             && self.max_waiting <= 100_000
             && self.memory_limit_bytes > 0
+            && self
+                .recycle_memory_bytes
+                .is_none_or(|b| b > 0 && b <= self.memory_limit_bytes)
+            && self
+                .recycle_growth_bytes
+                .is_none_or(|b| b > 0 && b <= self.memory_limit_bytes)
             && self.backoff_min > Duration::ZERO
             && self.backoff_min <= self.backoff_max
             && [
@@ -48,6 +67,16 @@ impl PoolLimits {
         } else {
             Err("pool limits must be positive and bounded".into())
         }
+    }
+
+    pub(crate) fn should_soft_recycle(&self, used: u64, baseline: u64) -> bool {
+        let over_abs = self
+            .recycle_memory_bytes
+            .is_some_and(|cap| baseline < cap && used > cap);
+        let over_growth = self
+            .recycle_growth_bytes
+            .is_some_and(|growth| baseline > 0 && used > baseline.saturating_add(growth));
+        over_abs || over_growth
     }
 }
 
@@ -436,8 +465,35 @@ impl<E: Engine> Shared<E> {
             Slot::Returned {
                 mut process,
                 keep: true,
-            } => match process.check_memory(self.limits.memory_limit_bytes) {
-                Ok(()) => (Slot::Idle(process, Instant::now()), None),
+            } => match process.sample_memory_within(self.limits.memory_limit_bytes) {
+                Ok(used) => {
+                    let baseline = process.baseline_memory();
+                    if self.limits.should_soft_recycle(used, baseline) {
+                        if !self.wait_purge_grace() {
+                            drop(process);
+                            (Slot::Down, None)
+                        } else {
+                            match process.sample_memory_within(self.limits.memory_limit_bytes) {
+                                Ok(settled)
+                                    if self.limits.should_soft_recycle(settled, baseline) =>
+                                {
+                                    // Graceful high-watermark recycle: drop swollen process before
+                                    // opening the slot so generations never overlap; leave
+                                    // `last_error` untouched and `failures = 0` (no backoff).
+                                    drop(process);
+                                    (Slot::Down, None)
+                                }
+                                Ok(_) => (Slot::Idle(process, Instant::now()), None),
+                                Err(fault) => {
+                                    drop(process);
+                                    (Slot::Down, Some(fault.to_string()))
+                                }
+                            }
+                        }
+                    } else {
+                        (Slot::Idle(process, Instant::now()), None)
+                    }
+                }
                 Err(fault) => {
                     drop(process);
                     (Slot::Down, Some(fault.to_string()))
@@ -478,6 +534,20 @@ impl<E: Engine> Shared<E> {
         false
     }
 
+    /// Waits [`RECYCLE_PURGE_GRACE`] without blocking shutdown. False when the pool is stopping.
+    fn wait_purge_grace(&self) -> bool {
+        let deadline = Instant::now() + RECYCLE_PURGE_GRACE;
+        let mut state = self.lock();
+        while !self.stopping() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            state = self.wait(state, left);
+        }
+        false
+    }
+
     fn launch(&self) -> Result<LineProcess, Fault> {
         let _turn = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
         if self.stopping() {
@@ -487,7 +557,8 @@ impl<E: Engine> Shared<E> {
         let mut process = LineProcess::spawn(self.engine.command())?;
         self.engine
             .await_ready(&mut process, self.limits.startup_timeout, self.watch())?;
-        process.check_memory(self.limits.memory_limit_bytes)?;
+        let baseline = process.sample_memory_within(self.limits.memory_limit_bytes)?;
+        process.set_baseline_memory(baseline);
         Ok(process)
     }
 

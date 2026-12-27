@@ -6,31 +6,37 @@
 
 use crate::config::{LaneConfig, PlansConfig};
 use crate::http_util::{
-    json, parse_json, raw_json, read_body, ApiError, BlockingGate, TokenDigest,
+    json, parse_json, raw_json, read_body, stopped, ApiError, BlockingGate, TokenDigest,
 };
 use crate::metrics::Metrics;
 use crate::now_ms;
 use crate::plans::{read_plan, PlanError};
 use axum::body::Body;
 use axum::extract::{Request as HttpRequest, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use pmev_arbiter::guard_v2::{guard, GuardInput};
 use pmev_contract::edge_v2::TrustState;
 use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{
-    is_valid_identifier, EnqueueAck, EnqueueStatus, LeanPayload, LeanPlan, Request, StatusRequest,
-    DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES, MAX_RESPONSE_BYTES,
+    is_valid_identifier, sanitize_detail, EnqueueAck, EnqueueStatus, FailureClass, JobState,
+    LeanPayload, LeanPlan, Request, StatusRequest, DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES,
+    MAX_RESPONSE_BYTES,
 };
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
-use pmev_store::{JobSchedule, LaneStats, NewJob, Store, StoreError, WorkerRecord};
+use pmev_store::{
+    HostStats, JobSchedule, NewJob, Store, StoreError, WorkerRecord, PRIORITY_FAST, PRIORITY_GLUE,
+    PRIORITY_NORMAL,
+};
 use serde::Serialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
-use tokio::time::timeout;
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::time::{timeout, Instant};
 
 const SMALL_BODY_BYTES: usize = 64 * 1024;
 /// Large bodies held in memory at once, per lane.
@@ -39,7 +45,90 @@ const LARGE_BODY_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const ONLINE_WINDOW_MS: u64 = 120_000;
 const LISTED_WINDOW_MS: u64 = 86_400_000;
 const MAX_LISTED_WORKERS: u32 = 2_000;
-const GLUE_PRIORITY: u8 = 100;
+/// Bounded below internal `connection_timeout (40s) - body_timeout (12s) = 28s`.
+const MAX_STATUS_WAIT_SECS: u64 = 20;
+/// Cap concurrent `/v1/status` long-polls so `/v1/enqueue-lean` is never starved.
+const MAX_STATUS_LONG_POLLS: usize = 128;
+
+/// Per-`request_id` O(1) completion wakeup registry for `/v1/status` long-polls.
+/// Eliminates both HTTP polling amplification and O(N^2) broadcast wakeups,
+/// performing ZERO intermediate SQLite reads while parked.
+#[derive(Default)]
+pub struct StatusWaiters {
+    entries: Mutex<HashMap<String, Weak<Notify>>>,
+}
+
+impl StatusWaiters {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn subscribe(self: &Arc<Self>, request_id: &str) -> StatusSubscription {
+        let notify = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.get(request_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Notify::new());
+                guard.insert(request_id.to_owned(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        StatusSubscription {
+            registry: Arc::clone(self),
+            request_id: request_id.to_owned(),
+            notify: Some(notify),
+        }
+    }
+
+    /// Wakes only the long-poll waiter(s) subscribed to `request_id`.
+    pub fn notify_request(&self, request_id: &str) {
+        let notify = {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get(request_id).and_then(Weak::upgrade)
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+}
+
+pub struct StatusSubscription {
+    registry: Arc<StatusWaiters>,
+    request_id: String,
+    notify: Option<Arc<Notify>>,
+}
+
+impl StatusSubscription {
+    fn notify(&self) -> &Notify {
+        self.notify.as_ref().expect("active status subscription")
+    }
+}
+
+impl Drop for StatusSubscription {
+    fn drop(&mut self) {
+        // Drop our Arc first so `Weak::upgrade()` returns None iff we were the last
+        // waiter for this `request_id` (race-free & ABA-free cleanup).
+        drop(self.notify.take());
+        let mut guard = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .get(&self.request_id)
+            .is_some_and(|weak| weak.upgrade().is_none())
+        {
+            guard.remove(&self.request_id);
+        }
+    }
+}
 
 /// Blocking slots shared by the lanes. Reads have their own, so a burst of durable
 /// writes cannot delay `/v1/status` and `/v1/stats`.
@@ -60,6 +149,8 @@ impl Default for StoreGates {
 
 pub struct LaneState {
     id: String,
+    idle_lane: String,
+    pool_accepts_drafts: bool,
     capability: String,
     environment: String,
     accepts_drafts: bool,
@@ -73,6 +164,14 @@ pub struct LaneState {
     metrics: Arc<Metrics>,
     /// Wakes edge long polls after a job was committed.
     wake: Arc<Notify>,
+    /// Wakes the verdict settler after an enqueue-time guard rejection.
+    settle: Option<Arc<Notify>>,
+    /// Targeted O(1) wakeup registry for `/v1/status` long-polls.
+    status_waiters: Arc<StatusWaiters>,
+    /// Bounds concurrent `/v1/status` long-polls per lane.
+    long_poll_slots: Semaphore,
+    /// Exits parked `/v1/status` long-polls immediately on server shutdown.
+    shutdown: watch::Receiver<bool>,
 }
 
 type Lane = Arc<LaneState>;
@@ -86,9 +185,44 @@ impl LaneState {
         metrics: Arc<Metrics>,
         wake: Arc<Notify>,
     ) -> Lane {
+        let (_tx, shutdown) = watch::channel(false);
+        Self::for_pool(
+            config,
+            std::slice::from_ref(config),
+            store,
+            gates,
+            body_timeout,
+            metrics,
+            wake,
+            None,
+            StatusWaiters::new(),
+            shutdown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_pool(
+        config: &LaneConfig,
+        lanes: &[LaneConfig],
+        store: Store,
+        gates: StoreGates,
+        body_timeout: Duration,
+        metrics: Arc<Metrics>,
+        wake: Arc<Notify>,
+        settle: Option<Arc<Notify>>,
+        status_waiters: Arc<StatusWaiters>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Lane {
+        // Prefer an L1 listener for idle nodes, independently of URL order.
+        let idle = lanes
+            .iter()
+            .min_by_key(|lane| (!lane.lane.is_l1_family(), &lane.id))
+            .unwrap_or(config);
         let l1_family = config.lane.is_l1_family();
         Arc::new(Self {
             id: config.id.clone(),
+            idle_lane: idle.id.clone(),
+            pool_accepts_drafts: idle.lane.is_l1_family(),
             capability: config.capability.clone(),
             environment: config.environment.clone(),
             accepts_drafts: l1_family,
@@ -101,6 +235,10 @@ impl LaneState {
             body_timeout,
             metrics,
             wake,
+            settle,
+            status_waiters,
+            long_poll_slots: Semaphore::new(MAX_STATUS_LONG_POLLS),
+            shutdown,
         })
     }
 
@@ -110,9 +248,43 @@ impl LaneState {
                 || (drafts && self.accepts_drafts && request.capability == DRAFT_CAPABILITY))
     }
 
-    /// Blocking.
+    /// Blocking; invoked exclusively through `lane.gates.writes.run(...)`
+    /// (`tokio::task::spawn_blocking`), so enqueue-time `guard_v2::guard()` source scans
+    /// (up to 2 MiB) never stall Tokio async worker threads.
     fn enqueue(&self, envelope: String, payload: LeanPayload) -> Result<EnqueueAck, ApiError> {
         let schedule = schedule(&payload.request);
+        let is_draft = payload.request.capability == DRAFT_CAPABILITY;
+        let can_fast_reject = is_draft || self.settle.is_some();
+        if can_fast_reject {
+            if let Err(rejection) = guard(&GuardInput::from_payload(&payload)) {
+                if rejection.class == FailureClass::ProofRejected {
+                    let detail = sanitize_detail(&rejection.detail).unwrap_or_default();
+                    let request_id = payload.request.request_id.clone();
+                    let ack = self
+                        .store
+                        .enqueue_rejected(
+                            NewJob {
+                                lane_id: self.id.clone(),
+                                payload,
+                                request_envelope: Some(envelope),
+                                schedule,
+                            },
+                            &detail,
+                            now_ms(),
+                        )
+                        .map_err(store_error)?;
+                    if ack.status == EnqueueStatus::Enqueued {
+                        // Wake parked `/v1/status` long-poll waiters immediately on sync
+                        // guard rejection instead of letting them wait out the 20s window.
+                        self.status_waiters.notify_request(&request_id);
+                        if let Some(settle) = &self.settle {
+                            settle.notify_one();
+                        }
+                    }
+                    return Ok(ack);
+                }
+            }
+        }
         let ack = self
             .store
             .enqueue(
@@ -138,10 +310,23 @@ impl LaneState {
 ///
 /// The budget counts from the first start and ends in a signed `infra_fault`. A job
 /// nobody started keeps waiting (D29).
+///
+/// Four-band priority schedule reusing `idx_jobs_waiting (lane_id, priority DESC, queue_at_ms)`:
+/// - `PRIORITY_GLUE` (100): Host-blocking glue checks.
+/// - `PRIORITY_FAST` (50): Interactive drafts (and `center_only` refutation confirmations).
+/// - `PRIORITY_NORMAL` (20): Fresh formal leaf jobs (strictly above timeout retries and
+///   `PRIORITY_BACKGROUND = 0` demoted repeat timeouts).
 fn schedule(request: &Request) -> JobSchedule {
     let glue = request.capability == "lean4:l1-glue" || request.bench_id == "lean4-glue";
+    let priority = if glue {
+        PRIORITY_GLUE
+    } else if request.capability == DRAFT_CAPABILITY {
+        PRIORITY_FAST
+    } else {
+        PRIORITY_NORMAL
+    };
     JobSchedule {
-        priority: if glue { GLUE_PRIORITY } else { 0 },
+        priority,
         escalation_allowed: !glue,
         run_budget_ms: Some(if glue { GLUE_BUDGET_MS } else { LEAF_BUDGET_MS }),
         ..JobSchedule::default()
@@ -154,7 +339,7 @@ pub fn store_error(error: StoreError) -> ApiError {
     match error {
         StoreError::RequestConflict => ApiError::CONFLICT,
         StoreError::CapacityExceeded => ApiError::CAPACITY,
-        StoreError::Busy | StoreError::Closed => ApiError::BUSY,
+        StoreError::Busy | StoreError::ReadTimeout | StoreError::Closed => ApiError::BUSY,
         StoreError::Invalid(_) => ApiError::INVALID,
         StoreError::UnknownJob | StoreError::UnknownWorker => ApiError::NOT_FOUND,
         // Reported once by the reaper. The Host asks again later.
@@ -320,25 +505,87 @@ fn envelope(request: &Request) -> Result<String, ApiError> {
     serde_json::to_string(request).map_err(|_| ApiError::INTERNAL)
 }
 
-async fn status(State(lane): State<Lane>, body: Body) -> Result<Response, ApiError> {
+async fn read_status_view(
+    lane: &Lane,
+    request_id: &str,
+) -> Result<pmev_contract::pm_v1::StatusView, ApiError> {
+    let reader = lane.clone();
+    let req_id = request_id.to_owned();
+    lane.gates
+        .reads
+        .run(move || {
+            Ok(reader
+                .store
+                .job_status(&reader.id, &req_id)
+                .map_err(store_error)?
+                .filter(|job| {
+                    !LeanLane::from_scope(
+                        &job.view.request.capability,
+                        &job.view.request.environment_id,
+                    )
+                    .is_some_and(LeanLane::is_dag)
+                })
+                .ok_or(ApiError::NOT_FOUND)?
+                .view)
+        })
+        .await
+}
+
+async fn status(
+    State(lane): State<Lane>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
     let bytes = read_body(body, SMALL_BODY_BYTES, lane.body_timeout).await?;
     let query: StatusRequest = parse_json(&bytes)?;
     if !is_valid_identifier(&query.request_id) {
         return Err(ApiError::INVALID);
     }
-    let reader = lane.clone();
-    let view = lane
-        .gates
-        .reads
-        .run(move || {
-            Ok(reader
-                .store
-                .job_status(&reader.id, &query.request_id)
-                .map_err(store_error)?
-                .ok_or(ApiError::NOT_FOUND)?
-                .view)
-        })
-        .await?;
+    let wait_secs = headers
+        .get("x-pm-wait-secs")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_STATUS_WAIT_SECS);
+    let _long_poll_permit = if wait_secs > 0 {
+        lane.long_poll_slots.try_acquire().ok()
+    } else {
+        None
+    };
+    let effective_wait = if _long_poll_permit.is_some() {
+        wait_secs
+    } else {
+        0
+    };
+    let view = if effective_wait == 0 {
+        read_status_view(&lane, &query.request_id).await?
+    } else {
+        let subscription = lane.status_waiters.subscribe(&query.request_id);
+        let deadline = Instant::now() + Duration::from_secs(effective_wait);
+        let mut shutdown = lane.shutdown.clone();
+        loop {
+            // Arm notification strictly BEFORE querying SQLite so a concurrent
+            // settlement between read and await can never be missed.
+            let notified = subscription.notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let view = read_status_view(&lane, &query.request_id).await?;
+            if matches!(view.state, JobState::Completed | JobState::Exhausted) {
+                break view;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break view;
+            };
+            // Pure event-driven park: ZERO intermediate SQLite reads while waiting!
+            tokio::select! {
+                biased;
+                () = stopped(&mut shutdown) => break view,
+                () = notified.as_mut() => continue,
+                () = tokio::time::sleep(remaining) => break view,
+            }
+        }
+    };
     let bytes = view.encode().map_err(|_| {
         // Sending it anyway would make the Host treat the verdict as forged.
         tracing::error!(lane = %lane.id, "stored job violates the status contract");
@@ -377,11 +624,11 @@ struct WorkerRow {
 
 #[derive(Serialize)]
 struct StatsAnswer {
-    online_workers: usize,
-    total_workers: usize,
-    trusted_workers: usize,
-    draft_workers: usize,
-    quarantined_workers: usize,
+    online_workers: u64,
+    total_workers: u64,
+    trusted_workers: u64,
+    draft_workers: u64,
+    quarantined_workers: u64,
     busy_slots: u64,
     total_slots: u64,
     queued_jobs: u64,
@@ -400,48 +647,43 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
             let now = now_ms();
             let stats = reader
                 .store
-                .lane_stats(&reader.id, now)
+                .host_stats(
+                    &reader.id,
+                    &reader.idle_lane,
+                    now,
+                    now.saturating_sub(LISTED_WINDOW_MS),
+                    now.saturating_sub(ONLINE_WINDOW_MS),
+                    MAX_LISTED_WORKERS,
+                )
                 .map_err(store_error)?;
-            let workers = reader
-                .store
-                .list_workers(now.saturating_sub(LISTED_WINDOW_MS), MAX_LISTED_WORKERS)
-                .map_err(store_error)?;
-            encode_stats(stats_answer(&reader, stats, workers, now))
+            encode_stats(stats_answer(&reader, stats, now))
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
 }
 
-/// Edge workers serve every lane of the process, so each lane lists all of them with
-/// the jobs they hold in this lane.
-fn stats_answer(
-    lane: &LaneState,
-    stats: LaneStats,
-    workers: Vec<WorkerRecord>,
-    now: u64,
-) -> StatsAnswer {
-    let mut rows: Vec<WorkerRow> = workers
+/// Only the detail list is sampled. Keep full-window counts through both
+/// the SQL row limit and the response byte limit.
+fn stats_answer(lane: &LaneState, stats: HostStats, now: u64) -> StatsAnswer {
+    let mut rows: Vec<_> = stats
+        .workers
         .into_iter()
-        .map(|worker| {
-            let active = stats
-                .active_by_worker
-                .get(&worker.profile.worker_id)
-                .copied()
-                .unwrap_or(0);
-            worker_row(lane, worker, active, now)
-        })
+        .map(|worker| worker_row(lane, worker.record, worker.active_jobs, now))
         .collect();
     // Stable: the most recently seen stay first within each group.
     rows.sort_by_key(|row| !row.ready);
-    let ready = || rows.iter().filter(|row| row.ready);
     StatsAnswer {
-        online_workers: ready().count(),
-        total_workers: rows.len(),
-        trusted_workers: ready().filter(|row| row.trusted).count(),
-        draft_workers: ready().filter(|row| row.participant_shared_drafts).count(),
-        quarantined_workers: rows.iter().filter(|row| row.quarantined).count(),
-        busy_slots: ready().map(|row| row.active_jobs).sum(),
-        total_slots: ready().map(|row| row.max_concurrency).sum(),
+        online_workers: stats.online_workers,
+        total_workers: stats.total_workers,
+        trusted_workers: stats.online_workers,
+        draft_workers: if lane.pool_accepts_drafts {
+            stats.online_workers
+        } else {
+            0
+        },
+        quarantined_workers: stats.quarantined_workers,
+        busy_slots: stats.busy_slots,
+        total_slots: stats.total_slots,
         queued_jobs: stats.formal.queued + stats.draft.queued,
         queued_trusted_jobs: stats.formal.queued,
         queued_draft_jobs: stats.draft.queued,
@@ -461,7 +703,8 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         _ => ("ONLINE", "HEALTHY"),
     };
     let ready = status == "ONLINE";
-    // One job per node: the memory cap of a node is sized for a single check.
+    // The worker's configured slot limit is unknown. Keep the one-slot floor
+    // and raise it only for observed concurrent work.
     let max_concurrency = active.max(1);
     WorkerRow {
         worker_id: worker.profile.worker_id,
@@ -472,7 +715,7 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         ready,
         probe_pending: online && probing,
         trusted: ready,
-        participant_shared_drafts: lane.accepts_drafts && ready,
+        participant_shared_drafts: lane.pool_accepts_drafts && ready,
         capability: lane.capability.clone(),
         environment_id: lane.environment.clone(),
         active_jobs: active,

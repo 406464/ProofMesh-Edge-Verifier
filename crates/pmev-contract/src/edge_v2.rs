@@ -53,6 +53,20 @@ pub const PATH_DECLINE: &str = "/edge/v2/decline";
 pub const PATH_SUBMIT_RESULT: &str = "/edge/v2/submit-result";
 pub const PATH_KPROOF_CHUNK: &str = "/edge/v2/kproof-chunk";
 
+/// Zero-breakage HTTP response header advertising accepted `.kproof` blob encodings
+/// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).
+pub const HEADER_ACCEPT_KPROOF_ENCODING: &str = "x-pmev-accept-kproof-encoding";
+pub const ACCEPT_KPROOF_ENCODINGS_VALUE: &str = "identity, zstd, kproof_z2";
+/// Minimum raw `.kproof` size (TCP IW10 crossing point) at which `KproofZ2` is enabled on WAN.
+pub const KPROOF_Z2_MIN_BYTES: u64 = 32 * 1024;
+
+/// Token-safe parser for `X-PMEV-Accept-Kproof-Encoding` CSV header values.
+pub fn header_accepts_kproof_z2(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|tok| tok.trim().eq_ignore_ascii_case("kproof_z2"))
+}
+
 /// Multipart part names of `submit-result` and `kproof-chunk`.
 pub const PART_META: &str = "meta";
 pub const PART_KPROOF: &str = "kproof";
@@ -72,6 +86,7 @@ pub const MAX_PREWARM_PACKS: usize = 32;
 pub const MAX_PRECOMPILED_MODULES: usize = 4_096;
 pub const MAX_SOURCE_MODULES: usize = 1_024;
 pub const MAX_P2P_PEERS: usize = 16;
+pub const MAX_P2P_PEER_ADDRS: usize = 8;
 pub const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PACK_MANIFEST_BYTES: u32 = 8 * 1024 * 1024;
 /// Ceiling for one compressed source, and for its decompressed form. Receivers
@@ -397,6 +412,10 @@ pub struct P2pStatus {
     /// Ed25519 endpoint identifier, 64 lowercase hex. `None` disables P2P.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_node_id: Option<String>,
+    /// UDP port the opted-in node listens on for P2P uploads (D37).
+    /// Must be `None` when P2P is disabled or download-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
     pub nat_type: NatType,
     pub uplink_kbps: u32,
     /// Self-imposed upload limit; at most a fifth of the uplink. Zero means the
@@ -411,9 +430,59 @@ impl P2pStatus {
             "invalid iroh_node_id",
         )?;
         check(
+            self.listen_port.is_none_or(|port| port != 0),
+            "invalid listen_port",
+        )?;
+        check(
+            self.iroh_node_id.is_some() || self.listen_port.is_none(),
+            "listen_port requires iroh_node_id",
+        )?;
+        check(
+            self.upload_limit_kbps > 0 || self.listen_port.is_none(),
+            "listen_port requires upload_limit_kbps > 0",
+        )?;
+        check(
             self.upload_limit_kbps <= self.uplink_kbps / 5,
             "upload limit exceeds 20% of the uplink",
         )
+    }
+}
+
+/// Whether `address` is a globally routable public unicast IP (RFC 6890 / D37 §3).
+///
+/// Rejects unspecified, loopback, private, link-local, CGNAT (`100.64.0.0/10`),
+/// multicast, broadcast, documentation, benchmarking, reserved IPv4 blocks, and
+/// non-global IPv6 ranges (ULA `fc00::/7`, link-local `fe80::/10`, multicast, etc.).
+pub fn is_public_unicast_ip(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let this_network = a == 0;
+            let cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            let ietf_protocol = a == 192 && b == 0 && c == 0;
+            let benchmarking = a == 198 && (b == 18 || b == 19);
+            let reserved_or_broadcast = a >= 240;
+            !(this_network
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || cgnat
+                || ietf_protocol
+                || benchmarking
+                || reserved_or_broadcast)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [s0, s1, s2, ..] = v6.segments();
+            let global_unicast_range = (s0 & 0xe000) == 0x2000;
+            let documentation = s0 == 0x2001 && s1 == 0x0db8;
+            let benchmarking = s0 == 0x2001 && s1 == 0x0002 && s2 == 0;
+            let orchid = s0 == 0x2001 && ((s1 & 0xfff0) == 0x0010 || (s1 & 0xfff0) == 0x0020);
+            global_unicast_range && !(documentation || benchmarking || orchid)
+        }
     }
 }
 
@@ -532,6 +601,9 @@ pub struct HeartbeatRequest {
     pub profile: Option<NodeProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_response: Option<CustodyResponse>,
+    /// Current pack trust root version held by the node, when configured (O1 / D42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_root_version: Option<u64>,
 }
 
 edge_message!(HeartbeatRequest, 2 * 1024 * 1024, |m| {
@@ -548,8 +620,21 @@ edge_message!(HeartbeatRequest, 2 * 1024 * 1024, |m| {
             is_hex(&r.nonce, 64) && r.digest.as_ref().is_none_or(|d| is_hex(d, 64))
         }),
         "invalid custody_response",
+    )?;
+    check(
+        m.trust_root_version.is_none_or(|v| v >= 1),
+        "trust_root_version must be >= 1",
     )
 });
+
+/// Canonical URL for the signed trust root rotation document of `version`.
+pub fn trust_root_rotation_url(base_url: &str, version: u64) -> String {
+    format!("{}/v{version}.pmroot", base_url.trim_end_matches('/'))
+}
+
+fn is_valid_trust_root_base_url(value: &str) -> bool {
+    is_valid_artifact_url(value) && !value.contains(['?', '#'])
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -566,6 +651,13 @@ pub struct HeartbeatResponse {
     /// Packs worth fetching while idle.
     #[serde(default)]
     pub prewarm_packs: Vec<PackRef>,
+    /// Minimum pack trust root version required by the center (O1 / D42).
+    /// A node holding a lower version must rotate or stop accepting pack jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_trust_root_version: Option<u64>,
+    /// Base URL where signed rotation documents (`v<N>.pmroot`) can be fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_root_base_url: Option<String>,
 }
 
 edge_message!(HeartbeatResponse, 1024 * 1024, |m| {
@@ -580,7 +672,21 @@ edge_message!(HeartbeatResponse, 1024 * 1024, |m| {
         m.prewarm_packs.len() <= MAX_PREWARM_PACKS,
         "too many prewarm packs",
     )?;
-    validate_packs(&m.prewarm_packs)
+    validate_packs(&m.prewarm_packs)?;
+    check(
+        m.min_trust_root_version.is_none_or(|v| v >= 1),
+        "min_trust_root_version must be >= 1",
+    )?;
+    check(
+        m.trust_root_base_url
+            .as_deref()
+            .is_none_or(is_valid_trust_root_base_url),
+        "invalid trust_root_base_url",
+    )?;
+    check(
+        m.trust_root_base_url.is_none() || m.min_trust_root_version.is_some(),
+        "trust_root_base_url requires min_trust_root_version",
+    )
 });
 
 // -------------------------------------------------------------------- claim
@@ -741,6 +847,47 @@ impl ExecutionSpec {
 /// 4. only then download the pack, verifying each 16 KiB group.
 ///
 /// A correctly signed pack other than the one named here is refused as well.
+/// Candidate P2P peer for a pack, handed out only to opted-in authenticated nodes (D37).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct P2pPeer {
+    /// Ed25519 endpoint identifier, 64 lowercase hex.
+    pub node_id: String,
+    /// Direct UDP socket addresses (`ip:port` or `[ipv6]:port`), derived by the server
+    /// from the authenticated connection and the peer's reported `listen_port`.
+    pub addrs: Vec<String>,
+}
+
+impl P2pPeer {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        check(is_hex(&self.node_id, 64), "invalid p2p_peers")?;
+        check(
+            (1..=MAX_P2P_PEER_ADDRS).contains(&self.addrs.len()),
+            "invalid p2p_peers",
+        )?;
+        let mut seen = BTreeSet::new();
+        for addr in &self.addrs {
+            check(
+                addr.len() <= 64 && seen.insert(addr.as_str()),
+                "invalid p2p_peers",
+            )?;
+            let parsed = addr
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| ProtocolError::new("invalid p2p_peers"))?;
+            check(parsed.port() != 0, "invalid p2p_peers")?;
+        }
+        Ok(())
+    }
+
+    pub fn socket_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.addrs
+            .iter()
+            .filter_map(|addr| addr.parse::<std::net::SocketAddr>().ok())
+            .filter(|addr| addr.port() != 0)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackRef {
@@ -755,7 +902,7 @@ pub struct PackRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictionary_url: Option<String>,
     #[serde(default)]
-    pub p2p_peers: Vec<String>,
+    pub p2p_peers: Vec<P2pPeer>,
 }
 
 impl PackRef {
@@ -778,11 +925,14 @@ impl PackRef {
     }
 }
 
-fn validate_peers(peers: &[String]) -> Result<(), ProtocolError> {
-    check(
-        peers.len() <= MAX_P2P_PEERS && peers.iter().all(|p| is_hex(p, 64)),
-        "invalid p2p_peers",
-    )
+fn validate_peers(peers: &[P2pPeer]) -> Result<(), ProtocolError> {
+    check(peers.len() <= MAX_P2P_PEERS, "invalid p2p_peers")?;
+    let mut seen_ids = BTreeSet::new();
+    for peer in peers {
+        peer.validate()?;
+        check(seen_ids.insert(peer.node_id.as_str()), "invalid p2p_peers")?;
+    }
+    Ok(())
 }
 
 fn validate_packs(packs: &[PackRef]) -> Result<(), ProtocolError> {
@@ -1105,6 +1255,8 @@ pub struct DraftPassedReport {
 pub enum BlobEncoding {
     Identity,
     Zstd,
+    /// Blocked streaming columnar `KPZ2\x02` wrapped inside one `zstd -1` stream.
+    KproofZ2,
 }
 
 /// Announces the multipart part [`PART_KPROOF`], or an upload in chunks.

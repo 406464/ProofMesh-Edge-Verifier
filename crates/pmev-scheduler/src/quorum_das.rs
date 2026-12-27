@@ -701,7 +701,7 @@ pub struct Quorum {
 
 fn random_32(rng: &mut dyn RandomSource) -> [u8; 32] {
     let mut out = [0; 32];
-    for word in out.chunks_exact_mut(8) {
+    for word in out.as_chunks_mut::<8>().0 {
         word.copy_from_slice(&rng.next_u64().to_le_bytes());
     }
     out

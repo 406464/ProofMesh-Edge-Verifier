@@ -125,12 +125,16 @@ impl InTurn {
 }
 
 impl Kernels for InTurn {
+    fn has_secondary(&self) -> bool {
+        true
+    }
+
     fn check(
         &self,
         proof: &StagedProof,
         roots: &[String],
         _: &[String],
-    ) -> Result<KernelAccepted, KernelFailure> {
+    ) -> Option<Result<KernelAccepted, KernelFailure>> {
         let mut config = self.installation.sieve_config();
         config.preload = self.preload.clone();
         config.threads = 8;
@@ -145,7 +149,7 @@ impl Kernels for InTurn {
             |pool| pool.check(proof, roots),
         );
         println!("{result:?}");
-        result
+        Some(result)
     }
 
     fn replay(
