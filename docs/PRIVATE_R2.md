@@ -56,9 +56,27 @@ PM_VERIFY_R2_UPLOADS_ENABLED=1
 - 账户源只填规范 HTTPS 源，不含桶名、路径和参数。HTTP 字面回环地址仅用于本机回环测试。包前缀与凭证前缀不得嵌套，路径段仅使用字母、数字、点、下划线和连字符。配置中始终保存无签名的稳定对象 URL。相同 Bao 根不可跨公开和私有两种可见性，也不可绑定不同元数据。
 - 链接寿命最大 3,600 秒，开启上传至少 4 秒。下载时必须比 `PM_VERIFY_EDGE_MAX_UNSTARTED_SECS` 大至少 30 秒。若冷启动时间窗超过 3,570 秒，需减小首包集合或调整试点配置。中心凭据与环境在启动时读取，轮换后重启。保留原状态目录及 `edge/r2-ticket.key`，不要在实例间混用不同数据库和票据密钥。
 
+### 在 systemd 服务上部署回传
+
+在这次 Linux 试点中，systemd 凭据目录里的文件带 ACL，显示为 `0440`，中心拒绝了直接读取。保留凭据检查。先用主机上的 `systemd-creds` 分别加密两项凭据，密文只允许 root 读取。下面是试点覆盖文件的结构，替换服务单元名和路径，令服务用户将解密后的文件复制到本服务专用的临时目录。这个目录随服务停止释放。保留上节中的账户源、桶、前缀、寿命和上传开关，删除旧的同名凭据变量。
+
+```ini
+[Service]
+LoadCredentialEncrypted=pmev-r2-id:/etc/credstore.encrypted/pmev-r2-id
+LoadCredentialEncrypted=pmev-r2-key:/etc/credstore.encrypted/pmev-r2-key
+RuntimeDirectory=pmev-private-r2
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -m 0400 /run/credentials/pmev-server.service/pmev-r2-id /run/pmev-private-r2/id
+ExecStartPre=/usr/bin/install -m 0400 /run/credentials/pmev-server.service/pmev-r2-key /run/pmev-private-r2/key
+Environment=PM_VERIFY_R2_ACCESS_KEY_ID_FILE=/run/pmev-private-r2/id
+Environment=PM_VERIFY_R2_SECRET_ACCESS_KEY_FILE=/run/pmev-private-r2/key
+```
+
+切换前按 [Caddy 例子](../deploy/caddy/Caddyfile.example) 核对两个上传路由。试点入口未携带身份的 POST 应得到 401，GET 应得到 404。若 POST 也返回 404，先检查反向代理路径和方法。只看服务健康检查会漏掉这类故障。启用直传后应再做一笔实际正式作业，核对中心回读、复核次数和签名回执。默认配置的部署可按 [连续三数小题](../deploy/pilot/consecutive/README.md) 做分支回归。
+
 ## 节点与兼容性
 
-先升级试点节点，再切换所用环境的私有包。通过心跳下发的预热清单只包含公开包。私有包在领取相应任务后下发，草稿执行者也可能获得其任务所需的包。获准执行任务的成员可以保留已下载的文件。请只分发允许该用户群持有的内容。新版 worker 对私有包禁用 P2P，包括同一内容根的已有缓存副本。
+先[登记试点节点](PILOT_ACCOUNT.md)，再切换所用环境的私有包。通过心跳下发的预热清单只包含公开包。私有包在领取相应任务后下发，草稿执行者也可能获得其任务所需的包。获准执行任务的成员可以保留已下载的文件。请只分发允许该用户群持有的内容。新版 worker 对私有包禁用 P2P，包括同一内容根的已有缓存副本。
 
 从 0.4.0 起，worker 只在领单请求中发送 `x-pmev-private-packs: r2-get-v1`。中心在分配租约前检查能力。未声明、值不符、重复声明的客户端只能领取公开环境的任务。某个环境只要有私有基础包或私有扩展包，整个环境都需要新版客户端，包括草稿。反向代理要保留这个请求头。缺少能力会得到空领单响应，不耗用任务尝试次数。该请求头只表示协议能力，任务权限仍由中心根据身份独立判断。
 

@@ -88,15 +88,21 @@ class CookTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return run.stdout
 
+    def check_modules(self, path: Path, *modules: str) -> None:
+        # Lean 4.36 can crash replaying a module and its import concurrently,
+        # even on the original files. Keep the joint import in use() above.
+        for module in modules:
+            with self.subTest(module=module):
+                run = self.tool("leanchecker", module, path=path)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_official_lean_loads_cooked_modules(self):
         self.compile("A", MODULE)
         self.compile("L", LEGACY)
         out = self.cook("one")
         cooked = out / "lib/lean"
         self.assertEqual(self.use(cooked), self.use(self.lib))
-        for module in ("A", "L"):
-            run = self.tool("leanchecker", module, path=cooked)
-            self.assertEqual(run.returncode, 0, run.stderr)
+        self.check_modules(cooked, "A", "L")
         for olean in cooked.rglob("*.olean*"):
             (base,) = struct.unpack("<Q", olean.read_bytes()[80:88])
             self.assertTrue(0x10_0000_0000 <= base < 0x70_0000_0000, hex(base))
@@ -173,8 +179,7 @@ class CookTest(unittest.TestCase):
         files = lambda root: {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
         self.assertEqual(files(self.dir / "good"), files(cooked / "lib/lean"))
         self.assertEqual(self.use(self.dir / "good"), self.use(self.lib))
-        run = self.tool("leanchecker", "A", "L", "Z", path=self.dir / "good")
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.check_modules(self.dir / "good", "A", "L", "Z")
 
         # Two signatures do not reach a threshold of three, and a foreign key counts for nothing.
         for out, threshold, keys in (("few", 3, public), ("foreign", 1, public[2:])):
