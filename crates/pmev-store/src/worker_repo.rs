@@ -45,6 +45,8 @@ pub struct WorkerRecord {
     pub canary_due: bool,
     pub quarantined_by: Option<String>,
     pub last_seen_at_ms: u64,
+    /// Last self-reported worker binary version from `/edge/v2/heartbeat` (e.g. `"0.2.0"`).
+    pub client_version: Option<String>,
 }
 
 /// Full-window totals for one lane, with a bounded sample of its workers.
@@ -155,7 +157,7 @@ const WORKER_COLUMNS: &str = "worker_id, member_id, display_name, memory_tier, t
     sandbox_cap_ram_mb, zram_cap_mb, cpu_logical_cores, nat_type, uplink_kbps, isp_region_tag,
     iroh_node_id, trust_state, canary_passed, canary_failed, custody_passed, custody_failed,
     spot_audit_passed, spot_audit_failed, unstarted_leases, last_seen_at_ms, canary_due,
-    quarantined_by";
+    quarantined_by, client_version";
 
 // Group in idx_workers_last_seen order, including rowid to separate ties.
 // Both queries can stream the same indexed joins without materializing a
@@ -202,6 +204,7 @@ fn worker_record(r: &Row<'_>) -> Result<WorkerRecord> {
         last_seen_at_ms: uint(r.get(20)?),
         canary_due: r.get(21)?,
         quarantined_by: r.get(22)?,
+        client_version: r.get(23)?,
     })
 }
 
@@ -266,8 +269,21 @@ impl Store {
     /// Add a worker or update its profile. Reputation and quarantine are untouched, so
     /// registering again cannot clear them. An ID stays with its member.
     pub fn register_worker(&self, profile: WorkerProfile, now_ms: u64) -> Result<TrustState> {
+        self.register_worker_with_version(profile, None, now_ms)
+    }
+
+    /// Add a worker or update its profile together with its self-reported `client_version`.
+    /// Passing `None` preserves any previously recorded version.
+    pub fn register_worker_with_version(
+        &self,
+        profile: WorkerProfile,
+        client_version: Option<&str>,
+        now_ms: u64,
+    ) -> Result<TrustState> {
         let text =
             |value: &str| (1..=128).contains(&value.len()) && !value.contains(char::is_control);
+        let version_ok =
+            |value: &str| (1..=64).contains(&value.len()) && !value.contains(char::is_control);
         check(is_valid_worker_id(&profile.worker_id), "invalid worker_id")?;
         check(text(&profile.member_id), "invalid member_id")?;
         check(
@@ -279,14 +295,19 @@ impl Store {
             profile.iroh_node_id.as_deref().is_none_or(text),
             "invalid iroh_node_id",
         )?;
+        check(
+            client_version.is_none_or(version_ok),
+            "invalid client_version",
+        )?;
+        let client_version = client_version.map(str::to_owned);
         let now = int(now_ms)?;
         self.write(Durability::Normal, move |conn, _| {
             let changed = conn
                 .prepare_cached(
                     "INSERT INTO workers (worker_id, member_id, display_name, memory_tier,
                         total_ram_mb, sandbox_cap_ram_mb, zram_cap_mb, cpu_logical_cores, nat_type,
-                        uplink_kbps, isp_region_tag, iroh_node_id, last_seen_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                        uplink_kbps, isp_region_tag, iroh_node_id, last_seen_at_ms, client_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                      ON CONFLICT (worker_id) DO UPDATE SET display_name = excluded.display_name,
                         memory_tier = excluded.memory_tier, total_ram_mb = excluded.total_ram_mb,
                         sandbox_cap_ram_mb = excluded.sandbox_cap_ram_mb,
@@ -295,7 +316,8 @@ impl Store {
                         nat_type = excluded.nat_type, uplink_kbps = excluded.uplink_kbps,
                         isp_region_tag = excluded.isp_region_tag,
                         iroh_node_id = excluded.iroh_node_id,
-                        last_seen_at_ms = excluded.last_seen_at_ms
+                        last_seen_at_ms = excluded.last_seen_at_ms,
+                        client_version = COALESCE(excluded.client_version, workers.client_version)
                      WHERE workers.member_id = excluded.member_id",
                 )?
                 .execute(params![
@@ -312,6 +334,7 @@ impl Store {
                     profile.isp_region_tag,
                     profile.iroh_node_id,
                     now,
+                    client_version,
                 ])?;
             if changed == 0 {
                 return Err(StoreError::WorkerConflict);
@@ -344,26 +367,63 @@ impl Store {
         now_ms: u64,
         min_interval_ms: u64,
     ) -> Result<TrustState> {
-        let _ = int(now_ms)?;
-        let seen: Option<(String, i64)> = self.read_single(|conn| {
+        self.touch_worker_with_version(worker_id, None, now_ms, min_interval_ms)
+    }
+
+    /// Heartbeat fast-path with self-reported `client_version`: skips the write transaction
+    /// while `last_seen_at_ms` is within `min_interval_ms` AND `client_version` has not
+    /// changed; bypasses throttling immediately when a worker reports a new version (e.g.
+    /// right after self-upgrade).
+    pub fn touch_worker_with_version(
+        &self,
+        worker_id: &str,
+        client_version: Option<&str>,
+        now_ms: u64,
+        min_interval_ms: u64,
+    ) -> Result<TrustState> {
+        let version_ok =
+            |value: &str| (1..=64).contains(&value.len()) && !value.contains(char::is_control);
+        check(
+            client_version.is_none_or(version_ok),
+            "invalid client_version",
+        )?;
+        let now = int(now_ms)?;
+        let seen: Option<(String, i64, Option<String>)> = self.read_single(|conn| {
             Ok(conn
                 .prepare_cached(
-                    "SELECT trust_state, last_seen_at_ms FROM workers WHERE worker_id = ?1",
+                    "SELECT trust_state, last_seen_at_ms, client_version FROM workers WHERE worker_id = ?1",
                 )?
-                .query_row([worker_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row([worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?)
         })?;
-        let Some((state_text, last_seen_raw)) = seen else {
+        let Some((state_text, last_seen_raw, stored_version)) = seen else {
             return Err(StoreError::UnknownWorker);
         };
         let state: TrustState = parse_enum(state_text)?;
         let last_seen = uint(last_seen_raw);
+        let version_changed =
+            client_version.is_some() && stored_version.as_deref() != client_version;
         if state == TrustState::Quarantined
-            || (now_ms >= last_seen && now_ms.saturating_sub(last_seen) < min_interval_ms)
+            || (!version_changed
+                && now_ms >= last_seen
+                && now_ms.saturating_sub(last_seen) < min_interval_ms)
         {
             return Ok(state);
         }
-        self.touch_worker(worker_id, now_ms)
+        let worker_id = worker_id.to_owned();
+        let client_version = client_version.map(str::to_owned);
+        self.write(Durability::Normal, move |conn, _| {
+            conn.prepare_cached(
+                "UPDATE workers
+                 SET last_seen_at_ms = ?2,
+                     client_version = COALESCE(?3, client_version)
+                 WHERE worker_id = ?1
+                   AND (last_seen_at_ms <> ?2
+                        OR (?3 IS NOT NULL AND (client_version IS NULL OR client_version <> ?3)))",
+            )?
+            .execute(params![worker_id, now, client_version])?;
+            trust_state(conn, &worker_id)
+        })
     }
 
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {
