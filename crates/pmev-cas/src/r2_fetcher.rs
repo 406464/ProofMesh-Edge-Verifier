@@ -469,6 +469,37 @@ impl HttpFetcher {
             .map(|(modules, _)| modules)
     }
 
+    /// 本地只读检查整包清单与全部模块文件是否均已验签并缓存在 `store` 中（不发起任何网络请求）。
+    pub fn is_whole_pack_cached(
+        &self,
+        pack: &PackRef,
+        toolchain: &str,
+        trust: &TrustStore,
+        store: &LocalStore,
+    ) -> bool {
+        if self.check_cancel().is_err() {
+            return false;
+        }
+        let Ok(bao_root) = Hash::from_hex(&pack.bao_root) else {
+            return false;
+        };
+        let expected = ExpectedPack {
+            pack_id: &pack.pack_id,
+            bao_root,
+            lcas_len: pack.size,
+            toolchain,
+            modules: &[],
+        };
+        let Some(manifest) = store
+            .cached_manifest(&bao_root)
+            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok())
+        else {
+            return false;
+        };
+        let entries: Vec<&ModuleEntry> = manifest.modules.iter().collect();
+        self.resolve(store, &entries).is_ok()
+    }
+
     /// 取得本次验签的清单中列出的全部模块，保持清单顺序。
     pub fn install_whole_pack(
         &self,
@@ -2336,6 +2367,40 @@ pub(crate) mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn prewarm_probe_requires_complete_trusted_pack_and_never_downloads() {
+        let fixture = Fixture::new();
+        let trust = fixture.trust();
+        let (server, pack) = pack_server(&fixture);
+        let http = fetcher();
+        let (_dir, store) = store();
+        let toolchain = &fixture.pack.manifest.toolchain;
+        let cached = || http.is_whole_pack_cached(&pack, toolchain, &trust, &store);
+
+        assert!(!cached());
+        assert_eq!(server.count(), 0);
+        http.install_pack(&pack, toolchain, &[], &trust, &store)
+            .unwrap();
+        let manifest_requests = server.count();
+        assert!(!cached());
+        assert_eq!(server.count(), manifest_requests);
+
+        http.install_whole_pack(&pack, toolchain, &trust, &store)
+            .unwrap();
+        let requests = server.count();
+        assert!(cached());
+        let cancelled = http.with_cancel(Arc::new(AtomicBool::new(true)));
+        assert!(!cancelled.is_whole_pack_cached(&pack, toolchain, &trust, &store));
+        assert!(!http.is_whole_pack_cached(&pack, "other", &trust, &store));
+        let stranger = TrustStore::new(crate::packfile::testing::trust_root(1, 1, &[key(9)]));
+        assert!(!http.is_whole_pack_cached(&pack, toolchain, &stranger, &store));
+        store
+            .cache_manifest(&fixture.pack.manifest.lcas_root, b"truncated")
+            .unwrap();
+        assert!(!cached());
+        assert_eq!(server.count(), requests);
     }
 
     #[test]

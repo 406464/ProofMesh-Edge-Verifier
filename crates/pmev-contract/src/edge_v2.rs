@@ -82,7 +82,10 @@ pub const MAX_CLAIM_TOOLCHAINS: usize = 8;
 pub const MAX_DELTA_KEYS: usize = 4_096;
 pub const MAX_BASELINE_FILTER_BYTES: usize = 768 * 1024;
 pub const MAX_PACKS: usize = 1_024;
-pub const MAX_PREWARM_PACKS: usize = 32;
+/// Ceiling enforced by `0.1.0` / `0.2.0` workers on `HeartbeatResponse.prewarm_packs`.
+/// Servers must stay at or below this bound for workers older than `0.2.1`.
+pub const LEGACY_MAX_PREWARM_PACKS: usize = 32;
+pub const MAX_PREWARM_PACKS: usize = 64;
 pub const MAX_PRECOMPILED_MODULES: usize = 4_096;
 pub const MAX_SOURCE_MODULES: usize = 1_024;
 pub const MAX_P2P_PEERS: usize = 16;

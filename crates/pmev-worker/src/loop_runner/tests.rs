@@ -43,6 +43,7 @@ pub(crate) struct Inner {
     pub cancel: bool,
     pub drain: bool,
     pub custody: Option<CustodyChallenge>,
+    pub prewarm_packs: Vec<PackRef>,
     pub min_trust_root_version: Option<u64>,
     pub trust_root_base_url: Option<String>,
     pub lease_ms: u64,
@@ -251,7 +252,7 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 need_profile: false,
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
-                prewarm_packs: Vec::new(),
+                prewarm_packs: state.prewarm_packs.clone(),
                 min_trust_root_version: state.min_trust_root_version,
                 trust_root_base_url: state.trust_root_base_url.clone(),
             }
@@ -432,10 +433,12 @@ pub(crate) fn job(number: u64) -> ClaimAssignment {
 
 type Execute = dyn Fn(&ClaimAssignment, &JobControl) -> Submission + Send + Sync;
 type Prepare = dyn Fn(&JobControl) -> Result<(), DeclineReason> + Send + Sync;
+type Prewarm = dyn Fn(&PackRef, &Arc<AtomicBool>) -> PrewarmOutcome + Send + Sync;
 
 struct FakeEngine {
     prepare: Box<Prepare>,
     execute: Box<Execute>,
+    prewarm: Box<Prewarm>,
     capabilities: BTreeSet<String>,
     /// 尚未清理的工作区数。
     live: Arc<AtomicUsize>,
@@ -457,6 +460,7 @@ impl FakeEngine {
         Self {
             prepare: Box::new(|_| Ok(())),
             execute: Box::new(execute),
+            prewarm: Box::new(|_, _| PrewarmOutcome::Skipped),
             capabilities: [DRAFT_CAPABILITY.to_owned()].into(),
             live: Arc::default(),
             executed: AtomicUsize::new(0),
@@ -477,6 +481,10 @@ impl JobEngine for FakeEngine {
 
     fn toolchains(&self) -> BTreeSet<String> {
         [TOOLCHAIN.to_owned()].into()
+    }
+
+    fn prewarm_pack(&self, pack: &PackRef, cancel: &Arc<AtomicBool>) -> PrewarmOutcome {
+        (self.prewarm)(pack, cancel)
     }
 
     fn prepare(
@@ -2075,4 +2083,144 @@ fn custody_answers_come_from_the_file_or_admit_its_absence() {
     assert_eq!(ask(8192, known.clone()), Some(digest(&data[8192..])));
     assert_eq!(ask(10_000, known), None);
     assert_eq!(ask(0, "00".repeat(32)), None);
+}
+
+fn sample_prewarm_pack(id: &str, root_byte: u8) -> PackRef {
+    PackRef {
+        pack_id: id.into(),
+        bao_root: hex::encode([root_byte; 32]),
+        size: 4096,
+        r2_url: format!("https://r2.example/{id}.lcas"),
+        manifest_url: format!("https://r2.example/{id}.ltoc"),
+        manifest_size: 256,
+        outboard_url: format!("https://r2.example/{id}.obao"),
+        dictionary_url: None,
+        p2p_peers: vec![],
+    }
+}
+
+#[test]
+fn idle_worker_prewarms_packs_without_holding_a_job_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let status_file = dir.path().join("status.json");
+    let center = Center::new();
+    center.with(|inner| {
+        inner.prewarm_packs = vec![
+            sample_prewarm_pack("mathlib-0000", 1),
+            sample_prewarm_pack("mathlib-0001", 2),
+        ];
+    });
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = Arc::clone(&seen);
+    let mut engine = FakeEngine::new(|_, _| passed());
+    engine.prewarm = Box::new(move |pack, _cancel| {
+        lock(&seen_ref).push(pack.pack_id.clone());
+        PrewarmOutcome::Downloaded
+    });
+
+    let mut settings = quick();
+    settings.status_file = Some(status_file.clone());
+    drive(&center, &engine, &FakeHost::default(), settings, |_| {
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
+            if lock(&seen).len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&seen).as_slice(), ["mathlib-0000", "mathlib-0001"]);
+        // Wait for one more heartbeat to flush updated prewarm counts into status.json.
+        let hb_before = center.with(|inner| inner.heartbeats.len());
+        center.wait("status refresh after prewarm", |inner| {
+            inner.heartbeats.len() > hb_before
+        });
+    });
+
+    center.with(|inner| {
+        assert!(inner.starts.is_empty());
+        assert!(inner.declines.is_empty());
+    });
+    let status: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
+    assert_eq!(status["prewarm_packs_done"], 2);
+    assert_eq!(status["prewarm_packs_total"], 2);
+}
+
+#[test]
+fn incoming_job_cancels_prewarm_promptly_and_resumes_when_idle() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.prewarm_packs = vec![sample_prewarm_pack("mathlib-0000", 3)];
+    });
+
+    let started_prewarm = Arc::new(AtomicBool::new(false));
+    let cancelled_once = Arc::new(AtomicBool::new(false));
+    let finished_prewarm = Arc::new(AtomicBool::new(false));
+    let (s1, c1, f1) = (
+        Arc::clone(&started_prewarm),
+        Arc::clone(&cancelled_once),
+        Arc::clone(&finished_prewarm),
+    );
+    let mut engine = FakeEngine::new(|_, _| passed());
+    engine.prewarm = Box::new(move |_pack, cancel| {
+        if !c1.load(Ordering::SeqCst) {
+            s1.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::SeqCst) {
+                    c1.store(true, Ordering::SeqCst);
+                    return PrewarmOutcome::Cancelled;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("prewarm was not cancelled when job arrived");
+        }
+        f1.store(true, Ordering::SeqCst);
+        PrewarmOutcome::Downloaded
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        let deadline = Instant::now() + PATIENCE;
+        while !started_prewarm.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "prewarm never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        center.with(|inner| inner.jobs.push_back(job(1)));
+        center.wait("job submitted", |inner| inner.submissions.len() == 1);
+        while !finished_prewarm.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "prewarm never resumed after job");
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert!(cancelled_once.load(Ordering::SeqCst));
+    assert!(finished_prewarm.load(Ordering::SeqCst));
+}
+
+#[test]
+fn prewarm_capacity_exceeded_pauses_without_spinning() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.prewarm_packs = vec![
+            sample_prewarm_pack("mathlib-0000", 4),
+            sample_prewarm_pack("mathlib-0001", 5),
+        ];
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let mut engine = FakeEngine::new(|_, _| passed());
+    engine.prewarm = Box::new(move |_pack, _cancel| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        PrewarmOutcome::CapacityExceeded
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        let deadline = Instant::now() + PATIENCE;
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
 }

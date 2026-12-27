@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use pmev_cas::local_store::{LocalStore, ResolvedFile, StoreError};
 use pmev_cas::packfile::{
-    FileKind, TrustRoot, TrustRootLedger, TrustRootSpec, TrustStore, BASE_NAMESPACES,
+    FileKind, PackError, TrustRoot, TrustRootLedger, TrustRootSpec, TrustStore, BASE_NAMESPACES,
 };
 use pmev_cas::r2_fetcher::{FetchError, FetchErrorKind, HttpFetcher};
 use pmev_cas::Hash;
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{ConfigError, PackTrustRoot};
 use crate::host::{base_environment, usable_swap, SandboxRunner, MEASURES_PRESSURE};
 use crate::log;
-use crate::loop_runner::{infra_fault, JobControl, JobEngine, Submission};
+use crate::loop_runner::{infra_fault, JobControl, JobEngine, PrewarmOutcome, Submission};
 use crate::p2p::WorkerP2p;
 use crate::pch_cache::{
     derive_snap_key, extract_d_options, extract_setup_and_trust, probe_header_imports_are_module,
@@ -2232,6 +2232,54 @@ impl JobEngine for LeanEngine {
         } else {
             Err(last_error.unwrap_or_else(|| "trust root rotation failed".to_owned()))
         }
+    }
+
+    fn prewarm_pack(&self, pack: &PackRef, cancel: &Arc<AtomicBool>) -> PrewarmOutcome {
+        if cancel.load(Ordering::SeqCst) {
+            return PrewarmOutcome::Cancelled;
+        }
+        let Some(trust) = self.trust_store_snapshot() else {
+            return PrewarmOutcome::Skipped;
+        };
+        let toolchains: Vec<String> = self.toolchains.keys().cloned().collect();
+        if toolchains.is_empty() {
+            return PrewarmOutcome::Skipped;
+        }
+        let base_fetcher = self.fetcher.with_cancel(Arc::clone(cancel));
+        if toolchains
+            .iter()
+            .any(|tc| base_fetcher.is_whole_pack_cached(pack, tc, &trust, &self.store))
+        {
+            return PrewarmOutcome::AlreadyCached;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return PrewarmOutcome::Cancelled;
+        }
+        for tc in &toolchains {
+            match self.install_whole_pack_with_reclaim(&base_fetcher, pack, tc, &trust) {
+                Ok(_) => {
+                    if self.p2p.is_enabled() {
+                        if let Some(latest) = self.trust_store_snapshot() {
+                            self.p2p.refresh_shared(latest);
+                        }
+                    }
+                    return PrewarmOutcome::Downloaded;
+                }
+                Err(FetchError::Cancelled) => return PrewarmOutcome::Cancelled,
+                Err(FetchError::Store(StoreError::CapacityExceeded { .. })) => {
+                    return PrewarmOutcome::CapacityExceeded;
+                }
+                Err(FetchError::Pack(PackError::Mismatch("toolchain"))) => continue,
+                Err(error) if error.kind() == FetchErrorKind::Network => {
+                    return PrewarmOutcome::TransientError;
+                }
+                Err(error) if error.kind() == FetchErrorKind::StorageFull => {
+                    return PrewarmOutcome::CapacityExceeded;
+                }
+                Err(_) => return PrewarmOutcome::Skipped,
+            }
+        }
+        PrewarmOutcome::Skipped
     }
 
     fn prepare(

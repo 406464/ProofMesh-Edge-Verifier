@@ -317,6 +317,26 @@ fn every_message_round_trips() {
 }
 
 #[test]
+fn heartbeat_prewarm_packs_accepts_up_to_max_and_rejects_overflow() {
+    let make = |n: usize| HeartbeatResponse {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        drain: false,
+        next_heartbeat_secs: 15,
+        need_profile: false,
+        need_baseline: false,
+        custody_challenge: None,
+        prewarm_packs: (0..n).map(|i| pack(&format!("mathlib-{i:04}"))).collect(),
+        min_trust_root_version: None,
+        trust_root_base_url: None,
+    };
+    const { assert!(MAX_PREWARM_PACKS >= 64) };
+    assert_eq!(LEGACY_MAX_PREWARM_PACKS, 32);
+    round_trip(&make(34));
+    round_trip(&make(MAX_PREWARM_PACKS));
+    assert!(make(MAX_PREWARM_PACKS + 1).encode().is_err());
+}
+
+#[test]
 fn documented_wire_names_are_stable() {
     let value = round_trip(&assignment());
     assert_eq!(

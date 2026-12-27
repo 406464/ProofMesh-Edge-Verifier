@@ -944,11 +944,34 @@ mod tests {
                 "abc",
                 "PM_VERIFY_EDGE_MIN_TRUST_ROOT_VERSION",
             ),
+            (
+                "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
+                "59",
+                "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
+            ),
+            (
+                "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
+                "7201",
+                "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
+            ),
         ] {
             let mut bad = edge_vars.clone();
             bad.insert(key.into(), value.into());
             rejects(&bad, needle);
         }
+
+        let default_cfg = load(&edge_vars).unwrap();
+        assert_eq!(
+            default_cfg.edge.as_ref().unwrap().max_unstarted,
+            Duration::from_secs(600)
+        );
+        let mut extended = edge_vars.clone();
+        extended.insert("PM_VERIFY_EDGE_MAX_UNSTARTED_SECS".into(), "1800".into());
+        let extended_cfg = load(&extended).unwrap();
+        assert_eq!(
+            extended_cfg.edge.as_ref().unwrap().max_unstarted,
+            Duration::from_secs(1800)
+        );
     }
 
     #[test]
