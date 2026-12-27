@@ -68,6 +68,7 @@ usage: xtask index-modules [options]
   --trust-root <path.json>    Pack trust root JSON for Ed25519 verification (required)
   --out <path.json>           Output path for atomic verified JSON index (required)
   --source-dir <dir>          Optional directory of .lean sources for import edges & Strategy B
+  --no-source-text            With --source-dir, record depends_on/source_sha256 without embedding source_text
   --profiles <path.tsv>       Optional TSV: module\\tcompile_ms\\tpeak_rss_mb
   --r2-url <url>              Optional .lcas object URL (mutually exclusive with --base-url)
   --base-url <url>            Optional base URL; derives <base-url>/<pack-id>.lcas";
@@ -150,11 +151,16 @@ fn run(args: Vec<String>) -> Result<String> {
     let manifest_path = PathBuf::from(options.one("manifest")?);
     let trust_root_path = PathBuf::from(options.one("trust-root")?);
     let source_dir = options.maybe("source-dir")?.map(PathBuf::from);
+    let omit_source_text = options.flag("no-source-text")?;
     let profiles_path = options.maybe("profiles")?.map(PathBuf::from);
     let r2_url = options.maybe("r2-url")?;
     let base_url = options.maybe("base-url")?;
     let out_path = options.maybe("out")?.map(PathBuf::from);
     options.finish()?;
+
+    if omit_source_text && source_dir.is_none() {
+        return Err("--no-source-text requires --source-dir".into());
+    }
 
     let out_path = out_path.ok_or_else(|| format!("missing required option --out\n\n{USAGE}"))?;
     let resolved_r2_url = resolve_r2_url(r2_url.as_deref(), base_url.as_deref(), &pack_id)?;
@@ -165,6 +171,7 @@ fn run(args: Vec<String>) -> Result<String> {
         manifest_path: &manifest_path,
         trust_root_path: &trust_root_path,
         source_dir: source_dir.as_deref(),
+        omit_source_text,
         profiles_path: profiles_path.as_deref(),
         r2_object_url: resolved_r2_url.as_deref(),
     })?;
@@ -185,6 +192,7 @@ pub struct IndexConfig<'a> {
     pub manifest_path: &'a Path,
     pub trust_root_path: &'a Path,
     pub source_dir: Option<&'a Path>,
+    pub omit_source_text: bool,
     pub profiles_path: Option<&'a Path>,
     pub r2_object_url: Option<&'a str>,
 }
@@ -265,7 +273,8 @@ pub fn build_module_index(cfg: &IndexConfig<'_>) -> Result<StrategyBIndexDoc> {
                         format!("module `{}` source import parse error: {err}", entry.name)
                     })?;
                     let len = src.len() as u64;
-                    (Some(src), Some(sha), len, deps)
+                    let text = (!cfg.omit_source_text).then_some(src);
+                    (text, Some(sha), len, deps)
                 }
                 None => (None, None, 0, Vec::new()),
             },
@@ -393,6 +402,14 @@ impl Options {
             }
         }
         Ok(Self(options))
+    }
+
+    fn flag(&mut self, name: &str) -> Result<bool> {
+        match self.0.remove(name) {
+            None => Ok(false),
+            Some(values) if values.is_empty() => Ok(true),
+            Some(_) => Err(format!("--{name} does not take a value")),
+        }
     }
 
     fn maybe(&mut self, name: &str) -> Result<Option<String>> {
@@ -1630,6 +1647,7 @@ import Ignored.InBody
             manifest_path: &one_sig,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -1644,6 +1662,7 @@ import Ignored.InBody
             manifest_path: &two_sig,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -1803,6 +1822,35 @@ import Ignored.InBody
         assert_eq!(top.module_name, "Community.Top");
         assert_eq!(top.layout, IndexedModuleLayout::Plain);
         assert_eq!(top.depends_on, vec!["Community.Leaf"]);
+
+        // `--no-source-text` preserves depends_on, source_sha256, and source_bytes
+        // while omitting source_text.
+        let compact_out = dir.path().join("index-compact.json");
+        run(vec![
+            "--environment".into(),
+            "lean436-community".into(),
+            "--pack-id".into(),
+            "community-e1-0000".into(),
+            "--manifest".into(),
+            manifest_path.to_str().unwrap().into(),
+            "--trust-root".into(),
+            trust_path.to_str().unwrap().into(),
+            "--source-dir".into(),
+            src_dir.to_str().unwrap().into(),
+            "--no-source-text".into(),
+            "--base-url".into(),
+            "https://r2.example.org/packs".into(),
+            "--out".into(),
+            compact_out.to_str().unwrap().into(),
+        ])
+        .unwrap();
+        let compact: StrategyBIndexDoc =
+            serde_json::from_slice(&fs::read(&compact_out).unwrap()).unwrap();
+        assert_eq!(compact.modules[1].depends_on, vec!["Community.Leaf"]);
+        assert!(compact.modules[1].source_text.is_none());
+        assert_eq!(compact.modules[1].source_sha256, top.source_sha256);
+        assert_eq!(compact.modules[1].source_bytes, top.source_bytes);
+        assert_eq!(compact.modules[1].module_key, top.module_key);
     }
 
     #[test]
@@ -1839,6 +1887,7 @@ import Ignored.InBody
             manifest_path: &forged_path,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -1870,6 +1919,7 @@ import Ignored.InBody
             manifest_path: &reserved_path,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -1902,6 +1952,7 @@ import Ignored.InBody
             manifest_path: &valid_path,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -1942,6 +1993,7 @@ import Ignored.InBody
             manifest_path: &base_path,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: Some("https://r2.example.org/mathlib-e1-0000.lcas"),
         })
@@ -1984,6 +2036,7 @@ import Ignored.InBody
             manifest_path: &bad_d7_path,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -2047,6 +2100,7 @@ import Ignored.InBody
             manifest_path: &link_ltoc,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -2064,6 +2118,7 @@ import Ignored.InBody
             manifest_path: &real_ltoc,
             trust_root_path: &trust_path,
             source_dir: Some(&src_dir),
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })
@@ -2076,6 +2131,7 @@ import Ignored.InBody
             manifest_path: &real_ltoc,
             trust_root_path: &trust_path,
             source_dir: None,
+            omit_source_text: false,
             profiles_path: None,
             r2_object_url: None,
         })

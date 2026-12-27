@@ -248,6 +248,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         pack_trust: Some(pack.trust.clone()),
         trust_root_base_url: None,
         min_trust_root_version: None,
+        module_indexes: Arc::default(),
     };
     // A server that was just stopped may take a moment to let go of the store.
     let end = Instant::now() + Duration::from_secs(20);

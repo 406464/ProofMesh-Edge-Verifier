@@ -154,6 +154,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         pack_trust: None,
         trust_root_base_url: None,
         min_trust_root_version: None,
+        module_indexes: Arc::default(),
     };
     change(&mut edge);
     let lanes = config(&vars(dir.path())).lanes;
