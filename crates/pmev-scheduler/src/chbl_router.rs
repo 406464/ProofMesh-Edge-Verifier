@@ -727,6 +727,12 @@ impl Router {
 
     /// Picks a node without changing any load; call [`Router::commit`] once leased.
     pub fn route(&mut self, job: &JobDemand, now_ms: u64) -> Route {
+        // The planner builds these masks from the current claimants. Either
+        // zero makes Node::allowed false in every tier, even for a trusted
+        // node. Avoid a ring walk and a full scan per incompatible job.
+        if job.classes == 0 || job.environments == 0 {
+            return Route::NoCapacity;
+        }
         if job.preferred_tier > job.min_tier {
             let larger = JobDemand {
                 min_tier: job.preferred_tier,

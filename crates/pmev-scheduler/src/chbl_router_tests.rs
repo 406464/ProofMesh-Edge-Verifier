@@ -67,6 +67,30 @@ fn check_totals(router: &Router) {
 }
 
 #[test]
+fn an_empty_eligibility_mask_skips_all_walks_without_consuming_a_slot() {
+    let mut router = Router::default();
+    add(&mut router, "available", T2, 1);
+    let mut eligible = job(closure(1..3, 2));
+    eligible.preferred_tier = T2;
+    eligible.hold_until_ms = 200;
+    let mut no_class = eligible.clone();
+    no_class.classes = 0;
+    let mut no_environment = eligible.clone();
+    no_environment.environments = 0;
+    no_environment.urgent = true;
+    let before = router.stamp;
+    for request in [&no_class, &no_environment] {
+        assert_eq!(router.route(request, 100), Route::NoCapacity);
+    }
+    assert_eq!(router.stamp, before);
+    let placed = router.route_all(&[no_class, no_environment, eligible], 100);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].0, 2);
+    assert_eq!(placed[0].1.worker_id, "available");
+    check_totals(&router);
+}
+
+#[test]
 fn closures_are_deduplicated_and_validated() {
     let c = Closure::new(&[module(1, 5)], &[module(2, 9), module(1, 5), module(2, 9)]).unwrap();
     assert_eq!(c.total_bytes(), 14 * MIB);
