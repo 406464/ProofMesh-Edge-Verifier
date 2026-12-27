@@ -1494,6 +1494,8 @@ fn install_script_embeds_the_service_unit() {
     let unit = read("systemd/pmev-worker.service");
     let script = read("scripts/install_home_worker.sh");
     assert!(script.contains(&format!("<<'UNIT'\n{unit}UNIT\n")));
+    assert!(unit.lines().any(|line| line == "LimitCORE=1"));
+    assert!(unit.lines().any(|line| line == "CoredumpFilter=0x0"));
 }
 
 /// 用临时 HOME 和假的 systemctl 跑真实脚本，不接触系统服务。

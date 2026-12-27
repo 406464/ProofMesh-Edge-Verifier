@@ -6,6 +6,9 @@ StartLimitBurst=10
 
 [Service]
 Type=exec
+# Linux pipes ignore a zero core limit. One byte skips the pipe (including WSL).
+LimitCORE=1
+CoredumpFilter=0x0
 # Cap glibc malloc arenas for the worker daemon; Lean child processes use mimalloc.
 Environment=MALLOC_ARENA_MAX=2
 # 可选。只填允许接收 KProof 的 R2 账户域名，不给 worker 配置 S3 密钥。

@@ -282,6 +282,27 @@ fn sandbox_limits_are_reported_by_cause() {
 }
 
 #[test]
+fn signaled_job_drops_its_workspace_before_the_next_lease() {
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |spec, _| {
+            if spec.stdin == b"crash" {
+                fs::write(spec.scratch.join("unfinished.olean"), "partial").unwrap();
+                return report(Termination::Signaled(11), "");
+            }
+            proved()
+        },
+        None,
+        None,
+    );
+    let (class, _) = fault(&run(&engine, &draft("crash")));
+    assert_eq!(class, FailureClass::Environment);
+    assert_eq!(fs::read_dir(bench.jobs()).unwrap().count(), 0);
+    let next = run(&engine, &draft("theorem t : True := trivial"));
+    assert!(matches!(next, EdgeResult::DraftPassed(_)));
+}
+
+#[test]
 fn leftovers_of_a_crash_are_removed_at_startup() {
     let bench = Bench::new();
     let stale = bench.jobs().join("pmev-job-lease-1");

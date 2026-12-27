@@ -526,3 +526,15 @@ Host 4.3.1 在隔离回调中校验回环连接，并把 `member_id` 传给账�
 在 WSL2、Lean 4.36.0 上，部署测试曾因 `leanchecker A L Z` 收到 SIGSEGV。该夹具中 A 导入 Z。原始文件和重定位文件的联合导入、解题及输出对比均正常。固定同一组文件复测，每组至多执行 10 次、遇到两次崩溃即停。未重定位组 10 次中 2 次崩溃，重定位组 5 次中 2 次崩溃。不能用这些样本估计生产故障率。
 
 Lean 随附的 `LeanChecker.lean` 在普通多目标模式下为各个模块创建 `IO.asTask`，没有查明进程崩溃的具体根因。把 A、L、Z 分给独立进程后，原始组 12/12、重定位组 12/12 返回成功。部署用例继续检查签名、侧车、解包前后文件一致性和联合导入，再逐一检查全部模块，任一进程异常都会使测试失败。此处只改变测试调用方式，不修改 Lean 或线上官方内核的验证路径。D7 的缺失侧车检查仍然适用。
+
+## D59 限制 Linux 和 WSL2 的崩溃转储
+
+D58 的测试机使用 `|/wsl-capture-crash %t %E %p %s`。一份 `leanchecker` 转储约 6.24 GiB，写在 Windows 用户临时目录中。PMEV 在任务退出时释放工作区，重启时清除遗留的作业目录，这两步都不管理宿主机收集的转储。此次未发现社区提交触发这些大文件的证据。
+
+[Linux core(5)](https://man7.org/linux/man-pages/man5/core.5.html) 说明管道收集会忽略通常的 `RLIMIT_CORE` 大小限制。[WSL 6.6 内核](https://github.com/microsoft/WSL2-Linux-Kernel/blob/linux-msft-wsl-6.6.y/fs/coredump.c#L625-L685) 对恰好 **1 字节** 有跳过管道的特殊处理，该值也小于普通 ELF 转储的最小尺寸。`ulimit -c 1` 使用块单位，不能代替字节值。`PR_SET_DUMPABLE` 在普通程序执行 `exec` 时可能重置。
+
+- 用户服务、命令行 `start` 和 `benchmark`、独立 Linux 沙箱分别设置保护。软硬上限都设为 1 字节，沙箱允许查询上限，拒绝任务通过 `prlimit64` 改写 `RLIMIT_CORE`。其他资源的调用规则保持不变。
+- seccomp 比较资源编号的低 32 位。glibc 的资源常量为无符号整数，musl 中为有符号整数。`libc` 0.2.192 在 musl 目标上还缺少 `CLONE_INTO_CGROUP`，按 Linux 的 `<linux/sched.h>` 取 `0x200000000`，继续在创建进程时将它放进任务 cgroup。
+- `coredump_filter=0x0` 过滤内存页。如果继承的硬上限已是零，保留零并要求成功设置过滤，否则在执行任务前报错。此时收集器仍可能写入转储头。现有签名版见[用户服务补丁](PILOT_ACCOUNT.md#linux-和-wsl2-的崩溃转储)。
+- 沙箱外的打包测试和 `guard_v2` 真实 Lean 测试在 Linux 上用 Python 3 子进程设置保护后原地执行目标程序。退出信号和失败状态仍会传回测试。手工复现可用 `python3 -I -S deploy/scripts/without_core.py /path/to/leanchecker A`，一次一个模块。
+- 不改全局 `core_pattern`、Windows 错误报告或其他程序的转储策略。保留 D58 逐模块回放和原有验收规则。此措施限制崩溃的磁盘影响，Lean 自身的崩溃原因仍待上游排查。

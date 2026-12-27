@@ -77,6 +77,11 @@ fn dispatch(args: Vec<String>) -> Outcome {
         println!("{USAGE}");
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if matches!(command.as_str(), "start" | "benchmark") {
+        pmev_sandbox::linux_ns::suppress_core_dumps()
+            .map_err(|error| format!("cannot limit worker core dumps: {error}"))?;
+    }
     let dirs = Dirs::from_env(|name| std::env::var_os(name).map(PathBuf::from))
         .ok_or("cannot determine the home directory")?;
     let config_path = config.unwrap_or_else(|| dirs.config.join("config.json"));

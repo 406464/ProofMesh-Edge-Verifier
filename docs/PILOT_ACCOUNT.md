@@ -60,6 +60,30 @@ PY
 )
 ```
 
+### Linux 和 WSL2 的崩溃转储
+
+使用上面的 0.4.0 发布包时，建议在首次启动前加上这个用户级配置。它只影响 PMEV，尤其适用于 WSL2 把 Linux 崩溃写入 Windows 系统盘的机器。已有节点也可执行，等当前任务结束再执行 `systemctl --user restart pmev-worker.service`。仅重新加载配置不会改变运行中的进程。
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  dir="$HOME/.config/systemd/user/pmev-worker.service.d"
+  mkdir -p "$dir"
+  file="$dir/50-core-guard.conf"
+  if [[ ! -e "$file" && ! -L "$file" ]]; then
+    set -o noclobber
+    printf '%s\n' '[Service]' 'LimitCORE=1' 'CoredumpFilter=0x0' >"$file"
+  fi
+  systemctl --user daemon-reload
+  systemctl --user show pmev-worker.service -p LimitCORE -p LimitCORESoft
+)
+```
+
+正常情况下两项均为 `1`，单位为字节。0.4.0 的旧沙箱会在任务中把上限重置为零，内存过滤仍生效，系统可能保存小型转储头。包含 [D59 修复](DECISIONS.md#d59-限制-linux-和-wsl2-的崩溃转储)的新安装脚本已自带这两项设置。此前的发布包和校验值保持不变。
+
+### 登记和启动
+
 首次登记时，在节点本机的 Bash 终端粘贴新签发的令牌。输入不回显。只在自己的节点执行，避免替换别人的身份。
 
 ```bash
@@ -77,6 +101,7 @@ PY
 ## 如何判断接入成功
 
 - 用 `systemctl --user is-active pmev-worker.service` 检查进程，稍后用 `~/.local/bin/pmev-worker status` 检查最近心跳、工具链、预热和正式任务能力。WSL2 需保持发行版运行。
+- 核对转储限制时，在 Bash 执行 `pid=$(systemctl --user show -p MainPID --value pmev-worker.service)`。服务运行且 PID 大于零时，`grep 'Max core file size' "/proc/$pid/limits"` 应显示 `1 1 bytes`，`cat "/proc/$pid/coredump_filter"` 应显示 `00000000`。若宿主已将硬上限锁为零，保留零并核实内存过滤。WSL2 旧转储可在 Windows 的 `%LOCALAPPDATA%\Temp\wsl-crashes` 按时间和程序名核对，其中可能含有敏感数据。请勿整目录清理或公开上传。
 - 管理员在[运行快照](EDGE_HEALTH.md)中确认节点版本、心跳和抽检记录。`PROBING` 期间可以收到抽检和符合条件的作业。0.4.0 晋级至少需要 4 次抽检通过、评分达到 0.8，授权和晋级是两个步骤。
 - 若接不到正式任务，先确认令牌角色、导出器、环境和单任务可用内存。提交者不能参与自己任务的验证。令牌只交给 worker。可选的 [R2 直传](PRIVATE_R2.md) 另由管理员提供允许的账户源。
 - 退出试点时停止用户服务，在个人中心吊销专用令牌。若需撤回成员后续签发权限，管理员还应检查 GitHub 团队中的角色和其他已签发令牌。

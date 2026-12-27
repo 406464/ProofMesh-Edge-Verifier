@@ -41,6 +41,12 @@ const DEVICES: [&str; 5] = [
     "/dev/urandom",
 ];
 
+/// Protect a standalone worker and its descendants. Call once at process startup.
+/// Sandbox users do not have to change their own process limits.
+pub fn suppress_core_dumps() -> io::Result<()> {
+    limit_core_dumps().map_err(io::Error::from_raw_os_error)
+}
+
 /// Runs one program at a time per call. Calls may overlap.
 #[derive(Debug)]
 pub struct Sandbox {
@@ -736,6 +742,12 @@ impl Plan {
 }
 
 fn spawn_init(plan: &Plan, cgroup: &File) -> Result<OwnedFd, SandboxError> {
+    #[cfg(target_env = "gnu")]
+    use libc::CLONE_INTO_CGROUP;
+    // Linux UAPI <linux/sched.h>. libc 0.2.192 omits this clone3 flag on musl.
+    #[cfg(not(target_env = "gnu"))]
+    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
     let mut pidfd: RawFd = -1;
     let namespaces = libc::CLONE_NEWUSER
         | libc::CLONE_NEWNS
@@ -750,7 +762,7 @@ fn spawn_init(plan: &Plan, cgroup: &File) -> Result<OwnedFd, SandboxError> {
     // blocked across the call so that no handler of the worker can run in the child.
     let result = unsafe {
         let mut args: libc::clone_args = std::mem::zeroed();
-        args.flags = (namespaces | libc::CLONE_PIDFD) as u32 as u64 | libc::CLONE_INTO_CGROUP;
+        args.flags = (namespaces | libc::CLONE_PIDFD) as u32 as u64 | CLONE_INTO_CGROUP;
         args.pidfd = ptr::from_mut(&mut pidfd) as u64;
         args.cgroup = cgroup.as_raw_fd() as u64;
         let mut all: libc::sigset_t = std::mem::zeroed();
@@ -990,7 +1002,36 @@ fn write_file(path: &CStr, content: &CStr) -> Sys {
         let fd = check(libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) as c_long)?;
         let written = check(libc::write(fd as c_int, bytes.as_ptr().cast(), bytes.len()) as c_long);
         libc::close(fd as c_int);
-        written?;
+        if written? != bytes.len() as c_long {
+            return Err(libc::EIO);
+        }
+    }
+    Ok(())
+}
+
+// A piped core_pattern (notably WSL's /wsl-capture-crash) ignores RLIMIT_CORE=0.
+// Linux fs/coredump.c skips the pipe for exactly one byte, its recursion guard.
+// This is also below the ELF minimum for a regular core file. Both the limit
+// and the VMA filter survive exec, unlike PR_SET_DUMPABLE.
+fn limit_core_dumps() -> Sys {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the limit is local, and the hard limit is never increased.
+    unsafe {
+        check(libc::getrlimit(libc::RLIMIT_CORE, &mut limit) as c_long)?;
+        if limit.rlim_max != 0 {
+            limit.rlim_cur = 1;
+            limit.rlim_max = 1;
+            check(libc::setrlimit(libc::RLIMIT_CORE, &limit) as c_long)?;
+        }
+    }
+    // With an inherited hard zero we cannot select the pipe guard. Require the
+    // filter in that case to exclude memory pages, even if headers are collected.
+    let mask = write_file(c"/proc/self/coredump_filter", c"0x0");
+    if limit.rlim_max == 0 {
+        mask?;
     }
     Ok(())
 }
@@ -1024,6 +1065,7 @@ fn build_root(plan: &Plan) -> Result<(), (Step, c_int)> {
 
     prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as c_ulong).map_err(at(Step::Descriptors))?;
     arrange_descriptors(plan).map_err(at(Step::Descriptors))?;
+    limit_core_dumps().map_err(at(Step::ResourceLimits))?;
 
     // A worker that made itself non-dumpable could not write its own id maps.
     prctl(libc::PR_SET_DUMPABLE, 1)
@@ -1271,7 +1313,6 @@ fn reset_process(plan: &Plan) -> Sys {
         check(libc::getrlimit(libc::RLIMIT_NOFILE, &mut open_files) as c_long)?;
         for (resource, value) in [
             (libc::RLIMIT_FSIZE, plan.max_file_bytes),
-            (libc::RLIMIT_CORE, 0),
             (libc::RLIMIT_MSGQUEUE, 0),
             (libc::RLIMIT_NOFILE, MAX_OPEN_FILES.min(open_files.rlim_max)),
         ] {
@@ -1457,7 +1498,7 @@ mod seccomp {
         libc::SYS_getpid, libc::SYS_getppid, libc::SYS_gettid, libc::SYS_getuid,
         libc::SYS_geteuid, libc::SYS_getgid, libc::SYS_getegid, libc::SYS_getpgid,
         libc::SYS_getsid, libc::SYS_setpgid, libc::SYS_setsid, libc::SYS_prctl,
-        libc::SYS_prlimit64, libc::SYS_getrlimit, libc::SYS_getrusage, libc::SYS_times,
+        libc::SYS_getrlimit, libc::SYS_getrusage, libc::SYS_times,
         libc::SYS_uname, libc::SYS_sysinfo, libc::SYS_getrandom, libc::SYS_restart_syscall,
         // Signals.
         libc::SYS_rt_sigaction, libc::SYS_rt_sigprocmask, libc::SYS_rt_sigreturn,
@@ -1536,6 +1577,18 @@ mod seccomp {
             jump(equal, libc::TIOCLINUX as u32, 0, 1),
             statement(ret, refuse),
             statement(ret, libc::SECCOMP_RET_ALLOW),
+            // prlimit64(pid, resource, new, old): allow queries and unrelated
+            // limits. Lowering CORE to zero would re-enable piped core dumps.
+            jump(equal, libc::SYS_prlimit64 as u32, 0, 8),
+            statement(load, argument_low(1)),
+            // Resource IDs are c_int on musl and c_uint on glibc.
+            jump(equal, libc::RLIMIT_CORE as _, 0, 5),
+            statement(load, argument_low(2)),
+            jump(equal, 0, 0, 2),
+            statement(load, argument_low(2) + 4),
+            jump(equal, 0, 1, 0),
+            statement(ret, refuse),
+            statement(ret, libc::SECCOMP_RET_ALLOW),
         ];
         for &number in ALLOWED.iter().chain(LEGACY) {
             code.push(jump(equal, number as u32, 0, 1));
@@ -1569,7 +1622,7 @@ mod tests {
     use super::*;
 
     /// Interprets the few instructions the filter uses.
-    fn evaluate(nr: c_long, arch: u32, arguments: [u32; 2]) -> u32 {
+    fn evaluate(nr: c_long, arch: u32, arguments: [u32; 4]) -> u32 {
         let filter = seccomp::filter();
         let (mut pc, mut acc) = (0, 0);
         loop {
@@ -1583,6 +1636,8 @@ mod tests {
                         4 => arch,
                         16 => arguments[0],
                         24 => arguments[1],
+                        32 => arguments[2],
+                        36 => arguments[3],
                         other => panic!("unexpected offset {other}"),
                     };
                     continue;
@@ -1604,7 +1659,7 @@ mod tests {
         let allow = libc::SECCOMP_RET_ALLOW;
         let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
         let enosys = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
-        let ask = |nr, a, b| evaluate(nr, arch, [a, b]);
+        let ask = |nr, a, b| evaluate(nr, arch, [a, b, 0, 0]);
 
         assert_eq!(ask(libc::SYS_read, 0, 0), allow);
         assert_eq!(ask(libc::SYS_setitimer, 0, 0), allow);
@@ -1616,6 +1671,14 @@ mod tests {
         assert_eq!(ask(libc::SYS_ioctl, 0, libc::TCGETS as u32), allow);
         assert_eq!(ask(libc::SYS_ioctl, 0, libc::TIOCSTI as u32), eperm);
         assert_eq!(ask(libc::SYS_ioctl, 0, libc::TIOCLINUX as u32), eperm);
+        let limit =
+            |resource, low, high| evaluate(libc::SYS_prlimit64, arch, [0, resource, low, high]);
+        let core = libc::RLIMIT_CORE as _;
+        assert_eq!(limit(core, 0, 0), allow);
+        assert_eq!(limit(core, 1, 0), eperm);
+        assert_eq!(limit(core, 0, 1), eperm);
+        assert_eq!(limit(libc::RLIMIT_NOFILE as _, 1, 1), allow);
+        assert_eq!(ask(libc::SYS_setrlimit, core, 0), enosys);
         for nr in [
             libc::SYS_socket,
             libc::SYS_clone3,
@@ -1634,7 +1697,7 @@ mod tests {
             assert_eq!(ask(nr, 0, 0), enosys, "syscall {nr}");
         }
         assert_eq!(
-            evaluate(libc::SYS_read, 0x4000_0003, [0, 0]),
+            evaluate(libc::SYS_read, 0x4000_0003, [0, 0, 0, 0]),
             libc::SECCOMP_RET_KILL_PROCESS
         );
     }

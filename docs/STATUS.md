@@ -6,6 +6,16 @@
 
 标记：“lead 复测”指 lead 自己跑过；其余结果来自各模块负责人的报告。合并后的整仓测试结果见 [HANDOVER.md](HANDOVER.md) 第 2 节。
 
+## Linux 和 WSL2 转储保护（2026-12-28，北京时间）
+
+见 [D59](DECISIONS.md#d59-限制-linux-和-wsl2-的崩溃转储) 和 [0.4.0 用户服务补丁](PILOT_ACCOUNT.md#linux-和-wsl2-的崩溃转储)。试点分支修复沙箱、命令行、用户服务和沙箱外的 Lean 测试。保留现有 0.4.0 签名制品及更新源。未改变主站、中心服务或其他节点。
+
+- WSL2 x86-64、内核 6.6.87.2 上分别构建 glibc 和 musl worker。两者分别用隔离 HOME 跑三次模拟工具崩溃。每次在沙箱内分配 16 MiB，写入 1 MiB 半成品，再触发 SIGSEGV。六次均收到 `Signaled(11)`，临时区为空，Windows 转储目录没有新增文件。两种构建随后各自通过真实 Lean 4.36.0 体检。
+- 独立核对 `start` 和 `benchmark` 读取配置前的进程限制、沙箱执行后的进程限制及其不可改写性。普通环境为 `1/1` 字节，继承硬零时保持 `0/0`，两组过滤掩码均为 `00000000`。命令行父进程保持原设置。已安装的 0.4.0 在新服务设置下也实测继承零掩码。单独用 32 MiB 测试进程模拟旧版重置上限时，WSL 留下 32 KiB 转储头，已删除本次测试文件。
+- 两种构建均通过沙箱真实 Lean 测试和 `real_lean_jobs_run_through_the_whole_worker`。后者每次使用模拟中心、真实 Lean 和 `kproof-export` 执行 16 项任务。另跑 `guard_v2` 的 7 项真实 Lean / Mathlib 测试和打包脚本 7 项测试，全部通过。没有向社区派发崩溃任务。
+- glibc 下 `cargo test --workspace --locked` 汇总 1,197 通过、0 失败、62 默认忽略。musl 下 `pmev-worker` 213 通过、0 失败、6 默认忽略。上述额外执行的用例单列。格式、整仓 Clippy、`xtask check-layers`、安装脚本语法、服务单元校验及两个目标的沙箱 Clippy 均通过。
+- 未验证原生 Windows、ARM 或其他内核的收集器行为。D58 的 Lean 多目标崩溃仍采用逐模块执行规避。
+
 ## 0.4.0 试点登录站点订正（2026-12-28）
 
 [新成员开通指南](PILOT_ACCOUNT.md) 现已统一到 `proofmesh.goldbach.tech`。发布配置的 `server_url`、西邮中心 `PM_VERIFY_HOST_URL` 和试点站 Host 的 `PROOFMESH_ORIGIN` 相同。该站运行 4.5.1（`5644156`）。此前另一个部署返回 4.3.1（`c89f567`），两个站点生成不同的 GitHub OAuth 客户端标识和不同域名的回调。早期 4.3.1 兼容测试仍按当时的版本解读。
