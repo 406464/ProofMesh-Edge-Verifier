@@ -15,7 +15,7 @@
 
 ## 上线前的材料
 
-1. 新建或复用专用私有桶，关闭公开访问。已在聊天、日志或命令历史暴露的凭据应先撤销并重发。中心用限定到试点桶的 S3 凭据。仅下载包时给读权限，上传启用后需读写。发布员使用独立凭据。不要让 worker 获得 S3 密钥、Cloudflare 管理令牌或回执密钥。
+1. 新建或复用专用私有桶，关闭公开访问。已在聊天、日志或命令历史暴露的凭据应先[撤销或轮换](https://developers.cloudflare.com/r2/api/tokens/)，同步更新仍使用旧凭据的进程。中心用限定到试点桶的 S3 凭据。仅下载包时给读权限，上传启用后需读写。发布员使用独立凭据。不要让 worker 获得 S3 密钥、Cloudflare 管理令牌或回执密钥。
 2. 按 [基座离线签名](../deploy/release/BASE_PACKS.md) 生成签名快照，按 [发布与读回核验](PUBLISH_R2_PACKS.md) 上传。每次使用新快照路径，例如 `packs/e7/`，保留上一版用于回滚。私钥、草稿、配置及根密钥不随包发布。
 3. 仅给 `certificates/staging/` 配置对象到期规则，覆盖最长上传、重试和故障排查窗口，试点可先取 1 天。票据过期不会删除对象。不要对整个桶或签名包前缀设置相同的清理规则。见 [Cloudflare 对象生命周期](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)。
 4. 让中心和 worker 校时，允许二者直连 R2 账户端点。下载或上传预签名对象时不继承环境代理，不跟随重定向。R2 签名只授予指定操作，持有链接的人在有效期内可以重复使用。避免记录请求查询串、领单响应和上传票据。详见 [Cloudflare 预签名 URL](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。
