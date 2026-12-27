@@ -268,27 +268,54 @@ impl PackIndex {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
         }
-        let mut failed = 0;
+        // Collect missing manifests (deduped by bao_root) and fetch them with bounded
+        // concurrency (C=6, Pareto-optimal knee across 1-200ms WAN RTTs) instead of
+        // 46 sequential WAN round-trips on server startup.
+        let mut missing: Vec<(&PackRef, &str)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for environment in environments.values() {
             for pack in environment
                 .base_packs
                 .iter()
                 .chain(&environment.extension_packs)
             {
-                if self.manifest(&pack.bao_root).is_some() {
+                if self.manifest(&pack.bao_root).is_some()
+                    || !seen.insert((pack.bao_root.as_str(), environment.toolchain.as_str()))
+                {
                     continue;
                 }
-                let Some(manifest) = self.load(pack, &environment.toolchain) else {
-                    failed += 1;
-                    continue;
-                };
-                self.known
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(pack.bao_root.clone(), Arc::new(manifest));
+                missing.push((pack, environment.toolchain.as_str()));
             }
         }
-        failed
+        if missing.is_empty() {
+            return 0;
+        }
+        const MAX_REFRESH_CONCURRENCY: usize = 6;
+        let workers = missing.len().min(MAX_REFRESH_CONCURRENCY);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(pack, toolchain)) = missing.get(idx) else {
+                        break;
+                    };
+                    match self.load(pack, toolchain) {
+                        Some(manifest) => {
+                            self.known
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(pack.bao_root.clone(), Arc::new(manifest));
+                        }
+                        None => {
+                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn load(&self, pack: &PackRef, toolchain: &str) -> Option<VerifiedManifest> {

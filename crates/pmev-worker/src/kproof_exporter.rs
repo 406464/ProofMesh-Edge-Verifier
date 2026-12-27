@@ -75,7 +75,20 @@ impl KproofExporter for ExportTool {
         let olean = format!("{SUBMISSION_MODULE}.olean");
 
         let mut env = base_environment(&scratch)?;
-        env.insert("LEAN_PATH".into(), workspace.lib_dir().into());
+        let lean_path = match request.base_lib {
+            Some(base) => std::env::join_paths([workspace.lib_dir().as_path(), base])
+                .map_err(|_| SandboxError::invalid("cannot join LEAN_PATH"))?,
+            None => workspace.lib_dir().into_os_string(),
+        };
+        env.insert("LEAN_PATH".into(), lean_path);
+        for (key, value) in request.extra_env {
+            env.insert(key.clone(), value.clone());
+        }
+        let mut read_only = vec![request.toolchain.root.clone(), workspace.lib_dir()];
+        if let Some(base) = request.base_lib {
+            read_only.push(base.to_path_buf());
+        }
+        read_only.extend(request.extra_read_only.iter().cloned());
         let mut args = request.lean_args.to_vec();
         args.extend(["--stdin".into(), "-o".into(), olean.clone().into()]);
         let compile = sandbox.run(
@@ -83,7 +96,7 @@ impl KproofExporter for ExportTool {
                 program: request.toolchain.lean.clone(),
                 args,
                 env,
-                read_only: vec![request.toolchain.root.clone(), workspace.lib_dir()],
+                read_only,
                 scratch: scratch.clone(),
                 outputs: vec![olean.clone().into()],
                 stdin: request.source.to_vec(),

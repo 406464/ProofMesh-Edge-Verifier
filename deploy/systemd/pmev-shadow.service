@@ -6,6 +6,8 @@ After=network.target
 User=proofmesh
 Group=proofmesh
 EnvironmentFile=/etc/proofmesh/pmev-shadow.env
+# Keep glibc arenas bounded inside MemoryMax=1G on 44-64 core hosts.
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/pmev/pmev-shadow serve
 # Host 的请求都经过这里，退出后要尽快恢复。
 Restart=always

@@ -6,7 +6,7 @@
 //! sandbox error, or unparseable non-zero exit maps to [`CheckVerdict::Inconclusive`] so an
 //! infrastructure fault can never mint a canary that frames honest nodes.
 
-use crate::statement_compiler::{platform, prepare_work_dir, LeanInstall, Runner};
+use crate::statement_compiler::{platform, prepare_work_dir, CompileGate, LeanInstall, Runner};
 use pmev_arbiter::guard_v2::{guard, GuardInput, LEAN_OPTIONS};
 use pmev_contract::pm_v1::LeanPayload;
 use pmev_sandbox::limits::{ExecSpec, Limits, MIB};
@@ -49,6 +49,7 @@ pub struct CenterCanaryChecker {
     limits: CanaryCheckerLimits,
     sandbox: Box<dyn Runner>,
     stop: Arc<AtomicBool>,
+    compile_gate: Option<Arc<CompileGate>>,
 }
 
 impl CenterCanaryChecker {
@@ -85,7 +86,16 @@ impl CenterCanaryChecker {
             limits,
             sandbox,
             stop,
+            compile_gate: None,
         })
+    }
+
+    /// Coordinate sandboxed canary Lean runs with `CenterCompiler` so background canary
+    /// forging yields (`Inconclusive`) instead of stacking a concurrent cold Mathlib `lean`
+    /// peak on top of active Formal statement compilation.
+    pub(crate) fn with_compile_gate(mut self, gate: Arc<CompileGate>) -> Self {
+        self.compile_gate = Some(gate);
+        self
     }
 
     fn lean_args(&self) -> Vec<OsString> {
@@ -125,6 +135,18 @@ impl TrustedChecker for CenterCanaryChecker {
         // would drop it); mark inconclusive so `forge()` keeps trying other variants.
         let Ok(guarded) = guard(&GuardInput::from_payload(&payload)) else {
             return CheckVerdict::Inconclusive;
+        };
+        let _compile_permit = match &self.compile_gate {
+            Some(gate) => match gate.try_acquire() {
+                Some(permit) => Some(permit),
+                None => {
+                    tracing::debug!(
+                        "deferring background canary check while statement compiler gate is busy"
+                    );
+                    return CheckVerdict::Inconclusive;
+                }
+            },
+            None => None,
         };
         let scratch = match tempfile::Builder::new()
             .prefix(WORK_PREFIX)
@@ -794,5 +816,47 @@ mod tests {
         assert_eq!(c1.environment_fingerprint(), first.identity_hex());
         assert_eq!(c2.environment_fingerprint(), second.identity_hex());
         assert_ne!(c1.environment_fingerprint(), c2.environment_fingerprint());
+    }
+
+    #[test]
+    fn canary_checker_defers_non_blocking_when_compile_gate_is_busy() {
+        let toy = ToyInstall::new();
+        let install = toy.verify_with(b"init-v1");
+        let runner = FakeRunner::default();
+        runner.push(|_, _| {
+            Ok(exec_report(
+                Termination::Exited(0),
+                b"ProofMeshSelfcheckLean:4.36.0\n",
+                b"",
+            ))
+        });
+
+        let gate = CompileGate::new(1);
+        let mut checker = CenterCanaryChecker::with_runner(
+            install,
+            &toy.dir.path().join("work"),
+            CanaryCheckerLimits::default(),
+            Arc::default(),
+            Box::new(runner.clone()),
+        )
+        .unwrap()
+        .with_compile_gate(gate.clone());
+
+        let held = gate
+            .acquire(Duration::from_secs(1), &AtomicBool::new(false))
+            .unwrap();
+        // While CenterCompiler holds the gate, canary check yields immediately without spawning.
+        assert_eq!(
+            checker.check(&task(GOOD_SOURCE, &[GOOD_SIG])),
+            CheckVerdict::Inconclusive
+        );
+        assert_eq!(runner.calls(), 0);
+
+        drop(held);
+        assert_eq!(
+            checker.check(&task(GOOD_SOURCE, &[GOOD_SIG])),
+            CheckVerdict::Accepted
+        );
+        assert_eq!(runner.calls(), 1);
     }
 }

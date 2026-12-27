@@ -8,6 +8,7 @@ mod kproof_exporter;
 mod lean_engine;
 mod loop_runner;
 mod p2p;
+mod pch_cache;
 mod preload;
 mod self_updater;
 mod verdict;
@@ -223,6 +224,12 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     )
     .map_err(|error| format!("job directory: {error}"))?;
     engine.enable_p2p(p2p);
+    engine.configure_upload_negotiation(client.kpz2_capability_flag(), client.is_plain_loopback());
+    match pch_cache::PchCache::open(pch_cache::PchCacheConfig::new(dirs.cache.join("pch"))) {
+        Ok(cache) => engine.enable_pch_cache(cache),
+        Err(error) => log!("local PCH cache unavailable ({error}); continuing cold"),
+    }
+    engine.enable_draft_auto_module(config.draft_auto_module);
     let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
     let export = config.kproof_export.as_ref().or(bundled.as_ref());
     match export {

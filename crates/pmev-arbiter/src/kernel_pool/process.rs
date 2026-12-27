@@ -82,6 +82,8 @@ pub struct LineProcess {
     pid: Pid,
     /// Untrusted proofs this process was given, for engines that limit them.
     pub proofs: u32,
+    /// Resident memory sampled right after the process finished loading its base.
+    baseline_memory: u64,
 }
 
 impl LineProcess {
@@ -117,6 +119,7 @@ impl LineProcess {
             system: System::new(),
             pid,
             proofs: 0,
+            baseline_memory: 0,
         };
         // Dropping `process` on failure kills the child, which ends the other thread.
         spawn_named("pmev-kernel-out", move || read_lines(stdout, &sender))
@@ -206,11 +209,24 @@ impl LineProcess {
     }
 
     pub fn check_memory(&mut self, limit: u64) -> Result<(), Fault> {
+        let _ = self.sample_memory_within(limit)?;
+        Ok(())
+    }
+
+    pub fn sample_memory_within(&mut self, limit: u64) -> Result<u64, Fault> {
         let used = self.memory();
         if used > limit {
             return Err(Fault::Memory { used, limit });
         }
-        Ok(())
+        Ok(used)
+    }
+
+    pub fn set_baseline_memory(&mut self, bytes: u64) {
+        self.baseline_memory = bytes;
+    }
+
+    pub fn baseline_memory(&self) -> u64 {
+        self.baseline_memory
     }
 
     /// Resident bytes; on Windows the private commit if that is larger, since the working set

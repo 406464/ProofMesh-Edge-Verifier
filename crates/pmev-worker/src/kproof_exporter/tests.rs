@@ -120,9 +120,12 @@ fn export(
     let request = ExportRequest {
         toolchain,
         workspace,
+        base_lib: None,
         source,
         lean_args: &lean_args,
         limits,
+        extra_read_only: &[],
+        extra_env: &[],
     };
     let control = JobControl::new(Instant::now() + Duration::from_secs(600));
     tool.export(&request, sandbox, &control)

@@ -329,8 +329,10 @@ impl State {
             spent_members: job.spent_members.clone(),
             barred_workers,
             peak_ram_mb: job.est_peak_ram_mb,
-            // Only jobs the Host waits on have a priority.
-            urgent: job.priority > 0,
+            // Glue (100), drafts (50) and `center_only` refutations (50) bypass CHBL
+            // cache-affinity patience; trusted timeout confirmations (30), fresh formal
+            // jobs (20), retries (5) and background repeats (0) keep cache affinity.
+            urgent: job.priority >= pmev_store::PRIORITY_FAST,
             queued_at_ms: job.created_at_ms,
             preferred_tier: job.preferred_tier,
             hold_until_ms,
@@ -339,11 +341,49 @@ impl State {
     }
 }
 
-/// Whether a member should get no formal jobs for now, see decision D33. `runs` and
-/// `faults` are its started jobs and failed ones within [`FAULT_WINDOW_MS`], without
-/// those that ran out of memory. The pause ends when the faults are old enough.
+/// Whether a member should get no formal jobs for now, see decision D33 + Wave 12 RT-1.
+/// `runs` and `faults` are its started jobs and countable faults (plus hoarded unstarted
+/// expiries) within [`FAULT_WINDOW_MS`], excluding resource limits and honest wall-clock
+/// timeouts. Tightening from `>= 50%` to `> 25%` (`faults * 4 > runs`) closes the 40%–49%
+/// gray-hat silent-dropper evasion window while keeping honest nodes (`p <= 2%`) at <1e-6
+/// false-positive probability and requiring `faults >= MIN_FAULTS` (5) so small samples
+/// (`runs < MIN_FAULTS`) are never early-killed.
 pub fn fault_rate_exceeded(runs: u32, faults: u32) -> bool {
-    faults >= MIN_FAULTS && u64::from(faults) * 2 >= u64::from(runs)
+    faults >= MIN_FAULTS && u64::from(faults) * 4 > u64::from(runs)
+}
+
+#[cfg(test)]
+mod grayhat_d33_tests {
+    use super::{fault_rate_exceeded, MIN_FAULTS};
+
+    #[test]
+    fn grayhat_40pct_caught_while_25pct_exact_and_honest_1_to_2pct_safe() {
+        // 40%–45% gray-hat silent droppers (previously escaped >=50%) MUST be caught.
+        assert!(fault_rate_exceeded(20, 8));
+        assert!(fault_rate_exceeded(20, 9));
+        assert!(fault_rate_exceeded(15, 6));
+        assert!(fault_rate_exceeded(19, 5));
+        // Exact 25.0% boundary is NOT exceeded (strict `> 25%`).
+        assert!(!fault_rate_exceeded(20, 5));
+        // Honest workers with 1%–2% transient faults (and even flaky 5%–10%) incur 0 misban.
+        assert!(!fault_rate_exceeded(100, 1));
+        assert!(!fault_rate_exceeded(100, 2));
+        assert!(!fault_rate_exceeded(200, 4));
+        assert!(!fault_rate_exceeded(100, 5));
+        assert!(!fault_rate_exceeded(50, 5));
+    }
+
+    #[test]
+    fn small_sample_below_min_faults_never_early_kills() {
+        assert_eq!(MIN_FAULTS, 5);
+        for runs in 0..MIN_FAULTS {
+            assert!(
+                !fault_rate_exceeded(runs, runs),
+                "must not early-kill when runs={runs} < MIN_FAULTS"
+            );
+        }
+        assert!(fault_rate_exceeded(MIN_FAULTS, MIN_FAULTS));
+    }
 }
 
 impl Scheduler {
@@ -597,13 +637,25 @@ impl Scheduler {
             .flat_map(|module| module.files)
             .map(|resolved| resolved.file)
             .collect();
-        let mut held = references.held();
-        if held.iter().filter(|r| r.pack == root).count() >= REFERENCES_PER_PACK {
-            if let Some(oldest) = held.iter().position(|r| r.pack == root) {
-                held.remove(oldest);
-            }
+        let evicted = {
+            let mut held = references.held();
+            let evicted = if held.iter().filter(|r| r.pack == root).count() >= REFERENCES_PER_PACK {
+                held.iter()
+                    .position(|r| r.pack == root)
+                    .map(|oldest| held.remove(oldest))
+            } else {
+                None
+            };
+            held.push(Arc::new(Reference { pack: root, files }));
+            evicted
+        };
+        // Drop the retired Reference outside the lock so its Pinned handles release,
+        // then immediately reclaim unpinned custody files from tmpfs instead of letting
+        // dead references accumulate up to the 1 GiB REFERENCE_CAPACITY ceiling.
+        if let Some(retired) = evicted {
+            drop(retired);
+            references.store.shrink_to(0);
         }
-        held.push(Arc::new(Reference { pack: root, files }));
         Ok(())
     }
 

@@ -177,9 +177,16 @@ impl Chunks {
         }
         let directory = self.dir.join(lease_id);
         let text = serde_json::to_vec(&wanted).map_err(|_| EdgeError::INTERNAL)?;
-        fs::create_dir_all(&directory)
-            .and_then(|()| fs::write(directory.join(ANNOUNCED), text))
-            .map_err(disk)?;
+        let temp_announced = directory.join(".announced.tmp");
+        let final_announced = directory.join(ANNOUNCED);
+        let persisted = fs::create_dir_all(&directory)
+            .and_then(|()| fs::write(&temp_announced, text))
+            .and_then(|()| fs::rename(&temp_announced, &final_announced));
+        if let Err(error) = persisted {
+            // Avoid leaking an orphan upload directory or half-written `announced.json` on ENOSPC.
+            let _ = fs::remove_dir_all(&directory);
+            return Err(disk(error));
+        }
         held.insert(lease_id.to_owned(), wanted);
         progress.entry(lease_id.to_owned()).or_insert(Progress {
             most: 0,

@@ -284,6 +284,8 @@ impl Center {
             ping_interval: Duration::from_secs(60),
             ping_timeout: Duration::from_secs(30),
             memory_limit_bytes: 200 << 20,
+            recycle_memory_bytes: None,
+            recycle_growth_bytes: None,
             backoff_min: Duration::from_millis(20),
             backoff_max: Duration::from_millis(200),
         };
@@ -348,6 +350,8 @@ impl Center {
             ping_interval: Duration::from_secs(60),
             ping_timeout: Duration::from_secs(30),
             memory_limit_bytes: 200 << 20,
+            recycle_memory_bytes: None,
+            recycle_growth_bytes: None,
             backoff_min: Duration::from_millis(20),
             backoff_max: Duration::from_millis(200),
         };
@@ -426,6 +430,16 @@ impl Center {
 
     /// False if the member may not have the job.
     fn deliver(&self, name: &str, id: &str, certificate: &[u8]) -> bool {
+        self.deliver_with_declared_size(name, id, certificate, certificate.len() as u64)
+    }
+
+    fn deliver_with_declared_size(
+        &self,
+        name: &str,
+        id: &str,
+        certificate: &[u8],
+        size_bytes: u64,
+    ) -> bool {
         let worker_id = format!("worker-{name}");
         let filter = ClaimFilter {
             lane_id: "L1".into(),
@@ -451,10 +465,7 @@ impl Center {
             lease,
             worker_id,
             digest: digest(format!("{name} {id}").as_bytes()),
-            report: WorkerReport::KproofUploaded {
-                sha256,
-                size_bytes: certificate.len() as u64,
-            },
+            report: WorkerReport::KproofUploaded { sha256, size_bytes },
         };
         self.store.submit(submission, now_ms()).unwrap();
         true
@@ -1007,4 +1018,124 @@ fn official_only_central_review_passes_valid_and_requires_confirmation_on_reject
     assert_eq!(rej_receipt.outcome, Outcome::Failed);
     assert_eq!(rej_receipt.failure_class, Some(FailureClass::ProofRejected));
     assert_eq!(center.sieve.checks(), 0);
+}
+
+#[test]
+fn is_fast_certificate_treats_none_and_large_as_slow() {
+    let make = |size: Option<u64>| PendingVerification {
+        lane_id: "L1".into(),
+        lease: JobLease {
+            lease_id: "lease-0000000000000001".into(),
+            request_id: "req".into(),
+            worker_id: "worker-a".into(),
+            epoch: 1,
+            attempt: 1,
+            acquired_at_ms: 1,
+            expires_at_ms: 2,
+        },
+        reported_outcome: Outcome::Passed,
+        reported_failure_class: None,
+        reported_detail: None,
+        kproof_sha256: Some(digest(PROOF)),
+        kproof_size_bytes: size,
+        mode: pmev_store::VerificationMode::KproofCentral,
+        has_quorum: false,
+    };
+    assert!(!is_fast_certificate(&make(None)));
+    assert!(is_fast_certificate(&make(Some(0))));
+    assert!(is_fast_certificate(&make(Some(FAST_KPROOF_BYTES))));
+    assert!(!is_fast_certificate(&make(Some(FAST_KPROOF_BYTES + 1))));
+}
+
+#[test]
+fn wfq_7_to_1_prioritizes_small_certificates_without_starving_large_ones() {
+    let mut center = Center::new();
+    center.attach_with_threads(1);
+    center.wait_ready();
+
+    // Deliver a 2 MiB slow certificate FIRST, followed by 9 small (4 KiB) fast certificates.
+    center.enqueue("slow-1");
+    assert!(center.deliver_with_declared_size("a", "slow-1", PROOF, 2 * 1024 * 1024));
+    for i in 1..=9 {
+        let id = format!("f{i}");
+        center.enqueue(&id);
+        assert!(center.deliver_with_declared_size("a", &id, PROOF, 4 * 1024));
+    }
+
+    let mut dispatched = Vec::new();
+    for step in 0..10 {
+        center.review.pass().unwrap();
+        let active: Vec<String> = lock(&center.review.state)
+            .reviewing
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(active.len(), 1, "step {step}: {active:?}");
+        dispatched.push(active[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock(&center.review.inbox.results).is_empty() {
+            assert!(Instant::now() < deadline, "step {step} never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    center.review.pass().unwrap();
+
+    // 7:1 WFQ: first 7 fast certs jump ahead of the 2 MiB slow cert, then slow-1 is
+    // guaranteed slot 8 (zero starvation), followed by f8 and f9.
+    assert_eq!(
+        dispatched,
+        vec!["f1", "f2", "f3", "f4", "f5", "f6", "f7", "slow-1", "f8", "f9"]
+    );
+    for id in dispatched {
+        assert_eq!(center.state(&id), COMPLETED, "{id}");
+    }
+}
+
+#[test]
+fn suspect_member_loses_fast_lane_priority_to_honest_certificates() {
+    let mut center = Center::new();
+    center.attach_with_threads(1);
+    center.wait_ready();
+
+    // 1. member-a submits 1 worthless certificate -> rejected (invalid_certificates == 1).
+    center.enqueue("bad-a");
+    assert!(center.deliver("a", "bad-a", STATEMENTS));
+    center.until("bad-a rejected", |c| c.state("bad-a") == QUEUED);
+    assert_eq!(center.store.invalid_certificates("member-a", 0), Ok(1));
+
+    // 2. Now suspect member-a delivers two tiny 4 KiB certs FIRST, followed by clean
+    //    member-b delivering one tiny 4 KiB cert.
+    for id in ["a-small-1", "a-small-2"] {
+        center.enqueue(id);
+        assert!(center.deliver_with_declared_size("a", id, PROOF, 4 * 1024));
+    }
+    center.enqueue("b-honest");
+    assert!(center.deliver_with_declared_size("b", "b-honest", PROOF, 4 * 1024));
+
+    let mut dispatched = Vec::new();
+    for step in 0..3 {
+        center.review.pass().unwrap();
+        let active: Vec<String> = lock(&center.review.state)
+            .reviewing
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(active.len(), 1, "step {step}: {active:?}");
+        dispatched.push(active[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock(&center.review.inbox.results).is_empty() {
+            assert!(Instant::now() < deadline, "step {step} never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    center.review.pass().unwrap();
+
+    // Clean member-b's fast cert MUST jump ahead of suspect member-a's demoted certs,
+    // while member-a's valid certs still complete in the slow lane (no starvation).
+    assert_eq!(dispatched, vec!["b-honest", "a-small-1", "a-small-2"]);
+    for id in dispatched {
+        assert_eq!(center.state(&id), COMPLETED, "{id}");
+    }
 }

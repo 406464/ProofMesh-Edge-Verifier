@@ -349,6 +349,9 @@ pub struct Config {
     pub p2p: P2pConfig,
     #[serde(default)]
     pub mmap_lock: MmapLockMode,
+    /// 可选的草案（`lean4:l1-draft`）自动 T1 `module` 内存优化（默认关闭，绝不影响正式档 `lean4:l1`）。
+    #[serde(default)]
+    pub draft_auto_module: bool,
     #[serde(default)]
     pub pack_trust_root: Option<PackTrustRoot>,
     /// 信任根轮转文档（`v<N>.pmroot`）的基地址；须为 HTTPS（或本机回环 HTTP）。

@@ -331,3 +331,63 @@ fn dropping_the_pool_stops_a_running_check() {
     drop(pool);
     assert!(start.elapsed() < Duration::from_secs(20));
 }
+
+#[test]
+fn soft_high_watermark_recycles_swollen_worker_without_error_and_prevents_boot_thrash() {
+    // 1. Soft recycle threshold logic + anti-thrash invariant.
+    let lim = PoolLimits {
+        memory_limit_bytes: 16 << 30,
+        recycle_memory_bytes: Some(6 << 30),
+        recycle_growth_bytes: Some(2 << 30),
+        ..limits()
+    };
+    assert!(lim.validate().is_ok());
+    // Normal post-job memory below both caps: keep warm.
+    assert!(!lim.should_soft_recycle(4 << 30, 3 << 30));
+    // Growth > 2 GiB above baseline (3 -> 5.5 GiB) triggers recycle even below 6 GiB abs cap.
+    assert!(lim.should_soft_recycle((5 << 30) + (512 << 20), 3 << 30));
+    // Absolute cap (6 GiB) triggers when baseline < cap and used > cap.
+    assert!(lim.should_soft_recycle((6 << 30) + 1, 5 << 30));
+    // Anti-thrash: if operator sets abs cap below freshly booted baseline, abs rule NEVER fires.
+    let low_abs = PoolLimits {
+        memory_limit_bytes: 16 << 30,
+        recycle_memory_bytes: Some(2 << 30),
+        recycle_growth_bytes: None,
+        ..limits()
+    };
+    assert!(!low_abs.should_soft_recycle(3 << 30, 3 << 30));
+    assert!(!low_abs.should_soft_recycle(4 << 30, 3 << 30));
+    // Invalid bounds rejected.
+    let bad_zero = PoolLimits {
+        recycle_memory_bytes: Some(0),
+        ..limits()
+    };
+    assert!(bad_zero.validate().is_err());
+    let bad_above_hard = PoolLimits {
+        recycle_memory_bytes: Some((200 << 20) + 1),
+        ..limits()
+    };
+    assert!(bad_above_hard.validate().is_err());
+
+    // 2. Live FakeKernel: `.swollen` allocates 400 MiB (below 800 MiB hard limit, above 150 MiB
+    //    soft growth cap). Must gracefully replace WITHOUT populating `last_error`.
+    let fixture = Fixture::new();
+    let pool = fixture.start(PoolLimits {
+        memory_limit_bytes: 800 << 20,
+        recycle_memory_bytes: None,
+        recycle_growth_bytes: Some(150 << 20),
+        ping_interval: Duration::from_millis(200),
+        ..limits()
+    });
+    fixture.check(&pool, "swollen").unwrap();
+    eventually("swollen process is gracefully recycled", || {
+        fixture.fake.starts().len() == 2
+    });
+    assert!(
+        pool.status().last_error.is_none(),
+        "soft high-watermark recycle must not record an error: {:?}",
+        pool.status().last_error
+    );
+    fixture.check(&pool, "goal").unwrap();
+    assert_eq!(fixture.fake.starts().len(), 2);
+}

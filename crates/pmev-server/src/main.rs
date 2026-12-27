@@ -23,9 +23,34 @@ fn main() -> ExitCode {
     }
 }
 
+const DEFAULT_MIN_TOKIO_WORKERS: usize = 4;
+const DEFAULT_MAX_TOKIO_WORKERS: usize = 16;
+const MAX_OVERRIDE_TOKIO_WORKERS: usize = 64;
+
+fn resolve_tokio_worker_threads(raw: Option<&str>, hw_cores: usize) -> usize {
+    if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = val.parse::<usize>() {
+            if (1..=MAX_OVERRIDE_TOKIO_WORKERS).contains(&parsed) {
+                return parsed;
+            }
+        }
+        tracing::warn!(
+            value = val,
+            "ignoring invalid PMEV_TOKIO_WORKER_THREADS; using bounded default"
+        );
+    }
+    hw_cores.clamp(DEFAULT_MIN_TOKIO_WORKERS, DEFAULT_MAX_TOKIO_WORKERS)
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::from_env()?;
+    let hw_cores = std::thread::available_parallelism().map_or(DEFAULT_MIN_TOKIO_WORKERS, |n| n.get());
+    let worker_threads = resolve_tokio_worker_threads(
+        std::env::var("PMEV_TOKIO_WORKER_THREADS").ok().as_deref(),
+        hw_cores,
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()?;
     runtime.block_on(async {
@@ -42,4 +67,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         server.wait().await?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_tokio_worker_threads;
+
+    #[test]
+    fn tokio_worker_threads_bounded_on_manycore_hosts() {
+        assert_eq!(resolve_tokio_worker_threads(None, 2), 4);
+        assert_eq!(resolve_tokio_worker_threads(None, 8), 8);
+        assert_eq!(resolve_tokio_worker_threads(None, 44), 16);
+        assert_eq!(resolve_tokio_worker_threads(None, 64), 16);
+        assert_eq!(resolve_tokio_worker_threads(Some("6"), 64), 6);
+        assert_eq!(resolve_tokio_worker_threads(Some("0"), 64), 16);
+        assert_eq!(resolve_tokio_worker_threads(Some("999"), 64), 16);
+        assert_eq!(resolve_tokio_worker_threads(Some("bad"), 64), 16);
+    }
 }

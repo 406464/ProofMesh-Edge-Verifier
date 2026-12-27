@@ -177,6 +177,14 @@ impl Sieve {
             .arg("--verify-builtins")
             .arg("-j")
             .arg(self.config.threads.to_string());
+        // `clean_command` clears the parent environment, so `sieve` does not inherit systemd's
+        // `MALLOC_ARENA_MAX`. On many-core Linux hosts, cap glibc arenas and disable dynamic
+        // mmap-threshold inflation (which otherwise auto-scales to 32 MiB and traps freed heavy
+        // proof buffers in thread arenas) so >= 512 KiB transient allocations `munmap` on drop.
+        #[cfg(target_os = "linux")]
+        command
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_MMAP_THRESHOLD_", "524288");
         command
     }
 

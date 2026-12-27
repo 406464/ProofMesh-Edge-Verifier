@@ -284,7 +284,16 @@ async fn serve_one(
     tokio::select! {
         // Client errors are expected and carry nothing worth logging.
         _ = connection.as_mut() => return,
-        () = life.as_mut() => return,
+        () = life.as_mut() => {
+            if !limits.keep_alive {
+                return;
+            }
+            // Under keep-alive, finish the active request cleanly with Connection: close
+            // instead of hard-dropping an in-flight long-poll or upload mid-response.
+            connection.as_mut().graceful_shutdown();
+            let _ = timeout(limits.drain_timeout, connection.as_mut()).await;
+            return;
+        }
         () = stopped(&mut shutdown) => connection.as_mut().graceful_shutdown(),
     }
     tokio::select! {
