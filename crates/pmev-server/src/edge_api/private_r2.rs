@@ -8,6 +8,9 @@ use pmev_contract::edge_v2::DependencyPlan;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Debug)]
 pub struct PrivateR2 {
     pub(crate) signer: R2Signer,
