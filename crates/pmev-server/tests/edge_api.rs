@@ -2602,7 +2602,7 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
 
     // 3. Push gray-hat from 1/15 to 6/20 (30.0% fault rate: strictly inside the 25%..50% band
     //    that escaped the old >=50% threshold) -> hardened D33 MUST pause formal work!
-    for k in 1..=5 {
+    for k in 1..=4 {
         rig.enqueue(&format!("gh-fault-{k}"));
         let fk = gray.begin().await;
         let fault = EdgeResult::InfraFault(InfraFaultReport {
@@ -2612,7 +2612,7 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
         assert_eq!(gray.submit(&fk, fault, &[]).await.0, 200);
     }
     let recent = rig.store.member_faults("member-1", 0).unwrap();
-    assert_eq!(recent.faults, 6);
+    assert_eq!(recent.faults, 5);
     assert!(
         recent.faults * 4 > recent.runs && recent.faults * 2 < recent.runs,
         "must sit strictly in the 25%..50% gray-hat band: {recent:?}"

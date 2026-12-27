@@ -122,6 +122,7 @@ pub(crate) struct Inner {
     pub payloads: PayloadStore,
     // Dropped before `writer` so the background checkpoint connection closes cleanly
     // before `writer` releases `writer.lock`.
+    #[allow(dead_code)]
     checkpointer: Checkpointer,
     writer: Writer,
     damaged: AtomicBool,

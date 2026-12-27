@@ -670,9 +670,9 @@ impl HttpFetcher {
             }
             if let Some(data) = read_kept_pack(store, outboard, &range)? {
                 for file in slice_files {
-                    if !pins.contains_key(&file.hash) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = pins.entry(file.hash) {
                         let bytes = unpacker.extract(file, &data)?;
-                        pins.insert(file.hash, store.put_bytes(file.hash, &bytes)?);
+                        e.insert(store.put_bytes(file.hash, &bytes)?);
                     }
                 }
                 continue;
@@ -691,7 +691,7 @@ impl HttpFetcher {
                     if file.stored_range().end > avail_end {
                         break;
                     }
-                    if !pins.contains_key(&file.hash) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = pins.entry(file.hash) {
                         let bytes = match unpacker.extract(file, &window) {
                             Ok(bytes) => bytes,
                             Err(err) => {
@@ -706,7 +706,7 @@ impl HttpFetcher {
                                 return Err(io::Error::other("store failed"));
                             }
                         };
-                        pins.insert(file.hash, pinned);
+                        e.insert(pinned);
                     }
                     file_idx += 1;
                 }
@@ -997,12 +997,17 @@ impl HttpFetcher {
             let mut filled = 0usize;
             while filled < READ_BUFFER {
                 self.check_cancel()?;
-                let count = read_some(&mut body, &mut chunk[filled..])
-                    .map_err(|error| transport(&url, &error))?;
-                if count == 0 {
-                    break;
+                match read_some(&mut body, &mut chunk[filled..]) {
+                    Ok(0) => break,
+                    Ok(count) => filled += count,
+                    Err(error) => {
+                        if filled > 0 {
+                            chunk.truncate(filled);
+                            let _ = events.send(Ok(Event::Chunk(chunk)));
+                        }
+                        return Err(transport(&url, &error));
+                    }
                 }
-                filled += count;
             }
             if filled == 0 {
                 break;

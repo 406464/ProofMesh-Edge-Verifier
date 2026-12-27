@@ -55,6 +55,7 @@ use pmev_cas::fetch_policy::ArtifactFetchPolicy;
 use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
+    ACCEPT_KPROOF_ENCODINGS_VALUE, HEADER_ACCEPT_KPROOF_ENCODING,
     ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
     EdgeMessage, EdgeResult, HeartbeatRequest, HeartbeatResponse, KproofChunkRequest,
     KproofChunkResponse, LeaseRef, OomReport, PackRef, RenewRequest, RenewResponse, StartRequest,

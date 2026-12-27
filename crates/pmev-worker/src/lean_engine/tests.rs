@@ -313,8 +313,10 @@ fn compile_dependency(spec: &ExecSpec, _: &Limits) -> ExecReport {
         done.outputs = vec!["module.olean".into()];
         return done;
     }
-    let lib = PathBuf::from(&spec.env[std::ffi::OsStr::new("LEAN_PATH")]);
-    assert_eq!(fs::read(lib.join("Dep/A.olean")).unwrap(), olean(1));
+    let found = std::env::split_paths(&spec.env[std::ffi::OsStr::new("LEAN_PATH")])
+        .find_map(|dir| fs::read(dir.join("Dep/A.olean")).ok())
+        .unwrap();
+    assert_eq!(found, olean(1));
     report(Termination::Exited(0), &version_line())
 }
 
@@ -1925,7 +1927,7 @@ fn draft_t1_binary_ismodule_probe_four_quadrants_and_unexposed_fallback() {
         let mut buf = vec![0u8; 160];
         buf[0..5].copy_from_slice(b"olean");
         buf[5] = 2;
-        let base_addr: u64 = 0x20_0000;
+        let base_addr: u64 = pmev_cas::packfile::BASE_WINDOW.start + (1 << 24);
         let root_off: u64 = 96;
         buf[80..88].copy_from_slice(&base_addr.to_le_bytes());
         buf[88..96].copy_from_slice(&(base_addr + root_off).to_le_bytes());
@@ -2008,11 +2010,11 @@ fn draft_t1_binary_ismodule_probe_four_quadrants_and_unexposed_fallback() {
 fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
     use crate::pch_cache::{PchCache, PchCacheConfig, DEPS_OUTPUT_NAME, SNAP_OUTPUT_NAME};
 
-    let make_olean_v2 = |is_module: bool| -> Vec<u8> {
+    let make_olean_v2 = |seed: u64, is_module: bool| -> Vec<u8> {
         let mut buf = vec![0u8; 160];
         buf[0..5].copy_from_slice(b"olean");
         buf[5] = 2;
-        let base_addr: u64 = 0x20_0000;
+        let base_addr: u64 = pmev_cas::packfile::BASE_WINDOW.start + seed * (1 << 24);
         let root_off: u64 = 96;
         buf[80..88].copy_from_slice(&base_addr.to_le_bytes());
         buf[88..96].copy_from_slice(&(base_addr + root_off).to_le_bytes());
@@ -2022,8 +2024,8 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
         buf
     };
 
-    let mod_olean = make_olean_v2(true);
-    let classic_olean = make_olean_v2(false);
+    let mod_olean = make_olean_v2(1, true);
+    let classic_olean = make_olean_v2(2, false);
     let pack = publish(make_pack(
         &[("Goldbach.Base", &mod_olean), ("Legacy.Base", &classic_olean)],
         1,
