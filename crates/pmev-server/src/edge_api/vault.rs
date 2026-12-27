@@ -91,7 +91,7 @@ impl Vault {
                 continue;
             }
             let age = now.duration_since(modified);
-            if age.is_ok_and(|age| age > KEEP) {
+            if age.as_ref().is_ok_and(|age| *age > KEEP) {
                 fs::remove_file(entry.path())?;
                 removed += 1;
             } else {

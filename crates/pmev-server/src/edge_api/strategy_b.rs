@@ -1045,7 +1045,8 @@ mod tests {
     use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
     use pmev_contract::cache_digest::BaselineFilter;
     use pmev_contract::edge_v2::{
-        BaselineDigest, CacheReport, ClaimAssignment, HeartbeatRequest, NatType, NodeProfile,
+        BaselineDigest, CacheReport, ClaimAssignment, EdgeMessage, HeartbeatRequest, NatType,
+        NodeProfile,
         P2pStatus, EDGE_PROTOCOL_VERSION,
     };
     use pmev_contract::pm_v1::{LeanPayload, Request, SCHEMA_VERSION};

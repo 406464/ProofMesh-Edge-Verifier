@@ -1303,7 +1303,7 @@ fn has_recent_trusted_timeout(
                       SELECT 1 FROM job_leases l
                       WHERE l.job_id = jobs.job_id
                         AND l.trusted = 1
-                        AND l.lease_state = 'faulted'
+                        AND l.lease_state IN ('faulted', 'submitted')
                         AND l.reported_failure_class = 'timeout'
                   )
             )",
@@ -1498,7 +1498,7 @@ impl Store {
         check(
             !matches!(
                 new.payload.request.capability.as_str(),
-                DAG_L2_CAPABILITY | DAG_MODULE_CAPABILITY
+                DAG_CAPABILITY | DAG_MODULE_CAPABILITY
             ),
             "use enqueue_dag",
         )?;
@@ -2671,6 +2671,7 @@ impl Store {
     ///      immediately even while the job is still pending), AND
     ///   3. The job is either still awaiting center confirmation (`NOT IN ('completed',
     ///      'exhausted')`) or settled as a genuine confirmed `infra_fault/timeout`.
+    ///
     /// If a malicious untrusted node lies and reports `timeout` on an easy job that the
     /// trusted center subsequently proves (`passed`) or refutes (`failed`), condition (3)
     /// becomes false and the lease IS charged as a fault, triggering D33 throttling.

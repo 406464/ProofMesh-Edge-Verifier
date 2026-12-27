@@ -392,6 +392,7 @@ impl EdgeClient {
     }
 
     /// Whether the connected Center advertised `kproof_z2` support on the latest heartbeat/claim.
+    #[allow(dead_code)]
     pub fn accepts_kproof_z2(&self) -> bool {
         self.accepts_kproof_z2.load(Ordering::Relaxed)
     }
@@ -718,7 +719,10 @@ impl EdgeClient {
             match read {
                 Ok(_) if raw.is_empty() => Ok(Vec::new()),
                 Ok(_) if raw.len() as u64 > wire_limit => {
-                    Err(io::Error::new(io::ErrorKind::InvalidData, "compressed reply too large"))
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "compressed reply too large",
+                    ))
                 }
                 Ok(_) => match zstd::stream::read::Decoder::new(&raw[..]) {
                     Ok(mut dec) => {
@@ -999,7 +1003,8 @@ mod tests {
         let boundary = encoded.content_type.split_once("boundary=").unwrap().1;
         let mut parts = Vec::new();
         let marker = format!("--{boundary}");
-        let mut rest = &encoded.body[..];
+        let body = encoded.segments.concat();
+        let mut rest = &body[..];
         while let Some(at) = rest
             .windows(marker.len())
             .position(|w| w == marker.as_bytes())

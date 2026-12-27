@@ -1094,7 +1094,14 @@ fn d33_excludes_honest_timeouts_but_blames_spoofers_and_silence() {
         }),
         "pending wall-clock timeout counts toward the R1 unconfirmed-timeout cap"
     );
-    let c2 = f.run_trusted("b", T0 + 30_000);
+    // Drain Case 3's queued `early-spoof` if it precedes `patient-spoof` in priority-30 FIFO.
+    let mut c2 = f.run_trusted("b", T0 + 30_000);
+    if c2.request_id == "early-spoof" {
+        f.submit(&c2, kproof(), T0 + 35_000).unwrap();
+        f.settle(&c2, Outcome::Passed, None, T0 + 35_000).unwrap();
+        c2 = f.run_trusted("b", T0 + 35_000);
+    }
+    assert_eq!(c2.request_id, "patient-spoof");
     f.submit(&c2, kproof(), T0 + 40_000).unwrap();
     f.settle(&c2, Outcome::Passed, None, T0 + 40_000).unwrap();
     assert_eq!(
