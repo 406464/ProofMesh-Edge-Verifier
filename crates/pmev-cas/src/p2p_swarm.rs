@@ -495,13 +495,18 @@ impl Swarm {
         let known = lock(&self.shared.offered).clone();
         let mut offered = HashSet::new();
         for root in store.cached_pack_roots() {
+            if store.is_private_pack(&root) {
+                continue;
+            }
             let Some(signed) = store.cached_manifest(&root) else {
                 continue;
             };
             let Ok(manifest) = trust.open_manifest(&signed) else {
                 continue;
             };
-            let root = manifest.lcas_root;
+            if manifest.lcas_root != root {
+                continue;
+            }
             let complete = store
                 .peek(&root)
                 .is_some_and(|pack| pack.len() == manifest.lcas_len);
@@ -672,8 +677,8 @@ async fn serve_request(
     }
     let _ = recv.stop(0u32.into());
     match open_block(shared, &request).await {
-        Ok((block, _permit)) => {
-            if !send_block(shared, connection, baseline, &mut send, &block).await {
+        Ok((root, block, _permit)) => {
+            if !send_block(shared, connection, baseline, &mut send, &root, &block).await {
                 let _ = send.reset(0u32.into());
             }
             true
@@ -700,9 +705,9 @@ fn parse_request(request: &[u8; REQUEST_LEN]) -> Option<(Hash, Range<u64>)> {
 async fn open_block(
     shared: &Arc<Shared>,
     request: &[u8; REQUEST_LEN],
-) -> Result<(Vec<u8>, OwnedSemaphorePermit), u8> {
+) -> Result<(Hash, Vec<u8>, OwnedSemaphorePermit), u8> {
     let (root, range) = parse_request(request).ok_or(STATUS_REFUSED)?;
-    if !lock(&shared.offered).contains(&root) {
+    if !lock(&shared.offered).contains(&root) || shared.store.is_private_pack(&root) {
         return Err(STATUS_NOT_FOUND);
     }
     let permit = shared.uploads.clone().try_acquire_owned();
@@ -725,7 +730,7 @@ async fn open_block(
         }
     });
     let block = read.await.map_err(|_| STATUS_BUSY)??;
-    Ok((block, permit))
+    Ok((root, block, permit))
 }
 
 /// 按限速发送，对端迟迟不收时放弃。返回是否全部送达。
@@ -734,6 +739,7 @@ async fn send_block(
     connection: &Connection,
     baseline: &Mutex<RttBaseline>,
     send: &mut SendStream,
+    root: &Hash,
     block: &[u8],
 ) -> bool {
     // 只累计写不出去的时间，排队等限速的时间不算在对端头上。
@@ -745,7 +751,8 @@ async fn send_block(
         return false;
     }
     for group in block.chunks(GROUP_LEN) {
-        if !shared.limiter.acquire(group.len()).await {
+        // 等待限速期间可能收到私有授权，此时不能继续发送旧副本。
+        if !shared.limiter.acquire(group.len()).await || shared.store.is_private_pack(root) {
             return false;
         }
         let started = Instant::now();
@@ -902,7 +909,8 @@ fn is_refusal(error: &ConnectError) -> bool {
 
 impl Links {
     fn is_usable(&self, index: usize, root: &Hash) -> bool {
-        !lock(&self.shared.penalties).is_active(&self.peers[index].addr.id)
+        !self.shared.store.is_private_pack(root)
+            && !lock(&self.shared.penalties).is_active(&self.peers[index].addr.id)
             && !lock(&self.missing).contains(&(index, *root))
     }
 
@@ -1657,6 +1665,46 @@ mod tests {
         drop(pack);
         std::fs::rename(&path, path.with_extension("old")).unwrap();
         std::fs::write(&path, bytes).unwrap();
+        assert_eq!(node.swarm.refresh_shared(&trust()).unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn private_assignment_withdraws_an_already_offered_pack_without_refresh() {
+        // 单文件、不可压缩且页对齐时，解包所得 .olean 就是完整 .lcas。
+        let mut data = sample(GROUP_LEN * 2).0;
+        data[..5].copy_from_slice(b"olean");
+        data[80..88].copy_from_slice(&BASE_WINDOW.start.to_le_bytes());
+        let module = Module {
+            name: "Mathlib.Single".to_owned(),
+            layout: ModuleLayout::Plain,
+            files: vec![(FileKind::Olean, data)],
+        };
+        let pack = build(&[module], None).unwrap();
+        let root = pack.manifest.lcas_root;
+        assert_eq!(root, pack.manifest.modules[0].files[0].hash);
+        let node = Node::seeding(&pack);
+        let client = bind_open().await;
+        let connection = dial(&client, &node).await.unwrap();
+        let query = request(&root, 0, G);
+        assert_eq!(
+            ask(&connection, &query).await.unwrap(),
+            ok(&pack.lcas[..GROUP_LEN])
+        );
+        let reference = pmev_contract::edge_v2::PackRef {
+            pack_id: pack.manifest.pack_id.clone(),
+            bao_root: root.to_string(),
+            size: pack.manifest.lcas_len,
+            r2_url: "https://example.invalid/p.lcas?X-Amz-Signature=example".into(),
+            manifest_url: "https://example.invalid/p.ltoc?X-Amz-Signature=example".into(),
+            manifest_size: signed(&pack).len() as u32,
+            outboard_url: "https://example.invalid/p.obao?X-Amz-Signature=example".into(),
+            dictionary_url: None,
+            p2p_peers: Vec::new(),
+        };
+        node.fetcher(&[])
+            .install_whole_pack(&reference, &pack.manifest.toolchain, &trust(), &node.store)
+            .unwrap();
+        assert_eq!(ask(&connection, &query).await.unwrap(), [STATUS_NOT_FOUND]);
         assert_eq!(node.swarm.refresh_shared(&trust()).unwrap(), 0);
     }
 

@@ -17,7 +17,7 @@ use pmev_cas::local_store::{LocalStore, ResolvedFile, StoreError};
 use pmev_cas::packfile::{
     FileKind, PackError, TrustRoot, TrustRootLedger, TrustRootSpec, TrustStore, BASE_NAMESPACES,
 };
-use pmev_cas::r2_fetcher::{FetchError, FetchErrorKind, HttpFetcher};
+use pmev_cas::r2_fetcher::{is_presigned_pack, FetchError, FetchErrorKind, HttpFetcher};
 use pmev_cas::Hash;
 use pmev_contract::edge_v2::*;
 use pmev_contract::kproof_meta::{KPROOF_MAGIC, MAX_KPROOF_BYTES};
@@ -467,25 +467,37 @@ impl LeanEngine {
             .then_some(source)
     }
 
+    /// URLs can be renewed without invalidating verified content. A changed manifest
+    /// byte limit or a switch between public and private inputs still requires a fresh check.
+    fn pack_identity(pack: &PackRef) -> (&str, &str, u64, u32, bool, bool) {
+        (
+            &pack.pack_id,
+            &pack.bao_root,
+            pack.size,
+            pack.manifest_size,
+            pack.dictionary_url.is_some(),
+            is_presigned_pack(pack),
+        )
+    }
+
     /// Computes a canonical cache key for `base_packs` bound to the active trust root
     /// version and toolchain so any trust-root rotation or pack change invalidates immediately.
     fn base_view_key(trust_version: u64, toolchain: &str, base_packs: &[PackRef]) -> Hash {
-        let mut sorted: Vec<(&str, &str, u64)> = base_packs
-            .iter()
-            .map(|p| (p.pack_id.as_str(), p.bao_root.as_str(), p.size))
-            .collect();
+        let mut sorted: Vec<_> = base_packs.iter().map(Self::pack_identity).collect();
         sorted.sort_unstable();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"pmev-base-view-v1\0");
+        hasher.update(b"pmev-base-view-v2\0");
         hasher.update(&trust_version.to_le_bytes());
         hasher.update(&(toolchain.len() as u64).to_le_bytes());
         hasher.update(toolchain.as_bytes());
         hasher.update(&(sorted.len() as u64).to_le_bytes());
-        for (id, root, size) in sorted {
+        for (id, root, size, manifest_size, dictionary, private) in sorted {
             hasher.update(&(id.len() as u64).to_le_bytes());
             hasher.update(id.as_bytes());
             hasher.update(root.as_bytes());
             hasher.update(&size.to_le_bytes());
+            hasher.update(&manifest_size.to_le_bytes());
+            hasher.update(&[dictionary as u8, private as u8]);
         }
         hasher.finalize()
     }
@@ -610,7 +622,7 @@ impl LeanEngine {
                 for module in self.install_whole_pack_with_reclaim(&fetcher, pack, toolchain, &trust)? {
                     files.extend(module.files);
                 }
-                if self.p2p.is_enabled() {
+                if self.p2p.is_enabled() && !is_presigned_pack(pack) {
                     if let Some(latest) = self.trust_store_snapshot() {
                         self.p2p.refresh_shared(latest);
                     }
@@ -754,7 +766,7 @@ impl LeanEngine {
         let mut unique_base_packs: Vec<PackRef> = Vec::with_capacity(plan.base_packs.len());
         for pack in &plan.base_packs {
             if let Some(prev) = base_by_id.get(pack.pack_id.as_str()) {
-                if prev.bao_root != pack.bao_root || prev.size != pack.size {
+                if Self::pack_identity(prev) != Self::pack_identity(pack) {
                     return Err(FetchFailure::Conflict);
                 }
                 continue;
@@ -765,7 +777,7 @@ impl LeanEngine {
         let mut extra_wanted: BTreeMap<&str, (&PackRef, BTreeSet<&str>)> = BTreeMap::new();
         for module in &plan.precompiled_modules {
             if let Some(base) = base_by_id.get(module.pack.pack_id.as_str()) {
-                if base.bao_root != module.pack.bao_root || base.size != module.pack.size {
+                if Self::pack_identity(base) != Self::pack_identity(&module.pack) {
                     return Err(FetchFailure::Conflict);
                 }
                 continue;
@@ -773,7 +785,7 @@ impl LeanEngine {
             let entry = extra_wanted
                 .entry(&module.pack.pack_id)
                 .or_insert_with(|| (&module.pack, BTreeSet::new()));
-            if entry.0.bao_root != module.pack.bao_root || entry.0.size != module.pack.size {
+            if Self::pack_identity(entry.0) != Self::pack_identity(&module.pack) {
                 return Err(FetchFailure::Conflict);
             }
             entry.1.insert(&module.module);
@@ -806,7 +818,7 @@ impl LeanEngine {
             for module in installed {
                 files.extend(module.files);
             }
-            if self.p2p.is_enabled() {
+            if self.p2p.is_enabled() && !is_presigned_pack(pack) {
                 if let Some(latest) = self.trust_store_snapshot() {
                     self.p2p.refresh_shared(latest);
                 }
@@ -2095,6 +2107,10 @@ impl JobEngine for LeanEngine {
     }
 
     fn prewarm_pack(&self, pack: &PackRef, cancel: &Arc<AtomicBool>) -> PrewarmOutcome {
+        // V1 私有依赖只随具体租约下发。没有租约时不缓存或消费短效授权。
+        if is_presigned_pack(pack) {
+            return PrewarmOutcome::Skipped;
+        }
         if cancel.load(Ordering::SeqCst) {
             return PrewarmOutcome::Cancelled;
         }
@@ -2178,7 +2194,15 @@ impl JobEngine for LeanEngine {
         let (base_view, files) = self
             .fetch_overlay(&job.dependency_plan, &spec.toolchain, control)
             .map_err(|failure| {
-                log!("{lease}: dependencies unavailable: {failure}");
+                if let FetchFailure::Fetch(error) = &failure {
+                    if error.is_presigned_access_denied() {
+                        log!("{lease}: dependency grant refused, waiting for a fresh claim");
+                    } else {
+                        log!("{lease}: dependencies unavailable: {:?}", error.kind());
+                    }
+                } else {
+                    log!("{lease}: dependencies unavailable: {failure}");
+                }
                 failure.reason()
             })?;
         if let Some(base) = &base_view {
@@ -2329,13 +2353,23 @@ fn upload(
 }
 
 fn read_output(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::other("output is not a regular file"));
     }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("output is not a regular file"));
+    }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::other("output is too large"));
     }

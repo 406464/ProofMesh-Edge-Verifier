@@ -1,7 +1,7 @@
 //! HTTPS 回源：合并 Range 请求、断点续传，字节先过 bao 或签名校验才交给调用方或落盘。
 //!
-//! 对象存储与 GitHub Release 都只当作不可信的字节源，请求不携带任何凭据。
-//! 重定向由本模块逐跳检查。错误信息只含去掉查询串的地址，因为重定向目标常带临时签名。
+//! 对象存储与 GitHub Release 都只当作不可信的字节源，不附加身份凭据。
+//! R2 预签名 GET 地址只用于原请求，禁止重定向。公开地址逐跳检查，错误只记录源站。
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -118,6 +118,8 @@ pub enum FetchError {
         url: String,
         status: u16,
         retry_after: Option<Duration>,
+        /// 已判定请求本身带 SigV4 签名，不保留其查询参数。
+        presigned: bool,
     },
     #[error("{url}: {reason}")]
     Transport { url: String, reason: String },
@@ -167,6 +169,19 @@ impl From<BaoError> for FetchError {
 }
 
 impl FetchError {
+    /// 只有实际被拒绝的请求携带预签名时，调用方才应尝试更新授权。
+    /// 403 也可能表示对象不存在，调用方须限制更新次数。
+    pub fn is_presigned_access_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 401 | 403,
+                presigned: true,
+                ..
+            }
+        )
+    }
+
     pub fn kind(&self) -> FetchErrorKind {
         use FetchErrorKind as Kind;
         match self {
@@ -258,6 +273,14 @@ pub struct PackSource<'a> {
     pub dictionary: Option<&'a Dictionary>,
 }
 
+/// 任一对象用预签名 GET 时，整个包都必须避开 P2P，包括清单或字典单独受限的情况。
+pub fn is_presigned_pack(pack: &PackRef) -> bool {
+    [&pack.r2_url, &pack.manifest_url, &pack.outboard_url]
+        .into_iter()
+        .chain(&pack.dictionary_url)
+        .any(|url| is_presigned_url(url))
+}
+
 /// 装入 CAS 的一个模块。各文件由 [`Pinned`] 固定，用完之前不要丢弃。
 #[derive(Debug)]
 pub struct InstalledModule {
@@ -292,8 +315,7 @@ pub struct HttpFetcher {
 
 impl HttpFetcher {
     pub fn new(config: FetchConfig) -> Self {
-        // 弃用原因是 ring 没有后量子密钥交换。这里只取公开数据，完整性由签名与 bao 保证，
-        // 换成 aws-lc-rs 会多出一套 C 构建依赖。
+        // 沿用项目的 ring TLS 提供者，包的完整性另由签名与 bao 保证。
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = ureq::tls::TlsConfig::builder()
@@ -304,6 +326,7 @@ impl HttpFetcher {
             .https_only(!config.allow_loopback_http)
             .http_status_as_error(false)
             .max_redirects(0)
+            .max_redirects_will_error(false)
             // Prevent TLS-handshake thrashing when parallelizing 46-pack fetches (default=3).
             .max_idle_connections(32)
             .max_idle_connections_per_host(16)
@@ -349,6 +372,41 @@ impl HttpFetcher {
 
     // ------------------------------------------------------------ 按派单取包
 
+    /// URL 可以随授权更新。缓存仍须符合本次派单的长度限制、签名与完整包身份。
+    fn cached_manifest(
+        pack: &PackRef,
+        expected: &ExpectedPack<'_>,
+        trust: &TrustStore,
+        store: &LocalStore,
+    ) -> Option<VerifiedManifest> {
+        let signed = store.cached_manifest(&expected.bao_root)?;
+        let size = pack.manifest_size as usize;
+        if signed.len() > size || (is_presigned_pack(pack) && signed.len() != size) {
+            return None;
+        }
+        trust.verify_manifest(&signed, expected).ok()
+    }
+
+    fn pack_manifest(
+        &self,
+        pack: &PackRef,
+        expected: &ExpectedPack<'_>,
+        trust: &TrustStore,
+        store: &LocalStore,
+    ) -> Result<VerifiedManifest, FetchError> {
+        let private = is_presigned_pack(pack);
+        if private {
+            store.mark_private_pack(&expected.bao_root)?;
+        }
+        if let Some(manifest) = Self::cached_manifest(pack, expected, trust, store) {
+            return Ok(manifest);
+        }
+        let signed = self.manifest_bytes(&pack.manifest_url, pack.manifest_size, private)?;
+        let manifest = trust.verify_manifest(&signed, expected)?;
+        store.cache_manifest(&expected.bao_root, &signed)?;
+        Ok(manifest)
+    }
+
     /// 按派单取得 `modules` 的整组文件：核对清单，只下载本地缺少的部分，解包入库。
     ///
     /// 本地已齐全时不发任何请求，但仍会对缓存的清单重新验签。
@@ -369,26 +427,14 @@ impl HttpFetcher {
             toolchain,
             modules,
         };
-        // 缓存可能损坏，或因信任根轮转而失效，此时重新下载。
-        let cached = store
-            .cached_manifest(&bao_root)
-            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok());
-        let manifest = match cached {
-            Some(manifest) => manifest,
-            None => {
-                let limit = u64::from(pack.manifest_size).min(MAX_TOC_LEN as u64);
-                let signed = self.document(&pack.manifest_url, limit)?;
-                let manifest = trust.verify_manifest(&signed, &expected)?;
-                store.cache_manifest(&bao_root, &signed)?;
-                manifest
-            }
-        };
+        let manifest = self.pack_manifest(pack, &expected, trust, store)?;
         let entries = find_modules(&manifest, modules)?;
         match resolve(store, &entries) {
             Err(StoreError::MissingFile(_)) => {}
             result => return Ok(result?),
         }
-        let outboard = self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
+        let outboard =
+            self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
         let dictionary = self.load_dictionary(pack, &manifest, store)?;
         let source = PackSource {
             lcas_url: &pack.r2_url,
@@ -399,10 +445,7 @@ impl HttpFetcher {
         self.install_modules(source, store, modules)
     }
 
-    /// Single-pass whole-pack install: verifies `.ltoc` ONCE instead of the 3x
-    /// redundant read + Ed25519 verify + decode/sort cycle previously incurred by
-    /// `whole_pack()` calling `install_pack(&[])`, re-verifying, then calling `install_pack(&all)`.
-    /// 本地只读检查整包清单与全部模块文件是否均已验签并缓存在 `store` 中（不发起任何网络请求）。
+    /// 只在本地检查整包清单和模块文件，遇到私有派单时同步禁止分享旧副本。
     pub fn is_whole_pack_cached(
         pack: &PackRef,
         toolchain: &str,
@@ -412,6 +455,9 @@ impl HttpFetcher {
         let Ok(bao_root) = Hash::from_hex(&pack.bao_root) else {
             return false;
         };
+        if is_presigned_pack(pack) && store.mark_private_pack(&bao_root).is_err() {
+            return false;
+        }
         let expected = ExpectedPack {
             pack_id: &pack.pack_id,
             bao_root,
@@ -419,16 +465,14 @@ impl HttpFetcher {
             toolchain,
             modules: &[],
         };
-        let Some(manifest) = store
-            .cached_manifest(&bao_root)
-            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok())
-        else {
+        let Some(manifest) = Self::cached_manifest(pack, &expected, trust, store) else {
             return false;
         };
         let entries: Vec<&ModuleEntry> = manifest.modules.iter().collect();
         resolve(store, &entries).is_ok()
     }
 
+    /// 整包安装只需一次清单验签和解码。
     pub fn install_whole_pack(
         &self,
         pack: &PackRef,
@@ -445,26 +489,15 @@ impl HttpFetcher {
             toolchain,
             modules: &[],
         };
-        let cached = store
-            .cached_manifest(&bao_root)
-            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok());
-        let manifest = match cached {
-            Some(manifest) => manifest,
-            None => {
-                let limit = u64::from(pack.manifest_size).min(MAX_TOC_LEN as u64);
-                let signed = self.document(&pack.manifest_url, limit)?;
-                let manifest = trust.verify_manifest(&signed, &expected)?;
-                store.cache_manifest(&bao_root, &signed)?;
-                manifest
-            }
-        };
+        let manifest = self.pack_manifest(pack, &expected, trust, store)?;
         let entries: Vec<&ModuleEntry> = manifest.modules.iter().collect();
         match resolve(store, &entries) {
             Err(StoreError::MissingFile(_)) => {}
             result => return Ok(result?),
         }
         let names: Vec<&str> = manifest.modules.iter().map(|m| m.name.as_str()).collect();
-        let outboard = self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
+        let outboard =
+            self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
         let dictionary = self.load_dictionary(pack, &manifest, store)?;
         let source = PackSource {
             lcas_url: &pack.r2_url,
@@ -485,13 +518,16 @@ impl HttpFetcher {
         let Some(expected) = manifest.dictionary else {
             return Ok(None);
         };
-        if let Some(cached) = store.get(&expected.hash) {
-            let bytes = std::fs::read(cached.path()).map_err(StoreError::Io)?;
-            if let Ok(dictionary) = Dictionary::open(manifest, bytes) {
-                return Ok(Some(dictionary));
+        if let Some(cached) = store.get_verified(&expected.hash)? {
+            if cached.len() != u64::from(expected.len) {
+                return Err(PackError::WrongDictionary.into());
             }
-            drop(cached);
-            store.scrub(&expected.hash)?;
+            let mut bytes = Vec::new();
+            cached
+                .open()
+                .and_then(|file| file.take(cached.len() + 1).read_to_end(&mut bytes))
+                .map_err(StoreError::Io)?;
+            return Ok(Some(Dictionary::open(manifest, bytes)?));
         }
         let url = pack
             .dictionary_url
@@ -515,6 +551,32 @@ impl HttpFetcher {
     ) -> Result<VerifiedManifest, FetchError> {
         let signed = self.document(url, MAX_TOC_LEN as u64)?;
         Ok(trust.verify_manifest(&signed, expected)?)
+    }
+
+    /// 私有包的中心读取路径，与边缘安装共用精确的签名清单长度和验签规则。
+    pub fn fetch_manifest_bounded(
+        &self,
+        url: &str,
+        trust: &TrustStore,
+        expected: &ExpectedPack<'_>,
+        manifest_size: u32,
+    ) -> Result<VerifiedManifest, FetchError> {
+        let signed = self.manifest_bytes(url, manifest_size, true)?;
+        Ok(trust.verify_manifest(&signed, expected)?)
+    }
+
+    fn manifest_bytes(
+        &self,
+        url: &str,
+        manifest_size: u32,
+        exact: bool,
+    ) -> Result<Vec<u8>, FetchError> {
+        let limit = u64::from(manifest_size).min(MAX_TOC_LEN as u64);
+        let signed = self.document(url, limit)?;
+        if exact && signed.len() != manifest_size as usize {
+            return Err(PackError::Mismatch("manifest_size").into());
+        }
+        Ok(signed)
     }
 
     /// 下载下一版信任根并轮转。
@@ -622,13 +684,16 @@ impl HttpFetcher {
         store: &LocalStore,
     ) -> Result<Pinned, FetchError> {
         self.check_object_len(outboard.object_len())?;
+        if is_presigned_url(url) {
+            store.mark_private_pack(&outboard.root())?;
+        }
         let mut partial = match store.begin_partial(outboard)? {
             Begin::Cached(pinned) => return Ok(pinned),
             Begin::Partial(partial) => partial,
         };
         if partial.position() < outboard.object_len() {
             let range = partial.position()..outboard.object_len();
-            self.stream(url, outboard, range, &mut |group| {
+            self.stream(url, outboard, range, Some(store), &mut |group| {
                 partial.append(&group).map_err(io::Error::other)
             })?;
         }
@@ -666,13 +731,16 @@ impl HttpFetcher {
         if outboard.root() != manifest.lcas_root || outboard.object_len() != manifest.lcas_len {
             return Err(PackError::Mismatch("outboard").into());
         }
+        if is_presigned_url(lcas_url) && !store.is_private_pack(&outboard.root()) {
+            store.mark_private_pack(&outboard.root())?;
+        }
         let modules = find_modules(manifest, names)?;
         let mut unpacker = Unpacker::new(manifest, dictionary)?;
         // 全程固定已有和新装的文件，避免后装的把先装的淘汰掉。
         let mut pins: HashMap<Hash, Pinned> = HashMap::new();
         let mut missing: Vec<&FileEntry> = Vec::new();
         for file in modules.iter().flat_map(|module| &module.files) {
-            match store.get(&file.hash) {
+            match store.get_verified(&file.hash)? {
                 Some(pinned) => drop(pins.insert(file.hash, pinned)),
                 None => missing.push(file),
             }
@@ -681,7 +749,9 @@ impl HttpFetcher {
         // extraction instead of scanning all files per range.
         missing.sort_unstable_by_key(|file| file.offset);
         let needed: Vec<_> = missing.iter().map(|file| file.stored_range()).collect();
-        self.keep_pack(lcas_url, outboard, &missing, store)?;
+        if !store.is_private_pack(&outboard.root()) {
+            self.keep_pack(lcas_url, outboard, &missing, store)?;
+        }
         let mut cursor = 0usize;
         for range in self.plan(outboard, &needed)? {
             while cursor < missing.len() && missing[cursor].offset < range.start {
@@ -710,7 +780,7 @@ impl HttpFetcher {
             let mut window = VerifiedRange::empty(outboard.root(), range.start);
             let mut file_idx = 0usize;
             let mut extract_err: Option<FetchError> = None;
-            let stream_res = self.stream(lcas_url, outboard, range, &mut |group| {
+            let stream_res = self.stream(lcas_url, outboard, range, Some(store), &mut |group| {
                 window.append(&group).map_err(io::Error::other)?;
                 let avail_end = window.offset() + window.data().len() as u64;
                 while file_idx < slice_files.len() {
@@ -797,7 +867,7 @@ impl HttpFetcher {
         range: Range<u64>,
     ) -> Result<VerifiedRange, FetchError> {
         let mut data = VerifiedRange::empty(outboard.root(), range.start);
-        self.stream(url, outboard, range, &mut |group| {
+        self.stream(url, outboard, range, None, &mut |group| {
             data.append(&group).map_err(io::Error::other)
         })?;
         Ok(data)
@@ -817,11 +887,14 @@ impl HttpFetcher {
         url: &str,
         outboard: &Outboard,
         range: Range<u64>,
+        store: Option<&LocalStore>,
         sink: &mut dyn FnMut(VerifiedGroup<'_>) -> io::Result<()>,
     ) -> Result<(), FetchError> {
         let url = self.parse_url(url)?;
         let mut position = range.start;
-        if let Some(source) = &self.source {
+        let private = is_presigned(&url)
+            || store.is_some_and(|store| store.is_private_pack(&outboard.root()));
+        if let Some(source) = self.source.as_ref().filter(|_| !private) {
             // 进度只按实际交出的组计算，不依赖实现自报。
             let mut forward = |group: VerifiedGroup<'_>| {
                 let next = position + group.data().len() as u64;
@@ -883,16 +956,20 @@ impl HttpFetcher {
         match head.status {
             206 => {
                 let expected = format!("bytes {}-{}/{total}", range.start, range.end - 1);
-                let actual = head.headers.get(header::CONTENT_RANGE);
-                if actual.is_none_or(|value| value.as_bytes() != expected.as_bytes()) {
+                let mut actual = head.headers.get_all(header::CONTENT_RANGE).iter();
+                if actual
+                    .next()
+                    .is_none_or(|value| value.as_bytes() != expected.as_bytes())
+                    || actual.next().is_some()
+                {
                     return Err(bad("content-range does not match the request"));
                 }
                 if head.content_length.is_some_and(|n| n != len) {
                     return Err(bad("content-length does not match the request"));
                 }
             }
-            // 服务器忽略 Range 时会从头发送整个对象，只有从 0 开始的请求能直接用。
-            200 if range.start == 0 => {
+            // 兼容会忽略 Range 的公开源站。R2 预签名 Range 必须精确返回 206。
+            200 if range.start == 0 && !is_presigned(&head.url) => {
                 if head.content_length.is_some_and(|n| n != total) {
                     return Err(bad("content-length does not match the object"));
                 }
@@ -1015,11 +1092,14 @@ impl HttpFetcher {
             headers: response.headers().clone(),
             content_length: response.body().content_length(),
         };
-        let mut open = events.send(Ok(Event::Head(head))).is_ok();
+        let read_body = matches!(head.status, 200 | 206);
+        if events.send(Ok(Event::Head(head))).is_err() || !read_body {
+            return Ok(());
+        }
         // Coalesce multiple 16 KiB TLS reads into each 64 KiB chunk buffer before
         // sending across the channel (~4x fewer allocations & zero-fills on bulk streams).
         let mut body = response.into_body().into_reader().take(limit);
-        while open {
+        loop {
             let mut chunk = vec![0; READ_BUFFER];
             let mut filled = 0usize;
             while filled < READ_BUFFER {
@@ -1040,7 +1120,9 @@ impl HttpFetcher {
                 break;
             }
             chunk.truncate(filled);
-            open = events.send(Ok(Event::Chunk(chunk))).is_ok();
+            if events.send(Ok(Event::Chunk(chunk))).is_err() {
+                break;
+            }
         }
         Ok(())
     }
@@ -1066,9 +1148,12 @@ impl HttpFetcher {
                 let value = format!("bytes={}-{}", range.start, range.end - 1);
                 request = request.header(header::RANGE, value);
             }
-            let response = request
-                .config()
-                .timeout_recv_body(Some(body_timeout))
+            let mut options = request.config().timeout_recv_body(Some(body_timeout));
+            if is_presigned(&url) {
+                // 私有 GET 与直传使用相同的直连策略，不从进程环境继承代理凭据。
+                options = options.proxy(None);
+            }
+            let response = options
                 .build()
                 .call()
                 .map_err(|error| FetchError::Transport {
@@ -1076,13 +1161,32 @@ impl HttpFetcher {
                     reason: describe(&error),
                 })?;
             if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                if !is_identity(response.headers()) {
-                    return Err(FetchError::BadResponse {
+                if response.status().is_success() {
+                    let headers = response.headers();
+                    let bad = |reason| FetchError::BadResponse {
                         url: redacted(&url),
-                        reason: "unexpected content-encoding",
-                    });
+                        reason,
+                    };
+                    if !is_identity(headers) {
+                        return Err(bad("unexpected content-encoding"));
+                    }
+                    if headers.contains_key(header::CONTENT_LENGTH)
+                        && (headers.contains_key(header::TRANSFER_ENCODING)
+                            || headers.get_all(header::CONTENT_LENGTH).iter().count() != 1)
+                    {
+                        return Err(bad("ambiguous response length"));
+                    }
+                    if response.status().as_u16() == 200
+                        && headers.contains_key(header::CONTENT_RANGE)
+                    {
+                        return Err(bad("unexpected content-range"));
+                    }
                 }
                 return Ok((url, response));
+            }
+            // 签名绑定原始对象和主机。即使是同源跳转也不能据此换对象或续期。
+            if is_presigned(&url) {
+                return Err(FetchError::BadUrl("redirect from a presigned url"));
             }
             let target = response
                 .headers()
@@ -1105,7 +1209,14 @@ impl HttpFetcher {
     }
 
     fn parse_url(&self, url: &str) -> Result<Url, FetchError> {
-        self.check_url(Url::parse(url).map_err(|_| FetchError::BadUrl("not an absolute url"))?)
+        if url.contains('\\') || url.chars().any(char::is_control) {
+            return Err(FetchError::BadUrl("invalid url characters"));
+        }
+        let parsed = Url::parse(url).map_err(|_| FetchError::BadUrl("not an absolute url"))?;
+        if is_presigned(&parsed) && parsed.as_str() != url {
+            return Err(FetchError::BadUrl("non-canonical presigned url"));
+        }
+        self.check_url(parsed)
     }
 
     fn check_url(&self, mut url: Url) -> Result<Url, FetchError> {
@@ -1123,7 +1234,12 @@ impl HttpFetcher {
             "http" if loopback && self.config.allow_loopback_http => {}
             _ => return Err(FetchError::BadUrl("only https is allowed")),
         }
-        url.set_fragment(None);
+        if url.fragment().is_some() {
+            if is_presigned(&url) {
+                return Err(FetchError::BadUrl("fragment in presigned url"));
+            }
+            url.set_fragment(None);
+        }
         Ok(url)
     }
 
@@ -1178,6 +1294,7 @@ impl Head {
             url: redacted(&self.url),
             status: self.status,
             retry_after,
+            presigned: is_presigned(&self.url),
         }
     }
 
@@ -1297,10 +1414,24 @@ fn is_identity(headers: &HeaderMap) -> bool {
         .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
+fn is_presigned(url: &Url) -> bool {
+    has_signature(url.query())
+}
+
+fn is_presigned_url(url: &str) -> bool {
+    has_signature(url.split_once('?').map(|(_, query)| query))
+}
+
+fn has_signature(query: Option<&str>) -> bool {
+    // 只读解析用于策略判断，不能重排、解码后重写或追加签名查询参数。
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(name, _)| name.eq_ignore_ascii_case("X-Amz-Signature"))
+    })
+}
+
 fn redacted(url: &Url) -> String {
-    let mut url = url.clone();
-    url.set_query(None);
-    url.into()
+    url.origin().ascii_serialization()
 }
 
 /// ureq 的错误文本可能带完整地址，这里只保留类别。
@@ -1323,6 +1454,8 @@ fn transport(url: &Url, error: &io::Error) -> FetchError {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 pub(crate) mod tests {
+    mod presigned;
+
     use super::*;
     use crate::bao_verify::GROUP_LEN;
     use crate::packfile::testing::{key, Fixture};
