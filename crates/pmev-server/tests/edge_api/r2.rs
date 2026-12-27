@@ -757,6 +757,29 @@ async fn authenticated_lease_checks_precede_object_access() {
 }
 
 #[tokio::test]
+async fn legacy_presigned_sidecars_never_appear_in_heartbeat_prewarm() {
+    let rig = rig_with(EdgeHooks::default(), |edge| {
+        let env = edge.environments.get_mut(ENVIRONMENT).unwrap();
+        let mut extra = env.base_packs[0].clone();
+        extra.pack_id = "static-grant".into();
+        extra.bao_root = "7".repeat(64);
+        extra.dictionary_url =
+            Some("https://packs.example.org/dict?X-Amz-Signature=fixture".into());
+        env.base_packs.push(extra);
+    })
+    .await;
+    let node = rig.stranger(243, "draft_verifier");
+    let (code, body) = node.heartbeat(true).await;
+    assert_eq!(code, 200);
+    let reply = HeartbeatResponse::decode(&body).unwrap();
+    assert_eq!(reply.prewarm_packs.len(), 1);
+    assert_eq!(
+        reply.prewarm_packs[0].r2_url,
+        "https://packs.example.org/base.pack"
+    );
+}
+
+#[tokio::test]
 async fn without_r2_claims_keep_the_legacy_transport() {
     let rig = rig().await;
     let node = rig.node(1).await;

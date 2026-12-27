@@ -862,7 +862,11 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let mut prewarm: Vec<PackRef> = Vec::new();
     for pack in config.environments.values().flat_map(|e| &e.base_packs) {
         // Presence on the network is not permission to fetch a private pack.
-        if config.r2.as_ref().is_some_and(|r2| r2.is_private(pack)) {
+        // Older environment files may already carry a signed artifact URL,
+        // even when this server is not set up to issue its own grants.
+        if pmev_cas::r2_fetcher::is_presigned_pack(pack)
+            || config.r2.as_ref().is_some_and(|r2| r2.is_private(pack))
+        {
             continue;
         }
         if prewarm.len() < MAX_PREWARM_PACKS && !prewarm.iter().any(|p| p.pack_id == pack.pack_id) {
