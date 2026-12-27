@@ -469,10 +469,23 @@ fn logical_cores() -> u16 {
     std::thread::available_parallelism().map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX))
 }
 
+const MAX_AUTO_LEAN_THREADS: u16 = 8;
+
+fn lean_threads_for(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
+    let cores = cores.max(1);
+    let slots = slots.max(1);
+    let share = (cores / 2 / slots).clamp(1, MAX_AUTO_LEAN_THREADS);
+    configured.unwrap_or(share).clamp(1, cores)
+}
+
 fn lean_threads(config: &Config) -> u16 {
-    let cores = logical_cores();
-    let share = (cores / 2 / config.slots).max(1);
-    config.lean_threads.unwrap_or(share).min(cores)
+    let threads = lean_threads_for(config.lean_threads, logical_cores(), config.slots);
+    if config.lean_threads.is_some() && threads > MAX_AUTO_LEAN_THREADS {
+        log!(
+            "warning: explicit lean_threads={threads} exceeds recommended cap ({MAX_AUTO_LEAN_THREADS}); high Lean thread counts can hit sandbox/container pids limits"
+        );
+    }
+    threads
 }
 
 fn profile(config: &Config) -> Result<NodeProfile, String> {
@@ -730,5 +743,17 @@ mod tests {
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    #[test]
+    fn lean_threads_auto_caps_at_safe_default_while_honoring_explicit_override() {
+        assert_eq!(lean_threads_for(None, 48, 1), MAX_AUTO_LEAN_THREADS);
+        assert_eq!(lean_threads_for(None, 48, 2), MAX_AUTO_LEAN_THREADS);
+        assert_eq!(lean_threads_for(None, 12, 1), 6);
+        assert_eq!(lean_threads_for(None, 4, 2), 1);
+        assert_eq!(lean_threads_for(None, 1, 1), 1);
+        assert_eq!(lean_threads_for(Some(16), 48, 1), 16);
+        assert_eq!(lean_threads_for(Some(64), 48, 1), 48);
+        assert_eq!(lean_threads_for(Some(1), 48, 1), 1);
     }
 }

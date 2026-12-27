@@ -216,6 +216,7 @@ pub struct JobCandidate {
     pub est_peak_ram_mb: u32,
     pub priority: u8,
     pub created_at_ms: u64,
+    queue_at_ms: i64,
     job_id: i64,
     attempts: u32,
     last_epoch: i64,
@@ -289,7 +290,7 @@ pub struct JobEscalation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitingCursor {
     priority: u8,
-    created_at_ms: i64,
+    queue_at_ms: i64,
     job_id: i64,
 }
 
@@ -895,18 +896,68 @@ pub(crate) fn release_lease(
     Ok(())
 }
 
+/// Where a requeued job sits within its priority band.
+#[derive(Clone, Copy)]
+enum RequeueOrder {
+    /// Keep the job's existing queue position.
+    Preserve,
+    /// Move behind jobs that arrived before `now` without mutating `created_at_ms`.
+    BackOfBand,
+}
+
 /// Put the job back into the queue. The lease is released already.
-fn requeue(conn: &Connection, held: &Held, charge: Charge, now: i64) -> Result<u32> {
+fn requeue(
+    conn: &Connection,
+    held: &Held,
+    charge: Charge,
+    order: RequeueOrder,
+    now: i64,
+) -> Result<u32> {
     let attempts = match charge {
         Charge::Keep => held.attempts,
         Charge::GiveBack => held.attempts.saturating_sub(u32::from(held.charged)),
     };
-    conn.prepare_cached(
-        "UPDATE jobs SET state = 'queued', authoritative_attempts = ?2, updated_at_ms = ?3
-         WHERE job_id = ?1",
-    )?
-    .execute(params![held.job_id, attempts, now])?;
+    match order {
+        RequeueOrder::Preserve => {
+            conn.prepare_cached(
+                "UPDATE jobs SET state = 'queued', authoritative_attempts = ?2, updated_at_ms = ?3
+                 WHERE job_id = ?1",
+            )?
+            .execute(params![held.job_id, attempts, now])?;
+        }
+        RequeueOrder::BackOfBand => {
+            conn.prepare_cached(
+                "UPDATE jobs SET state = 'queued', authoritative_attempts = ?2, updated_at_ms = ?3,
+                        queue_at_ms = MAX(queue_at_ms, ?3)
+                 WHERE job_id = ?1",
+            )?
+            .execute(params![held.job_id, attempts, now])?;
+        }
+    }
     Ok(held.max_attempts.saturating_sub(attempts))
+}
+
+fn prior_trusted_timeouts(conn: &Connection, job_id: i64) -> Result<u32> {
+    let count: i64 = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM job_leases
+             WHERE job_id = ?1 AND trusted = 1 AND lease_state = 'faulted'
+               AND reported_failure_class = 'timeout'",
+        )?
+        .query_row([job_id], |r| r.get(0))?;
+    Ok(small(count))
+}
+
+fn prior_untrusted_timeout_members(conn: &Connection, job_id: i64, member_id: &str) -> Result<u32> {
+    let count: i64 = conn
+        .prepare_cached(
+            "SELECT COUNT(DISTINCT lower(member_id)) FROM job_leases
+             WHERE job_id = ?1 AND trusted = 0 AND lease_state = 'faulted'
+               AND reported_failure_class = 'timeout'
+               AND member_id <> ?2 COLLATE NOCASE",
+        )?
+        .query_row(params![job_id, member_id], |r| r.get(0))?;
+    Ok(small(count))
 }
 
 pub(crate) fn settle(
@@ -1195,9 +1246,9 @@ pub(crate) fn insert_job(
             submitter_member_id, allow_sorry, canary_kind, required_closure_id, minhash_a1,
             minhash_a2, minhash_a3, priority, min_memory_tier, est_peak_ram_mb, timeout_secs,
             verification_mode, escalation_allowed, run_budget_ms, max_attempts, created_at_ms,
-            updated_at_ms, preferred_tier)
+            queue_at_ms, updated_at_ms, preferred_tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?32, ?25)",
+            ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?32, ?32, ?25)",
     )?
     .execute(params![
         job.lane_id,
@@ -1528,7 +1579,7 @@ impl Store {
                 append_waiting(
                     conn,
                     WAITING_SAME_TIME,
-                    params![lane_id, now, limit, c.priority, c.created_at_ms, c.job_id],
+                    params![lane_id, now, limit, c.priority, c.queue_at_ms, c.job_id],
                     &mut out,
                 )?;
                 if out.len() < limit as usize {
@@ -1540,7 +1591,7 @@ impl Store {
                             now,
                             limit - out.len() as u32,
                             c.priority,
-                            c.created_at_ms
+                            c.queue_at_ms
                         ],
                         &mut out,
                     )?;
@@ -1721,7 +1772,7 @@ fn candidate_sql(named: bool) -> String {
     format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
-                j.authoritative_attempts, j.last_epoch
+                j.authoritative_attempts, j.last_epoch, j.queue_at_ms
          FROM jobs j {index}
          WHERE {scope} AND j.state = 'queued' AND j.lane_id = :lane
            AND j.capability = :capability AND j.min_memory_tier = :tier
@@ -1735,12 +1786,12 @@ fn candidate_sql(named: bool) -> String {
                 (l.worker_id = :worker AND l.retry_at_ms > :now)
                 OR (l.member_id = :member COLLATE NOCASE AND (
                     l.member_retry_at_ms > :now OR l.reported_outcome = 'failed' OR (l.member_excluded AND NOT :trusted)))))
-         ORDER BY j.priority DESC, j.created_at_ms, j.job_id LIMIT :limit"
+         ORDER BY j.priority DESC, j.queue_at_ms, j.job_id LIMIT :limit"
     )
 }
 
-const WAITING_SAME_TIME: &str = "priority = ?4 AND created_at_ms = ?5 AND job_id > ?6";
-const WAITING_LATER: &str = "priority = ?4 AND created_at_ms > ?5";
+const WAITING_SAME_TIME: &str = "priority = ?4 AND queue_at_ms = ?5 AND job_id > ?6";
+const WAITING_LATER: &str = "priority = ?4 AND queue_at_ms > ?5";
 const WAITING_LOWER: &str = "priority < ?4";
 
 fn waiting_sql(range: &str) -> String {
@@ -1749,12 +1800,12 @@ fn waiting_sql(range: &str) -> String {
                 required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
                 min_memory_tier, infra_oom_escalations, escalation_allowed,
                 trusted_only OR center_only OR authoritative_attempts >= max_attempts,
-                submitter_member_id, first_started_at_ms, preferred_tier
+                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms
          FROM jobs INDEXED BY idx_jobs_waiting
          WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
            AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
            AND isolated = 0 AND hold_until_ms <= ?2 AND {range}
-         ORDER BY priority DESC, created_at_ms, job_id LIMIT ?3"
+         ORDER BY priority DESC, queue_at_ms, job_id LIMIT ?3"
     )
 }
 
@@ -1771,7 +1822,7 @@ fn append_waiting(
         let job_id: i64 = r.get(0)?;
         let cursor = WaitingCursor {
             priority: r.get(1)?,
-            created_at_ms: r.get(2)?,
+            queue_at_ms: r.get(19)?,
             job_id,
         };
         out.push(WaitingJob {
@@ -1783,7 +1834,7 @@ fn append_waiting(
             minhash: [hash(7)?, hash(8)?, hash(9)?],
             est_peak_ram_mb: small(r.get(10)?),
             priority: cursor.priority,
-            created_at_ms: uint(cursor.created_at_ms),
+            created_at_ms: uint(r.get(2)?),
             deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
             min_tier: tier(r.get(12)?)?,
             preferred_tier: tier(r.get(18)?)?,
@@ -1880,6 +1931,7 @@ fn find_candidates(
                     est_peak_ram_mb: small(r.get(5)?),
                     priority: r.get(6)?,
                     created_at_ms: uint(r.get(7)?),
+                    queue_at_ms: r.get(11)?,
                     job_id: r.get(8)?,
                     attempts: small(r.get(9)?),
                     last_epoch: r.get(10)?,
@@ -1887,7 +1939,7 @@ fn find_candidates(
             }
         }
     }
-    found.sort_by_key(|c| (std::cmp::Reverse(c.priority), c.created_at_ms, c.job_id));
+    found.sort_by_key(|c| (std::cmp::Reverse(c.priority), c.queue_at_ms, c.job_id));
     found.truncate(limit as usize);
     Ok(found)
 }
@@ -2156,7 +2208,7 @@ impl Store {
                 // No other worker may take it.
                 return end_canary(conn, held.job_id, now);
             }
-            requeue(conn, &held, Charge::Keep, now).map(drop)
+            requeue(conn, &held, Charge::Keep, RequeueOrder::Preserve, now).map(drop)
         })
     }
 }
@@ -2278,7 +2330,7 @@ impl Store {
             if isolated && held.canary {
                 end_canary(conn, held.job_id, now)?;
             } else {
-                requeue(conn, &held, Charge::Keep, now)?;
+                requeue(conn, &held, Charge::Keep, RequeueOrder::Preserve, now)?;
             }
             conn.prepare_cached(
                 "UPDATE jobs SET transient_failures = ?2, hold_until_ms = ?3, isolated = ?4
@@ -2486,7 +2538,7 @@ fn apply_report(
                 &reported,
                 now,
             )?;
-            requeue(conn, held, Charge::GiveBack, now)?;
+            requeue(conn, held, Charge::GiveBack, RequeueOrder::Preserve, now)?;
             Ok(SubmitOutcome::AwaitingConfirmation)
         }
         WorkerReport::OomExceededTier {
@@ -2557,7 +2609,7 @@ fn apply_report(
                 preferred_tier.as_u8(),
                 escalated
             ])?;
-            requeue(conn, held, Charge::GiveBack, now)?;
+            requeue(conn, held, Charge::GiveBack, RequeueOrder::Preserve, now)?;
             Ok(outcome)
         }
         WorkerReport::InfraFault {
@@ -2570,8 +2622,38 @@ fn apply_report(
                 detail: detail.as_deref(),
             };
             let charge = held.blame(conn)?;
-            if held.is_final(now) {
+            let mut escalate_to_trusted = false;
+            let timeout_final = if *failure_class == FailureClass::Timeout && !held.canary {
+                if held.trusted {
+                    let limit = ctx.max_trusted_timeout_attempts.min(held.max_attempts);
+                    prior_trusted_timeouts(conn, held.job_id)?.saturating_add(1) >= limit
+                } else {
+                    let limit = ctx.max_untrusted_timeout_attempts.min(held.max_attempts);
+                    let distinct =
+                        prior_untrusted_timeout_members(conn, held.job_id, &held.member_id)?
+                            .saturating_add(1);
+                    if distinct >= limit {
+                        if held.is_formal() {
+                            // Decision D33: untrusted workers never finalize a formal job;
+                            // route directly to a trusted center confirmation run instead.
+                            escalate_to_trusted = true;
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if held.is_final(now) || timeout_final {
                 return conclude(conn, ctx, held, &reported, now);
+            }
+            if escalate_to_trusted {
+                conn.prepare_cached("UPDATE jobs SET trusted_only = 1 WHERE job_id = ?1")?
+                    .execute([held.job_id])?;
             }
             release_lease(
                 conn,
@@ -2581,7 +2663,12 @@ fn apply_report(
                 &reported,
                 now,
             )?;
-            let remaining_attempts = requeue(conn, held, charge, now)?;
+            let order = if *failure_class == FailureClass::Timeout {
+                RequeueOrder::BackOfBand
+            } else {
+                RequeueOrder::Preserve
+            };
+            let remaining_attempts = requeue(conn, held, charge, order, now)?;
             Ok(SubmitOutcome::Requeued { remaining_attempts })
         }
         WorkerReport::DraftPassed { detail } => {
@@ -2859,7 +2946,7 @@ impl Store {
                 conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
                     .execute([held.job_id])?;
             }
-            requeue(conn, &held, Charge::GiveBack, now).map(drop)
+            requeue(conn, &held, Charge::GiveBack, RequeueOrder::Preserve, now).map(drop)
         })
     }
 
@@ -3064,7 +3151,12 @@ fn expire(conn: &Connection, ctx: &mut WriterCtx, held: Held, now: i64) -> Resul
         )?;
         return Ok(Expired::Exhausted);
     }
-    requeue(conn, &held, charge, now)?;
+    let order = if started {
+        RequeueOrder::BackOfBand
+    } else {
+        RequeueOrder::Preserve
+    };
+    requeue(conn, &held, charge, order, now)?;
     Ok(Expired::Requeued)
 }
 
@@ -3189,7 +3281,7 @@ pub(crate) fn take_back(conn: &Connection, job_id: i64, now: i64) -> Result<()> 
         &none,
         now,
     )?;
-    requeue(conn, &held, Charge::GiveBack, now).map(drop)
+    requeue(conn, &held, Charge::GiveBack, RequeueOrder::Preserve, now).map(drop)
 }
 
 /// Take all running leases away from a worker. The jobs lose no attempt, so a
@@ -3217,7 +3309,7 @@ pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64)
         if held.canary {
             end_canary(conn, held.job_id, now)?;
         } else {
-            requeue(conn, &held, Charge::GiveBack, now)?;
+            requeue(conn, &held, Charge::GiveBack, RequeueOrder::Preserve, now)?;
         }
         revoked += 1;
     }
@@ -3318,10 +3410,19 @@ mod tests {
         out
     }
 
-    #[test]
-    fn dispatch_reads_one_ordered_index_range() {
+    fn migrated_memory() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn.execute_batch(include_str!("002_pending_verifications.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("003_timeout_fairness.sql"))
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn dispatch_reads_one_ordered_index_range() {
+        let conn = migrated_memory();
         let any = plan(&conn, &candidate_sql(false));
         let range = "idx_jobs_dispatch (lane_id=? AND capability=? AND min_memory_tier=?)";
         assert!(any.contains(range), "{any}");
@@ -3334,14 +3435,13 @@ mod tests {
 
     #[test]
     fn waiting_jobs_are_read_in_index_order() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        let conn = migrated_memory();
         for (range, seek) in [
             (
                 WAITING_SAME_TIME,
-                "priority=? AND created_at_ms=? AND rowid>?",
+                "priority=? AND queue_at_ms=? AND rowid>?",
             ),
-            (WAITING_LATER, "priority=? AND created_at_ms>?"),
+            (WAITING_LATER, "priority=? AND queue_at_ms>?"),
             (WAITING_LOWER, "priority<?"),
         ] {
             let query = plan(&conn, &waiting_sql(range));
@@ -3374,9 +3474,8 @@ mod tests {
     /// unless the connection turns that off.
     #[test]
     fn new_parameters_do_not_recompile_the_dispatch_query() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = migrated_memory();
         crate::db::configure(&conn).unwrap();
-        conn.execute_batch(include_str!("schema.sql")).unwrap();
         let sql = candidate_sql(false);
         let mut stmt = conn.prepare(&sql).unwrap();
         for round in 0..3 {
