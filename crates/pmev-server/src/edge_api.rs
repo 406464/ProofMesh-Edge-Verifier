@@ -1458,6 +1458,20 @@ impl Edge {
 
 // --------------------------------------------------------------- heartbeat
 
+/// Extract the worker version from `User-Agent: pmev-worker/<version>` on steady-state
+/// heartbeats (`profile: None`) so servers upgrading online learn already-connected
+/// workers' versions on the very next heartbeat without waiting for a worker restart.
+fn user_agent_client_version(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::USER_AGENT)?.to_str().ok()?.trim();
+    let rest = raw.strip_prefix("pmev-worker/")?;
+    let token = rest.split_whitespace().next()?;
+    let valid = (1..=64).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b));
+    valid.then(|| token.to_owned())
+}
+
 fn heartbeat_answer(
     drain: bool,
     need_profile: bool,
@@ -1518,31 +1532,42 @@ async fn heartbeat(
         let outdated = reported_trust_root.is_none_or(|version| version < min_ver);
         edge.metrics.trust_root_status(&worker_id, outdated);
     }
+    let ua_client_version = user_agent_client_version(&headers);
     let (state, advice) = blocking(&edge.writes, move || {
         let result = match request.profile.clone() {
-            Some(profile) => store.register_worker(
-                WorkerProfile {
-                    worker_id,
-                    member_id,
-                    display_name: profile.display_name,
-                    memory_tier: profile.memory_tier,
-                    total_ram_mb: profile.total_ram_mb,
-                    sandbox_cap_ram_mb: profile.sandbox_cap_ram_mb,
-                    zram_cap_mb: profile.zram_cap_mb,
-                    cpu_logical_cores: profile.cpu_logical_cores,
-                    nat_type: request.p2p.nat_type,
-                    uplink_kbps: request.p2p.uplink_kbps,
-                    isp_region_tag: profile.isp_region_tag,
-                    iroh_node_id: request.p2p.iroh_node_id.clone(),
-                },
-                now_ms(),
-            ),
+            Some(profile) => {
+                let version = profile.client_version;
+                store.register_worker_with_version(
+                    WorkerProfile {
+                        worker_id,
+                        member_id,
+                        display_name: profile.display_name,
+                        memory_tier: profile.memory_tier,
+                        total_ram_mb: profile.total_ram_mb,
+                        sandbox_cap_ram_mb: profile.sandbox_cap_ram_mb,
+                        zram_cap_mb: profile.zram_cap_mb,
+                        cpu_logical_cores: profile.cpu_logical_cores,
+                        nat_type: request.p2p.nat_type,
+                        uplink_kbps: request.p2p.uplink_kbps,
+                        isp_region_tag: profile.isp_region_tag,
+                        iroh_node_id: request.p2p.iroh_node_id.clone(),
+                    },
+                    Some(&version),
+                    now_ms(),
+                )
+            }
             None => {
                 // Edge heartbeats arrive every 15 s while `ONLINE_WINDOW_MS` is 120 s;
                 // throttling `last_seen_at_ms` DB writes to 30 s cuts heartbeat writer ops
-                // in half while still reading live `TrustState::Quarantined` every call.
+                // in half while still reading live `TrustState::Quarantined` and detecting
+                // self-upgrade `User-Agent: pmev-worker/<version>` changes immediately.
                 const WORKER_TOUCH_THROTTLE_MS: u64 = 30_000;
-                store.touch_worker_throttled(&worker_id, now_ms(), WORKER_TOUCH_THROTTLE_MS)
+                store.touch_worker_with_version(
+                    &worker_id,
+                    ua_client_version.as_deref(),
+                    now_ms(),
+                    WORKER_TOUCH_THROTTLE_MS,
+                )
             }
         };
         match result {

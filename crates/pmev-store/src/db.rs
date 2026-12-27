@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("004_timeout_fairness_v2.sql"),
     include_str!("005_anti_forged_cert_flood.sql"),
     include_str!("006_index_pruning.sql"),
+    include_str!("007_worker_client_version.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WRITE_QUEUE: usize = 8_192;

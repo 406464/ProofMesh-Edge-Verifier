@@ -539,6 +539,22 @@ async fn stats_describe_queue_and_workers() {
     );
     assert_eq!(stats["workers"][0]["worker_id"], "edge-1");
     assert_eq!(stats["workers"][0]["status"], "PROBING");
+    assert!(stats["workers"][0].get("worker_version").is_none());
+    // Recording a client_version updates `/v1/stats` immediately, even within the
+    // 30 s heartbeat touch throttle window (e.g. right after self-upgrade).
+    let now = now_ms();
+    running
+        .store()
+        .touch_worker_with_version("edge-1", Some("0.1.0"), now, 30_000)
+        .unwrap();
+    let stats = read_stats(&host).await;
+    assert_eq!(stats["workers"][0]["worker_version"], "pmev-0.1.0");
+    running
+        .store()
+        .touch_worker_with_version("edge-1", Some("0.2.0"), now + 1_000, 30_000)
+        .unwrap();
+    let stats = read_stats(&host).await;
+    assert_eq!(stats["workers"][0]["worker_version"], "pmev-0.2.0");
     // A new node is not trusted, so it adds no capacity yet.
     assert_eq!(stats["online_workers"], 0);
 
