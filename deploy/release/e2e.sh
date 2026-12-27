@@ -80,16 +80,40 @@ PMEV_RELEASE_E2E=$work cargo test -q --locked -p pmev-worker --bins -- \
 if [[ $(uname -s) == Linux ]]; then
   # 填好的安装脚本在临时 HOME 里运行；假 curl 从本地文件取内容。
   template=$work/template.sh
-  tr -d '\r' <deploy/scripts/install_home_worker.sh >"$template"
+  tr -d '\r' <deploy/scripts/install_home_worker.sh |
+    sed 's/^readonly MIN_GLIBC_X86_64=""$/readonly MIN_GLIBC_X86_64="2.39"/' >"$template"
   rel installer --embedded "$work/root1.json" --feed "$work/feed.json" --template "$template" \
     --out "$work/install.sh"
   mkdir -p "$work/home" "$work/stub"
-  # shellcheck disable=SC2016
-  printf '#!/bin/bash\nwhile (($#)); do [[ $1 == --output ]] && out=$2; url=$1; shift; done\ncat -- "%s/${url##*/}" >"$out"\n' \
-    "$work" >"$work/stub/curl"
+  cat >"$work/stub/curl" <<'SH'
+#!/bin/bash
+set -eu
+touch "$HOME/download"
+[[ $HTTPS_PROXY == http://127.0.0.1:7890 && $https_proxy == "$HTTPS_PROXY" ]] || exit 64
+while (($#)); do
+  [[ $1 == --output ]] && out=$2
+  url=$1
+  shift
+done
+cat -- "$HOME/../${url##*/}" >"$out"
+SH
   chmod +x "$work/stub/curl"
-  env -i HOME="$work/home" PATH="$work/stub:/usr/bin:/bin" \
-    bash "$work/install.sh" --skip-capability-check --no-service
+  install_test() {
+    env -i HOME="$work/home" PATH="$work/stub:/usr/bin:/bin" \
+      bash "$work/install.sh" --proxy http://127.0.0.1:7890 --no-service "$@"
+  }
+  if [[ $(uname -m) == x86_64 ]]; then
+    printf '#!/bin/sh\necho "glibc 2.35"\n' >"$work/stub/getconf"
+    chmod +x "$work/stub/getconf"
+    if install_test >"$work/check.log" 2>&1; then die "应在下载前拒绝旧 glibc"; fi
+    grep -q 'glibc 2.39.*2.35' "$work/check.log"
+    [[ ! -e $work/home/download ]] || die "不兼容时已经开始下载"
+    printf '#!/bin/sh\necho "glibc 2.39"\n' >"$work/stub/getconf"
+  fi
+  install_test --skip-capability-check >"$work/install.log" 2>&1 || { cat "$work/install.log" >&2; exit 1; }
+  cat "$work/install.log"
+  [[ -e $work/home/download && ! -d $work/home/.config/systemd ]]
+  if grep -q 'glibc 2.39' "$work/install.log"; then die "误判了兼容的 glibc"; fi
   bin=$work/home/.local/share/pmev-worker/bin
   hash=$(sha256sum <"$bin/pmev-worker" | cut -d" " -f1)
   cmp -- "$work/$target" "$bin/pmev-worker"

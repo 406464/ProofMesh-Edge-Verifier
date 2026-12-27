@@ -74,6 +74,21 @@ rel merge --in root.a --in root.b --out root1.json
        --template deploy/scripts/install_home_worker.sh --out install_home_worker.sh
    ```
 
+   **Linux x86-64 试点**。先用 `readelf --version-info` 分别查验 worker 与导出器。0.4.0 对应的两个制品中最高的 glibc 符号版本是 2.39。为这一组使用带版本检查的模板，替换上面的生成步骤。
+
+   ```sh
+   sed 's/^readonly MIN_GLIBC_X86_64=""$/readonly MIN_GLIBC_X86_64="2.39"/' \
+       deploy/scripts/install_home_worker.sh >pilot-template.sh
+   grep -Fx 'readonly MIN_GLIBC_X86_64="2.39"' pilot-template.sh || exit 1
+   rel installer --embedded root1.json --feed feed.new.json \
+       --template pilot-template.sh --out install_home_worker.sh
+   bash -n install_home_worker.sh
+   ```
+
+   试点保持 0.3.0 的 `--proxy http://127.0.0.1:7890` 用法。安装过程使用该代理，安装用户服务时另写 `~/.config/systemd/user/pmev-worker.service.d/proxy.conf`。服务默认对回环地址和 `proofmesh.goldbach.tech` 直连。重装时省略参数会保留已有代理，`--no-service` 不写服务配置。不要通过参数传入代理口令。通用模板、其他架构和手工指定的制品不继承本次试点的 glibc 要求。
+
+   只发布自愿升级版时，将制品、安装脚本、配置样例、签名清单和校验和上传至独立的 GitHub 预发布版本，保持现有自动更新源和 Latest 不变。发布后逐个下载核对校验和，再次验证清单签名并检查原自动更新源的摘要。
+
    脚本没有签名，用户对它的信任来自下载它的 HTTPS 站点。
 
 ## 随附的 kproof-export

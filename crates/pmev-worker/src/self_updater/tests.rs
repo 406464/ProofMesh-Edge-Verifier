@@ -1638,6 +1638,44 @@ mod install_script {
     }
 
     #[test]
+    fn pilot_proxy_is_private_persists_across_upgrades_and_purges() {
+        if is_root() {
+            return;
+        }
+        let home = Home::new();
+        let (file, hash) = home.candidate("0.4.0");
+        let args = ["--file", &file, "--sha256", &hash];
+        let with_proxy = |proxy: &str| home.run(&[&args[..], &["--proxy", proxy]].concat());
+        let dropin = home.path(".config/systemd/user/pmev-worker.service.d/proxy.conf");
+        for invalid in [
+            "http://localhost:8000\nEnvironment=EXTRA=1",
+            "http://a\\",
+            "",
+        ] {
+            assert!(!with_proxy(invalid).status.success());
+            assert!(!dropin.exists() && !home.program().exists());
+        }
+        let proxy = "http://127.0.0.1:7890";
+        let output = with_proxy(proxy);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(proxy));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(proxy));
+        let settings = fs::read_to_string(&dropin).unwrap();
+        assert!(settings.contains(&format!("Environment=HTTPS_PROXY={proxy}\n")));
+        assert!(settings.contains(&format!("Environment=HTTP_PROXY={proxy}\n")));
+        assert!(settings.contains("NO_PROXY=127.0.0.1,localhost,proofmesh.goldbach.tech"));
+        assert_eq!(
+            fs::metadata(&dropin).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(home.run(&args).status.success());
+        assert_eq!(fs::read_to_string(&dropin).unwrap(), settings);
+        assert!(home.run(&["--uninstall"]).status.success() && dropin.exists());
+        assert!(home.run(&["--uninstall", "--purge"]).status.success());
+        assert!(!dropin.exists());
+    }
+
+    #[test]
     fn components_are_installed_where_the_worker_looks() {
         if is_root() {
             return;
