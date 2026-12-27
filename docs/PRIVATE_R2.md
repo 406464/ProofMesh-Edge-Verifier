@@ -111,3 +111,21 @@ python -B -m unittest discover -s deploy/scripts -p 'test_edge_health.py'
 ```
 
 测试用真实 worker 和 server 进程、已签名 Lean 依赖、两道不同正式题以及仓内 Host 验签裁判。核对第一次下载、第二次命中缓存、两次独立上传与复核。跨机网络、真实 R2 的权限和生命周期、生产回调和线上切流仍需独立验收。
+
+### 在 Mathlib 依赖闭包上复验
+
+在上述环境中另备匹配 Lean 4.36.0 的完整 Mathlib 构建目录。`MATHLIB_DIR` 指向该仓库根目录。下面的 Bash 示例只预热 `p11` 直接导入的模块，打包范围仍由它们的传递依赖决定。为每次执行预留约 12 GiB 可用内存，两个测试串行运行。
+
+```bash
+case_file=crates/pmev-arbiter/src/final_review/tests/mathlib_cases/p11.lean
+export PMEV_MATHLIB_PATH=$(printf '%s\n' "$MATHLIB_DIR"/.lake/build/lib/lean \
+    "$MATHLIB_DIR"/.lake/packages/*/.lake/build/lib/lean | paste -sd: -)
+export PMEV_PRELOAD=$(tr -d '\r' < "$case_file" | sed -n 's/^import //p' | sort -u | paste -sd, -)
+export LEAN_NUM_THREADS=2
+cargo test --locked -p pmev-server --test full_chain -- \
+    --ignored --exact real_worker_real_lean_real_server_mathlib_official_only --nocapture --test-threads=1
+cargo test --locked -p pmev-server --test full_chain -- \
+    --ignored --exact real_worker_real_lean_real_server_mathlib_r2_official_only --nocapture --test-threads=1
+```
+
+第一项保留原有 HTTP 分发与凭证回传路径，第二项启用私有对象回环服务，检查每个签名包的授权、分段读取、上传与中心取回。两者都要求真实题目验签通过，并确认把同一凭证换到修改后的命题上时无法获得通过回执。
