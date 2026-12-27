@@ -107,6 +107,10 @@ struct Scripted {
 }
 
 impl Kernels for Scripted {
+    fn has_secondary(&self) -> bool {
+        self.check.is_some()
+    }
+
     fn check(
         &self,
         proof: &StagedProof,
@@ -628,6 +632,53 @@ fn a_center_that_cannot_compile_the_statements_signs_nothing() {
 }
 
 #[test]
+fn preflight_rejects_wrong_theorem_before_invoking_statement_compiler() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCompiler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl StatementCompiler for CountingCompiler {
+        fn compile(
+            &self,
+            _: &str,
+            _: &str,
+            _: &FrozenStatement,
+        ) -> Result<KProof, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(KProof::from_bytes(STATEMENTS.to_vec()).unwrap())
+        }
+    }
+
+    let center = Center::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = CompiledStatements(Arc::new(CountingCompiler {
+        calls: calls.clone(),
+    }));
+    let reviewer = center.scripted(gate, sieve_accepts(), official_accepts());
+
+    // 1. Center statement file (no goal theorem) and unrelated valid `.kproof` (CONTROL)
+    //    must BOTH be rejected by preflight BEFORE CenterCompiler is ever called!
+    for forged in [STATEMENTS, CONTROL] {
+        let review = reviewer.review(&center.job("attacker", forged, node_payload()));
+        let refusal = review.refusal().expect("forged proof must be refused");
+        assert_eq!(refusal.basis, Basis::Statement);
+        assert!(review.certificate_is_invalid());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "preflight must reject wrong-theorem replays with 0 CenterCompiler invocations"
+        );
+    }
+
+    // 2. A legitimate proof passes preflight and invokes StatementCompiler exactly once.
+    let review = reviewer.review(&center.job("honest", SUBMISSION, node_payload()));
+    assert!(review.passed(), "{:?}", review.refusal());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_rejection_needs_two_workers() {
     use KernelFailureKind::ProofRejected;
     let center = Center::new();
@@ -979,4 +1030,66 @@ fn the_known_gap_of_the_fast_kernel_is_not_signed() {
     let review = reviewer.review(&center.goal(CONTROL));
     assert_eq!(center.receipt(&review).outcome, Outcome::Passed);
     center.assert_disagreement(&reviewer.review(&center.goal(GAP)), GAP);
+}
+
+#[test]
+fn parallel_dual_kernel_overlaps_and_never_swallows_disagreements_either_direction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    // 1. Proofs <= PARALLEL_DUAL_KERNEL_MAX_BYTES MUST execute `sieve` and `official`
+    //    concurrently (verified deterministically with a 2-thread `Barrier`: serial execution
+    //    would deadlock!).
+    let barrier = Arc::new(Barrier::new(2));
+    let b_sieve = Arc::clone(&barrier);
+    let b_official = Arc::clone(&barrier);
+    let center = Center::new();
+    let reviewer = center.scripted(
+        Gate::Open,
+        Box::new(move |proof, roots| {
+            b_sieve.wait();
+            Ok(KernelAccepted::for_test(proof.sha256(), roots))
+        }),
+        Box::new(move |proof, roots| {
+            b_official.wait();
+            Ok(ReplayAccepted::for_test(proof.sha256(), roots))
+        }),
+    );
+    let review = reviewer.review(&center.goal(CONTROL));
+    assert!(review.passed(), "{:?}", review.refusal());
+
+    // 2. Both disagreement directions MUST wait for both kernels, record Basis::Disagreement,
+    //    fire the alert callback, and save the sample (zero short-circuiting!).
+    for (sieve, replay) in [
+        (sieve_accepts(), official_refuses(KernelFailureKind::ProofRejected)),
+        (sieve_fails(KernelFailureKind::ProofRejected), official_accepts()),
+    ] {
+        let c = Center::new();
+        let rev = c.scripted(Gate::Open, sieve, replay);
+        let res = rev.review(&c.goal(GAP));
+        c.assert_disagreement(&res, GAP);
+    }
+
+    // 3. Oversized proof (> PARALLEL_DUAL_KERNEL_MAX_BYTES) MUST screen serially through `sieve`
+    //    first so a non-refuting DoS timeout does NOT consume an official replay slot.
+    let official_calls = Arc::new(AtomicUsize::new(0));
+    let official_calls_clone = Arc::clone(&official_calls);
+    let c_big = Center::new();
+    let rev_big = c_big.scripted(
+        Gate::Open,
+        sieve_fails(KernelFailureKind::Timeout),
+        Box::new(move |proof, roots| {
+            official_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(ReplayAccepted::for_test(proof.sha256(), roots))
+        }),
+    );
+    let mut oversized = CONTROL.to_vec();
+    oversized.resize(PARALLEL_DUAL_KERNEL_MAX_BYTES + 1, 0);
+    let big_res = rev_big.review(&c_big.goal(&oversized));
+    assert_eq!(big_res.refusal().unwrap().basis, Basis::Inconclusive);
+    assert_eq!(
+        official_calls.load(Ordering::SeqCst),
+        0,
+        "oversized proof that timed out in sieve must not invoke official replay"
+    );
 }

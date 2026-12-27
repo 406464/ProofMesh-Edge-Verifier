@@ -141,6 +141,11 @@ impl Replay {
             .args(modules)
             // Compiled Lean otherwise carries on with a made-up value after a panic.
             .env("LEAN_ABORT_ON_PANIC", "1")
+            // Return freed mimalloc segments to the OS via decommit/MADV_DONTNEED with a 200 ms
+            // grace window: avoids mid-request page-fault churn seen at `delay=0` on P50 (~400-500 KiB)
+            // proofs while bounding retained USS across `.dedicated` thread rotations (Wave 2 sweep).
+            .env("MIMALLOC_PURGE_DELAY", "200")
+            .env("MIMALLOC_PURGE_DECOMMITS", "1")
             .env("LEAN_SYSROOT", &self.config.toolchain)
             .env("LEAN_PATH", self.base.lean_path(separator));
         command

@@ -53,6 +53,20 @@ pub const PATH_DECLINE: &str = "/edge/v2/decline";
 pub const PATH_SUBMIT_RESULT: &str = "/edge/v2/submit-result";
 pub const PATH_KPROOF_CHUNK: &str = "/edge/v2/kproof-chunk";
 
+/// Zero-breakage HTTP response header advertising accepted `.kproof` blob encodings
+/// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).
+pub const HEADER_ACCEPT_KPROOF_ENCODING: &str = "x-pmev-accept-kproof-encoding";
+pub const ACCEPT_KPROOF_ENCODINGS_VALUE: &str = "identity, zstd, kproof_z2";
+/// Minimum raw `.kproof` size (TCP IW10 crossing point) at which `KproofZ2` is enabled on WAN.
+pub const KPROOF_Z2_MIN_BYTES: u64 = 32 * 1024;
+
+/// Token-safe parser for `X-PMEV-Accept-Kproof-Encoding` CSV header values.
+pub fn header_accepts_kproof_z2(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|tok| tok.trim().eq_ignore_ascii_case("kproof_z2"))
+}
+
 /// Multipart part names of `submit-result` and `kproof-chunk`.
 pub const PART_META: &str = "meta";
 pub const PART_KPROOF: &str = "kproof";
@@ -1241,6 +1255,8 @@ pub struct DraftPassedReport {
 pub enum BlobEncoding {
     Identity,
     Zstd,
+    /// Blocked streaming columnar `KPZ2\x02` wrapped inside one `zstd -1` stream.
+    KproofZ2,
 }
 
 /// Announces the multipart part [`PART_KPROOF`], or an upload in chunks.

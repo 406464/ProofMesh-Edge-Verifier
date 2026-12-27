@@ -4,8 +4,22 @@
 # 它们只供同机的 pm-host 和运维使用。Host 与中心不在同一台机器时，走 WireGuard
 # 等内网通道，不要经过这里。
 
+{
+	servers {
+		timeouts {
+			# 防止公网 Slowloris 慢速头攻击（Caddy 默认 read_header=0 无上限）。
+			read_header 10s
+			# 对齐 pmev-server UploadTimeouts.total=300s（128 KiB/s 下传完 34 MiB 需 ~272s）。
+			read_body 300s
+			# 严格高于 Worker 连接池 45s 空闲超时，避免跨网半闭连接竞态。
+			idle 60s
+		}
+	}
+}
+
 edge.example.org {
 	# 默认不写访问日志。如需开启，务必去掉 Authorization（Caddy 默认已隐藏）和查询串。
+	# 严禁开启 gzip/zstd 二次压缩（.kproof/KPZ2/.olean 均为高熵/预压二进制）。
 	encode off
 
 	# 直传上限：KProof 16 MiB + 公开 olean 16 MiB + 本地回执 1 MiB + 表单开销。
@@ -20,7 +34,9 @@ edge.example.org {
 		reverse_proxy 127.0.0.1:8792 {
 			transport http {
 				dial_timeout 3s
-				response_header_timeout 60s
+				keepalive 90s
+				# 为 64 MiB 分块组装/SHA-256/fsync 留足后端响应余量。
+				response_header_timeout 120s
 			}
 		}
 	}
@@ -37,6 +53,7 @@ edge.example.org {
 		reverse_proxy 127.0.0.1:8792 {
 			transport http {
 				dial_timeout 3s
+				keepalive 90s
 				response_header_timeout 60s
 			}
 		}
@@ -53,6 +70,7 @@ edge.example.org {
 		reverse_proxy 127.0.0.1:8792 {
 			transport http {
 				dial_timeout 3s
+				keepalive 90s
 				# claim 长轮询最长 25 秒，留出余量。
 				response_header_timeout 40s
 			}

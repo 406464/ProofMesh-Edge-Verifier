@@ -70,6 +70,10 @@ impl QuarantineClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            // Sporadic quarantine POSTs otherwise land in the 60s..90s half-closed dead window.
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|_| CallbackError::Transport)?;

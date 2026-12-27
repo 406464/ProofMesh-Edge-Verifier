@@ -26,6 +26,8 @@ pub fn limits() -> PoolLimits {
         ping_interval: Duration::from_secs(60),
         ping_timeout: Duration::from_secs(30),
         memory_limit_bytes: 200 << 20,
+        recycle_memory_bytes: None,
+        recycle_growth_bytes: None,
         backoff_min: Duration::from_millis(20),
         backoff_max: Duration::from_millis(200),
     }

@@ -10,6 +10,7 @@
 
 use crate::config::LaneConfig;
 use crate::edge_api::settle::{is_dag, lane_keys, LaneKeys};
+use crate::internal_api::StatusWaiters;
 use crate::edge_api::{certificate_dir, Center, FinalReview};
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::metrics::Metrics;
@@ -54,6 +55,17 @@ const MAX_INCONCLUSIVE: u32 = 2;
 /// First rejections kept until another member confirms them.
 const MAX_REJECTIONS: usize = 1_024;
 const REMINDER: Duration = Duration::from_secs(10 * 60);
+/// Certificates up to 256 KiB enter the fast central-review lane (P50 ~10.8 s vs >2 MiB
+/// P95 ~136 s in live telemetry). Records with `kproof_size_bytes == None` are placed
+/// conservatively in the slow lane so unknown/legacy rows cannot starve small proofs.
+const FAST_KPROOF_BYTES: u64 = 256 * 1024;
+/// 7:1 WFQ anti-starvation burst: while any slow certificate is waiting, at most 7 fast
+/// certificates dispatch before the slow lane is guaranteed a turn.
+const FAST_WFQ_BURST: u32 = 7;
+/// A member with any rejected certificate within this window loses fast-lane 7:1 WFQ
+/// priority and is routed to the slow lane so 466 B forged-certificate floods cannot
+/// jump ahead of honest certificates (aligned with `INVALID_CERTIFICATE_WINDOW_MS`).
+const PROBATION_INVALID_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 pub struct CentralReviewSetup<'a> {
     pub store: Store,
@@ -121,7 +133,26 @@ struct State {
     rejections: HashMap<(String, String), (String, Review)>,
     /// By environment: last lowercase member id dispatched, for round-robin fairness.
     last_member: HashMap<String, String>,
+    /// By environment: consecutive fast-lane certificates dispatched while slow work waited.
+    fast_streak: HashMap<String, u32>,
     reminded: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MemberQueues {
+    fast: VecDeque<PendingVerification>,
+    slow: VecDeque<PendingVerification>,
+}
+
+impl MemberQueues {
+    fn is_empty(&self) -> bool {
+        self.fast.is_empty() && self.slow.is_empty()
+    }
+}
+
+fn is_fast_certificate(item: &PendingVerification) -> bool {
+    item.kproof_size_bytes
+        .is_some_and(|bytes| bytes <= FAST_KPROOF_BYTES)
 }
 
 pub struct CentralReview {
@@ -132,6 +163,7 @@ pub struct CentralReview {
     wake: Arc<Notify>,
     inbox: Arc<Inbox>,
     center: OnceLock<Center>,
+    status_waiters: OnceLock<Arc<StatusWaiters>>,
     /// `None` once closed.
     attached: Mutex<Option<BTreeMap<String, Attached>>>,
     state: Mutex<State>,
@@ -185,9 +217,15 @@ impl CentralReview {
             wake: setup.wake,
             inbox: Arc::default(),
             center: OnceLock::new(),
+            status_waiters: OnceLock::new(),
             attached: Mutex::new(Some(BTreeMap::new())),
             state: Mutex::default(),
         }))
+    }
+
+    /// Attach targeted `/v1/status` long-poll wakeups for settled formal jobs.
+    pub fn attach_status_waiters(&self, waiters: Arc<StatusWaiters>) {
+        let _ = self.status_waiters.set(waiters);
     }
 
     /// Start to review the certificates of an environment.
@@ -273,10 +311,11 @@ impl CentralReview {
         for work in state.reviewing.values() {
             *running_per_env.entry(work.environment.clone()).or_default() += 1;
         }
-        // By environment_id -> lowercase member_id -> FIFO queue of eligible certificates.
-        let mut eligible: BTreeMap<String, BTreeMap<String, VecDeque<PendingVerification>>> =
-            BTreeMap::new();
+        // By environment_id -> lowercase member_id -> fast/slow FIFO queues for 7:1 WFQ.
+        let mut eligible: BTreeMap<String, BTreeMap<String, MemberQueues>> = BTreeMap::new();
         let mut member_cache: HashMap<String, String> = HashMap::new();
+        let mut suspect_cache: HashMap<String, bool> = HashMap::new();
+        let review_now_ms = now_ms();
         let mut last: Option<String> = None;
         loop {
             let batch = self
@@ -311,16 +350,22 @@ impl CentralReview {
                     continue;
                 }
                 let member_id = self.resolve_member(&mut member_cache, &item)?;
-                let queue = eligible
+                let suspect = self.is_suspect_member(&mut suspect_cache, &member_id, review_now_ms)?;
+                let queues = eligible
                     .entry(id.clone())
                     .or_default()
                     .entry(member_id)
                     .or_default();
-                // Bound per-member memory in a single pass while keeping headroom for items
-                // skipped inside `begin` (e.g. DAG modules, corrupt payloads, stale leases).
+                // Bound per-member memory independently per lane so a backlog of >256 KiB
+                // slow certificates cannot clip fast certificates from the same member.
                 let member_cap = kernels.threads.saturating_mul(16).max(32);
-                if queue.len() < member_cap {
-                    queue.push_back(item);
+                let lane = if !suspect && is_fast_certificate(&item) {
+                    &mut queues.fast
+                } else {
+                    &mut queues.slow
+                };
+                if lane.len() < member_cap {
+                    lane.push_back(item);
                 }
             }
         }
@@ -335,20 +380,38 @@ impl CentralReview {
                 *active_by_member.entry(work.member_id.clone()).or_default() += 1;
             }
             while active_total < kernels.threads && !by_member.is_empty() {
+                let has_fast = by_member.values().any(|q| !q.fast.is_empty());
+                let has_slow = by_member.values().any(|q| !q.slow.is_empty());
+                let streak = state.fast_streak.get(&env_id).copied().unwrap_or(0);
+                let choose_fast = if has_fast && (!has_slow || streak < FAST_WFQ_BURST) {
+                    true
+                } else if has_slow {
+                    false
+                } else {
+                    break;
+                };
                 let per_member_cap = (kernels.threads > 1 && by_member.len() > 1)
                     .then(|| (kernels.threads / 2).max(1));
                 let cursor = state.last_member.get(&env_id).map(String::as_str);
-                let Some(member_id) =
-                    pick_next_member(&by_member, cursor, &active_by_member, per_member_cap)
-                else {
+                let Some(member_id) = pick_next_member(
+                    &by_member,
+                    choose_fast,
+                    cursor,
+                    &active_by_member,
+                    per_member_cap,
+                ) else {
                     break;
                 };
                 let item = {
-                    let Some(queue) = by_member.get_mut(&member_id) else {
+                    let Some(queues) = by_member.get_mut(&member_id) else {
                         break;
                     };
-                    let item = queue.pop_front();
-                    if queue.is_empty() {
+                    let item = if choose_fast {
+                        queues.fast.pop_front()
+                    } else {
+                        queues.slow.pop_front()
+                    };
+                    if queues.is_empty() {
                         by_member.remove(&member_id);
                     }
                     item
@@ -363,6 +426,15 @@ impl CentralReview {
                     active_total += 1;
                     *active_by_member.entry(member_id.clone()).or_default() += 1;
                     state.last_member.insert(env_id.clone(), member_id);
+                    if choose_fast {
+                        if has_slow {
+                            *state.fast_streak.entry(env_id.clone()).or_default() += 1;
+                        } else {
+                            state.fast_streak.insert(env_id.clone(), 0);
+                        }
+                    } else {
+                        state.fast_streak.insert(env_id.clone(), 0);
+                    }
                 }
             }
         }
@@ -375,6 +447,21 @@ impl CentralReview {
             );
         }
         Ok(starting)
+    }
+
+    fn is_suspect_member(
+        &self,
+        cache: &mut HashMap<String, bool>,
+        member_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        if let Some(&suspect) = cache.get(member_id) {
+            return Ok(suspect);
+        }
+        let since = now_ms.saturating_sub(PROBATION_INVALID_WINDOW_MS);
+        let suspect = self.store.invalid_certificates(member_id, since)? > 0;
+        cache.insert(member_id.to_owned(), suspect);
+        Ok(suspect)
     }
 
     fn resolve_member(
@@ -618,14 +705,16 @@ impl CentralReview {
         keys.signer
             .persist(&signed)
             .map_err(|_| StoreError::Invalid("receipt cannot be stored"))?;
-        self.store
-            .complete(
-                &work.lease.lease_ref(),
-                &work.lease.worker_id,
-                Verdict::Signed(signed),
-                now_ms(),
-            )
-            .map(drop)
+        self.store.complete(
+            &work.lease.lease_ref(),
+            &work.lease.worker_id,
+            Verdict::Signed(signed),
+            now_ms(),
+        )?;
+        if let Some(waiters) = self.status_waiters.get() {
+            waiters.notify_request(&work.lease.request_id);
+        }
+        Ok(())
     }
 
     /// Whether a machine of the center should try the job before it fails.
@@ -657,18 +746,35 @@ impl CentralReview {
 }
 
 fn pick_next_member(
-    by_member: &BTreeMap<String, VecDeque<PendingVerification>>,
+    by_member: &BTreeMap<String, MemberQueues>,
+    choose_fast: bool,
     last_member: Option<&str>,
     active_by_member: &HashMap<String, usize>,
     per_member_cap: Option<usize>,
 ) -> Option<String> {
+    let has_lane = |queues: &MemberQueues| {
+        if choose_fast {
+            !queues.fast.is_empty()
+        } else {
+            !queues.slow.is_empty()
+        }
+    };
     let ordered: Vec<&String> = match last_member {
         Some(last) => by_member
-            .keys()
-            .filter(|member| member.as_str() > last)
-            .chain(by_member.keys().filter(|member| member.as_str() <= last))
+            .iter()
+            .filter(|(member, q)| member.as_str() > last && has_lane(q))
+            .chain(
+                by_member
+                    .iter()
+                    .filter(|(member, q)| member.as_str() <= last && has_lane(q)),
+            )
+            .map(|(member, _)| member)
             .collect(),
-        None => by_member.keys().collect(),
+        None => by_member
+            .iter()
+            .filter(|(_, q)| has_lane(q))
+            .map(|(member, _)| member)
+            .collect(),
     };
     if ordered.is_empty() {
         return None;

@@ -7,7 +7,7 @@
 //! 取出的对象以 [`Pinned`] 持有，持有期间不会被淘汰。沙箱从 CAS 硬链接文件时，
 //! 应在工作区销毁之前一直持有对应的 [`Pinned`]。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -22,8 +22,12 @@ use crate::packfile::{FileKind, Manifest, ModuleEntry, MAX_TOC_LEN};
 const TMP_DIR: &str = ".tmp";
 const PARTIAL_DIR: &str = ".partial";
 const MANIFEST_DIR: &str = ".ltoc";
+const OUTBOARD_DIR: &str = ".obao";
 /// 清单缓存的总上限，不计入对象容量。
 const MAX_MANIFEST_CACHE: u64 = 128 * 1024 * 1024;
+/// Bounded cache for `.obao` outboard trees (all 46 packs total ~9.85 MiB).
+/// Every cached `.obao` is cryptographically re-verified against `bao_root` on load.
+const MAX_OUTBOARD_CACHE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -73,6 +77,8 @@ struct State {
     used: u64,
     tick: u64,
     objects: HashMap<Hash, Object>,
+    /// Unpinned/pinned objects ordered by `(last_use, hash)` for O(K) lazy-lstat LRU eviction.
+    lru_order: BTreeSet<(u64, [u8; 32])>,
     partials: HashMap<Hash, PartialEntry>,
 }
 
@@ -195,7 +201,7 @@ impl State {
 
     fn insert(&mut self, hash: Hash, len: u64) -> u64 {
         let tick = self.touch();
-        self.objects.insert(
+        if let Some(prev) = self.objects.insert(
             hash,
             Object {
                 len,
@@ -203,12 +209,16 @@ impl State {
                 pins: 1,
                 generation: tick,
             },
-        );
+        ) {
+            self.lru_order.remove(&(prev.last_use, *hash.as_bytes()));
+        }
+        self.lru_order.insert((tick, *hash.as_bytes()));
         tick
     }
 
     fn forget(&mut self, hash: &Hash) {
         if let Some(object) = self.objects.remove(hash) {
+            self.lru_order.remove(&(object.last_use, *hash.as_bytes()));
             self.used -= object.len;
         }
     }
@@ -229,32 +239,54 @@ impl Inner {
             .join(format!("{}.part", hash.to_hex()))
     }
 
-    /// 淘汰到 `used <= target`：先删不活动的半成品，再按最久未用删除未固定对象。
+    /// 淘汰到 `used <= target`：先删不活动的半成品，再按最久未用惰性检查并删除未固定对象。
+    /// 仅对最旧的候选对象调用 `lstat`，达到所需空间即停，避免 O(N) 全表 syscall 阻塞全局锁。
+    /// 若首轮 `remove()` 遭遇个别映射锁失败，会沿 `lru_order` 继续向后扫描直至达标或耗尽。
     /// 在用对象本身就超过 `target` 时返回 false，且不删除任何东西。
     fn evict(&self, state: &mut State, target: u64) -> bool {
         if state.used <= target {
             return true;
         }
-        let mut victims: Vec<(bool, u64, Hash, u64)> = Vec::new();
+        let needed = state.used - target;
+        let mut collected: u64 = 0;
+        let mut victims: Vec<(bool, Hash, u64)> = Vec::new();
+        let mut cursor: Option<(u64, [u8; 32])> = None;
         for (hash, partial) in &state.partials {
             if !partial.active {
-                victims.push((false, 0, *hash, partial.len));
+                victims.push((false, *hash, partial.len));
+                collected = collected.saturating_add(partial.len);
+                if collected >= needed {
+                    break;
+                }
             }
         }
-        for (hash, object) in &state.objects {
-            // 仍被工作区硬链接的文件删掉也不释放空间。
-            let linked =
-                || fs::symlink_metadata(self.object_path(hash)).is_ok_and(|m| has_other_links(&m));
-            if object.pins == 0 && !linked() {
-                victims.push((true, object.last_use, *hash, object.len));
+        if collected < needed {
+            for &entry in &state.lru_order {
+                cursor = Some(entry);
+                let hash = Hash::from_bytes(entry.1);
+                let Some(object) = state.objects.get(&hash) else {
+                    continue;
+                };
+                if object.pins > 0 {
+                    continue;
+                }
+                // 仍被工作区硬链接的文件删掉也不释放空间；仅对实际候选对象做 lstat。
+                let linked = fs::symlink_metadata(self.object_path(&hash))
+                    .is_ok_and(|m| has_other_links(&m));
+                if !linked {
+                    victims.push((true, hash, object.len));
+                    collected = collected.saturating_add(object.len);
+                    if collected >= needed {
+                        break;
+                    }
+                }
             }
         }
-        let evictable: u64 = victims.iter().map(|victim| victim.3).sum();
-        if state.used - evictable > target {
+        if collected < needed {
             return false;
         }
-        victims.sort_unstable_by_key(|victim| (victim.0, victim.1));
-        for (is_object, _, hash, len) in victims {
+        let mut failed_partials: Vec<Hash> = Vec::new();
+        for (is_object, hash, len) in victims {
             if state.used <= target {
                 break;
             }
@@ -266,9 +298,88 @@ impl Inner {
             } else if remove(&self.partial_path(&hash)).is_ok() {
                 state.partials.remove(&hash);
                 state.used -= len;
+            } else {
+                failed_partials.push(hash);
             }
         }
+        if state.used <= target {
+            return true;
+        }
+        // 首轮存在删除失败（如 Windows 文件映射锁）：续扫剩余不活动半成品与 lru_order。
+        let extra_partials: Vec<(Hash, u64)> = state
+            .partials
+            .iter()
+            .filter(|(h, p)| !p.active && !failed_partials.contains(h))
+            .map(|(h, p)| (*h, p.len))
+            .collect();
+        for (hash, len) in extra_partials {
+            if state.used <= target {
+                return true;
+            }
+            if remove(&self.partial_path(&hash)).is_ok() {
+                state.partials.remove(&hash);
+                state.used -= len;
+            }
+        }
+        self.evict_lru_after(state, target, cursor);
         state.used <= target
+    }
+
+    /// 从 `cursor` 之后按 LRU 顺序尽力删除未固定且无硬链接对象，直到 `used <= target` 或耗尽。
+    fn evict_lru_after(&self, state: &mut State, target: u64, mut cursor: Option<(u64, [u8; 32])>) {
+        while state.used > target {
+            let next = match cursor {
+                Some(after) => state
+                    .lru_order
+                    .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                    .copied()
+                    .find(|&(_, raw_hash)| {
+                        let hash = Hash::from_bytes(raw_hash);
+                        state.objects.get(&hash).is_some_and(|o| o.pins == 0)
+                    }),
+                None => state
+                    .lru_order
+                    .iter()
+                    .copied()
+                    .find(|&(_, raw_hash)| {
+                        let hash = Hash::from_bytes(raw_hash);
+                        state.objects.get(&hash).is_some_and(|o| o.pins == 0)
+                    }),
+            };
+            let Some(entry) = next else {
+                break;
+            };
+            cursor = Some(entry);
+            let hash = Hash::from_bytes(entry.1);
+            let linked =
+                fs::symlink_metadata(self.object_path(&hash)).is_ok_and(|m| has_other_links(&m));
+            if !linked && remove(&self.object_path(&hash)).is_ok() {
+                state.forget(&hash);
+            }
+        }
+    }
+
+    /// 尽力收缩到 `target`（不要求必定达标），按 LRU 惰性删除，避免 O(N) 全表 `lstat`。
+    fn evict_best_effort(&self, state: &mut State, target: u64) {
+        if state.used <= target {
+            return;
+        }
+        let inactive_partials: Vec<(Hash, u64)> = state
+            .partials
+            .iter()
+            .filter(|(_, p)| !p.active)
+            .map(|(h, p)| (*h, p.len))
+            .collect();
+        for (hash, len) in inactive_partials {
+            if state.used <= target {
+                return;
+            }
+            if remove(&self.partial_path(&hash)).is_ok() {
+                state.partials.remove(&hash);
+                state.used -= len;
+            }
+        }
+        self.evict_lru_after(state, target, None);
     }
 
     fn reserve(&self, state: &mut State, len: u64) -> Result<(), StoreError> {
@@ -337,6 +448,7 @@ impl LocalStore {
         ensure_dir(&root.join(TMP_DIR))?;
         ensure_dir(&root.join(PARTIAL_DIR))?;
         ensure_dir(&root.join(MANIFEST_DIR))?;
+        ensure_dir(&root.join(OUTBOARD_DIR))?;
         for entry in fs::read_dir(root.join(TMP_DIR))? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -349,6 +461,7 @@ impl LocalStore {
             used: 0,
             tick: 0,
             objects: HashMap::new(),
+            lru_order: BTreeSet::new(),
             partials: HashMap::new(),
         };
         let mut found = scan_objects(&root)?;
@@ -401,13 +514,12 @@ impl LocalStore {
     /// 本地已有的全部对象，按最近使用从新到旧排列，用于上报缓存画像。
     pub fn hashes(&self) -> Vec<Hash> {
         let state = self.0.lock();
-        let mut used: Vec<_> = state
-            .objects
+        state
+            .lru_order
             .iter()
-            .map(|(h, o)| (o.last_use, *h))
-            .collect();
-        used.sort_unstable_by_key(|(last_use, _)| std::cmp::Reverse(*last_use));
-        used.into_iter().map(|(_, hash)| hash).collect()
+            .rev()
+            .map(|&(_, raw_hash)| Hash::from_bytes(raw_hash))
+            .collect()
     }
 
     pub fn contains(&self, hash: &Hash) -> bool {
@@ -416,22 +528,20 @@ impl LocalStore {
 
     /// 固定并返回对象。文件丢失、长度不符或不再只读时移除该条目并返回 `None`。
     pub fn get(&self, hash: &Hash) -> Option<Pinned> {
-        self.pin(&mut self.0.lock(), hash)
+        self.pin_inner(&mut self.0.lock(), hash, true)
     }
 
     /// 与 [`Self::get`] 相同，但不刷新最近使用时间，免得远端的请求影响本机淘汰哪些对象。
     #[cfg(feature = "p2p")]
     pub(crate) fn peek(&self, hash: &Hash) -> Option<Pinned> {
-        let mut state = self.0.lock();
-        let last_use = state.objects.get(hash)?.last_use;
-        let pinned = self.pin(&mut state, hash)?;
-        if let Some(object) = state.objects.get_mut(hash) {
-            object.last_use = last_use;
-        }
-        Some(pinned)
+        self.pin_inner(&mut self.0.lock(), hash, false)
     }
 
     fn pin(&self, state: &mut State, hash: &Hash) -> Option<Pinned> {
+        self.pin_inner(state, hash, true)
+    }
+
+    fn pin_inner(&self, state: &mut State, hash: &Hash, touch_lru: bool) -> Option<Pinned> {
         let len = state.objects.get(hash)?.len;
         let path = self.0.object_path(hash);
         let intact = fs::symlink_metadata(&path)
@@ -442,15 +552,26 @@ impl LocalStore {
             let _ = remove(&path);
             return None;
         }
-        let tick = state.touch();
-        let object = state.objects.get_mut(hash)?;
-        object.last_use = tick;
-        object.pins += 1;
+        let next_tick = if touch_lru { Some(state.touch()) } else { None };
+        let old_use = {
+            let object = state.objects.get_mut(hash)?;
+            let old_use = object.last_use;
+            if let Some(tick) = next_tick {
+                object.last_use = tick;
+            }
+            object.pins += 1;
+            old_use
+        };
+        if let Some(tick) = next_tick {
+            state.lru_order.remove(&(old_use, *hash.as_bytes()));
+            state.lru_order.insert((tick, *hash.as_bytes()));
+        }
+        let generation = state.objects.get(hash)?.generation;
         Some(Pinned {
             store: self.clone(),
             hash: *hash,
             len,
-            generation: object.generation,
+            generation,
         })
     }
 
@@ -588,31 +709,10 @@ impl LocalStore {
         Ok(false)
     }
 
-    /// 尽量收缩到 `target` 字节，返回收缩后的用量。在用对象始终保留。
+    /// 尽量收缩到 `target` 字节，返回收缩后的用量。在用对象与硬链接对象始终保留。
     pub fn shrink_to(&self, target: u64) -> u64 {
         let mut state = self.0.lock();
-        let pinned: u64 = state
-            .objects
-            .values()
-            .filter(|object| object.pins > 0)
-            .map(|object| object.len)
-            .chain(state.partials.values().filter(|p| p.active).map(|p| p.len))
-            .sum();
-        // 有硬链接的对象在 evict 中另行排除，此时逐步放宽目标直到可行。
-        if !self.0.evict(&mut state, target.max(pinned)) {
-            let linked: u64 = state
-                .objects
-                .iter()
-                .filter(|(hash, object)| {
-                    object.pins == 0
-                        && fs::symlink_metadata(self.0.object_path(hash))
-                            .is_ok_and(|m| has_other_links(&m))
-                })
-                .map(|(_, object)| object.len)
-                .sum();
-            self.0
-                .evict(&mut state, target.max(pinned.saturating_add(linked)));
-        }
+        self.0.evict_best_effort(&mut state, target);
         state.used
     }
 
@@ -673,8 +773,11 @@ impl LocalStore {
             .root
             .join(TMP_DIR)
             .join(format!("{}.ltoc", state.touch()));
-        fs::write(&temporary, signed)?;
-        fs::rename(&temporary, &path)?;
+        if let Err(error) = fs::write(&temporary, signed).and_then(|()| fs::rename(&temporary, &path))
+        {
+            let _ = remove(&temporary);
+            return Err(error.into());
+        }
         let mut cached = Vec::new();
         for entry in fs::read_dir(self.0.root.join(MANIFEST_DIR))? {
             let entry = entry?;
@@ -686,6 +789,61 @@ impl LocalStore {
         let mut total: u64 = cached.iter().map(|entry| entry.1).sum();
         for (_, len, old) in cached {
             if total <= MAX_MANIFEST_CACHE {
+                break;
+            }
+            if old != path && remove(&old).is_ok() {
+                total -= len;
+            }
+        }
+        Ok(())
+    }
+
+    fn outboard_path(&self, bao_root: &Hash) -> PathBuf {
+        let name = format!("{}.obao", bao_root.to_hex());
+        self.0.root.join(OUTBOARD_DIR).join(name)
+    }
+
+    /// Returns cached `.obao` bytes for `bao_root`. Untrusted until parsed and
+    /// cryptographically verified via `Outboard::parse(bao_root, object_len, &bytes)`.
+    pub fn cached_outboard(&self, bao_root: &Hash, expected_len: u64) -> Option<Vec<u8>> {
+        let path = self.outboard_path(bao_root);
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() != expected_len {
+            return None;
+        }
+        fs::read(path).ok()
+    }
+
+    /// Caches verified `.obao` bytes with bounded LRU eviction so incremental module
+    /// installs never re-download the outboard tree over WAN.
+    pub fn cache_outboard(&self, bao_root: &Hash, encoded: &[u8]) -> Result<(), StoreError> {
+        if encoded.len() as u64 > MAX_OUTBOARD_CACHE {
+            return Ok(());
+        }
+        let mut state = self.0.lock();
+        let path = self.outboard_path(bao_root);
+        let temporary = self
+            .0
+            .root
+            .join(TMP_DIR)
+            .join(format!("{}.obao", state.touch()));
+        if let Err(error) =
+            fs::write(&temporary, encoded).and_then(|()| fs::rename(&temporary, &path))
+        {
+            let _ = remove(&temporary);
+            return Err(error.into());
+        }
+        let mut cached = Vec::new();
+        for entry in fs::read_dir(self.0.root.join(OUTBOARD_DIR))? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            cached.push((modified, metadata.len(), entry.path()));
+        }
+        cached.sort_unstable();
+        let mut total: u64 = cached.iter().map(|entry| entry.1).sum();
+        for (_, len, old) in cached {
+            if total <= MAX_OUTBOARD_CACHE {
                 break;
             }
             if old != path && remove(&old).is_ok() {

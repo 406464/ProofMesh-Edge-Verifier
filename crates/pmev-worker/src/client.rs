@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -101,14 +101,18 @@ impl Backoff {
         half + half.mul_f64((random_u64() % 1_000) as f64 / 1_000.0)
     }
 
-    /// 服务端要求等得更久时听它的。
+    /// 服务端要求等得更久时以 `Retry-After` 为下界并叠加 `+0..25%` 随机抖动，
+    /// 避免 503 洪峰下 `own.max(wait)` 抹平抖动导致百节点在 `t = Retry-After` 同步二次撞墙。
     pub fn after(&mut self, error: &CallError) -> Duration {
         let own = self.next();
         match error {
             CallError::Transient {
                 retry_after: Some(wait),
                 ..
-            } => own.max(*wait),
+            } => {
+                let extra = wait.mul_f64((random_u64() % 250) as f64 / 1_000.0);
+                own.max(wait.saturating_add(extra).min(MAX_RETRY_AFTER))
+            }
             _ => own,
         }
     }
@@ -132,11 +136,13 @@ pub struct Renewed {
     pub cancel: bool,
 }
 
-/// 编码好的提交。重发时必须逐字节相同，服务端据此返回原来的处置。
+/// 编码好的提交（分段视图，避免组装期扁平重分配大缓冲，并以 64 KiB 流式发送）。
+/// 保留 `&[(&'static str, Vec<u8>)]` 签名以零侵入兼容 `loop_runner.rs`；重发时逐字节相同。
 #[derive(Debug, Clone)]
 pub struct EncodedSubmission {
     content_type: String,
-    body: Arc<Vec<u8>>,
+    segments: Arc<Vec<Vec<u8>>>,
+    total_len: usize,
 }
 
 impl EncodedSubmission {
@@ -144,18 +150,19 @@ impl EncodedSubmission {
         meta: &SubmitResultRequest,
         attachments: &[(&'static str, Vec<u8>)],
     ) -> Result<Self, EdgeCodecError> {
-        let blobs: Vec<_> = attachments
+        let meta_bytes = meta.encode()?;
+        let blobs: Vec<(&str, &[u8])> = attachments
             .iter()
             .map(|(name, bytes)| (*name, bytes.as_slice()))
             .collect();
-        Ok(Self::multipart(&meta.encode()?, &blobs))
+        Ok(Self::multipart_owned(meta_bytes, &blobs))
     }
 
     fn multipart(meta: &[u8], blobs: &[(&str, &[u8])]) -> Self {
-        let mut parts: Vec<(&str, &str, &[u8])> = vec![(PART_META, "application/json", meta)];
-        for (name, bytes) in blobs {
-            parts.push((name, "application/octet-stream", bytes));
-        }
+        Self::multipart_owned(meta.to_vec(), blobs)
+    }
+
+    fn multipart_owned(meta: Vec<u8>, blobs: &[(&str, &[u8])]) -> Self {
         let boundary = loop {
             let candidate = format!("pmev-{:016x}{:016x}", random_u64(), random_u64());
             let taken = |bytes: &[u8]| {
@@ -163,30 +170,80 @@ impl EncodedSubmission {
                     .windows(candidate.len())
                     .any(|window| window == candidate.as_bytes())
             };
-            if !parts.iter().any(|(_, _, bytes)| taken(bytes)) {
+            if !taken(&meta) && !blobs.iter().any(|(_, bytes)| taken(bytes)) {
                 break candidate;
             }
         };
-        let mut body = Vec::new();
-        for (name, content_type, bytes) in parts {
-            body.extend_from_slice(
+        let mut segments = Vec::with_capacity(2 + blobs.len() * 3 + 1);
+        segments.push(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{PART_META}\"\r\nContent-Type: application/json\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+        segments.push(meta);
+        segments.push(b"\r\n".to_vec());
+        for (name, bytes) in blobs {
+            segments.push(
                 format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
                 )
-                .as_bytes(),
+                .into_bytes(),
             );
-            body.extend_from_slice(bytes);
-            body.extend_from_slice(b"\r\n");
+            segments.push(bytes.to_vec());
+            segments.push(b"\r\n".to_vec());
         }
-        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        segments.push(format!("--{boundary}--\r\n").into_bytes());
+        let total_len: usize = segments.iter().map(Vec::len).sum();
         Self {
             content_type: format!("multipart/form-data; boundary={boundary}"),
-            body: Arc::new(body),
+            segments: Arc::new(segments),
+            total_len,
         }
     }
 }
 
-/// 发送途中可以中断的请求体。
+/// 64 KiB 流式发送且可随时中断的分段请求体读取器。
+struct SegmentedAbortable<'a> {
+    segments: &'a [Vec<u8>],
+    seg_idx: usize,
+    seg_off: usize,
+    abort: &'a AtomicBool,
+}
+
+impl<'a> SegmentedAbortable<'a> {
+    fn new(segments: &'a [Vec<u8>], abort: &'a AtomicBool) -> Self {
+        Self {
+            segments,
+            seg_idx: 0,
+            seg_off: 0,
+            abort,
+        }
+    }
+}
+
+impl Read for SegmentedAbortable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.abort.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("upload aborted"));
+        }
+        while self.seg_idx < self.segments.len() {
+            let cur = &self.segments[self.seg_idx];
+            if self.seg_off < cur.len() {
+                let avail = &cur[self.seg_off..];
+                let n = avail.len().min(buffer.len()).min(64 * 1024);
+                buffer[..n].copy_from_slice(&avail[..n]);
+                self.seg_off += n;
+                return Ok(n);
+            }
+            self.seg_idx += 1;
+            self.seg_off = 0;
+        }
+        Ok(0)
+    }
+}
+
+/// 发送途中可以中断的单段请求体。
 struct Abortable<'a> {
     bytes: &'a [u8],
     abort: &'a AtomicBool,
@@ -199,6 +256,32 @@ impl Read for Abortable<'_> {
         }
         self.bytes.read(buffer)
     }
+}
+
+type UploadOp = Box<dyn FnOnce() + Send + 'static>;
+
+fn upload_op_pool() -> &'static mpsc::SyncSender<UploadOp> {
+    static POOL: OnceLock<mpsc::SyncSender<UploadOp>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<UploadOp>(8);
+        let rx = Arc::new(Mutex::new(rx));
+        for idx in 0..2 {
+            let rx = Arc::clone(&rx);
+            let _ = thread::Builder::new()
+                .name(format!("pmev-upload-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match task {
+                        Ok(op) => op(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        tx
+    })
 }
 
 struct Reply {
@@ -227,7 +310,14 @@ pub fn system_now_ms() -> u64 {
 
 #[derive(Clone)]
 pub struct EdgeClient {
-    agent: ureq::Agent,
+    /// Split-Plane Control Agent: dedicated to heartbeat/claim/start/renew/decline
+    /// so slow WAN `.kproof` uploads never cause HOL starvation on 10s renew deadlines.
+    control_agent: ureq::Agent,
+    /// Split-Plane Data Agent: dedicated to `submit-result` and `kproof-chunk` uploads.
+    data_agent: ureq::Agent,
+    /// Dynamic capability learned from `X-PMEV-Accept-Kproof-Encoding` on heartbeat/claim.
+    /// Defaults to `false` for zero-breakage automatic downgrade on older Centers.
+    accepts_kproof_z2: Arc<AtomicBool>,
     base: String,
     authorization: String,
     worker_id: String,
@@ -259,24 +349,32 @@ impl EdgeClient {
         {
             return Err("server_url must be a plain origin or path prefix".into());
         }
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = ureq::tls::TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(provider))
-            .build();
-        let mut builder = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .https_only(!loopback)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .user_agent(concat!("pmev-worker/", env!("CARGO_PKG_VERSION")));
-        if loopback {
-            builder = builder.proxy(None);
-        }
+        let make_agent = || {
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let tls = ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(provider))
+                .build();
+            let mut builder = ureq::Agent::config_builder()
+                .tls_config(tls)
+                .https_only(!loopback)
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .max_idle_connections(8)
+                .max_idle_connections_per_host(4)
+                .no_delay(true)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .user_agent(concat!("pmev-worker/", env!("CARGO_PKG_VERSION")));
+            if loopback {
+                builder = builder.proxy(None);
+            }
+            builder.build().new_agent()
+        };
         Ok(Self {
-            agent: builder.build().new_agent(),
+            control_agent: make_agent(),
+            data_agent: make_agent(),
+            accepts_kproof_z2: Arc::new(AtomicBool::new(false)),
             base: url.as_str().trim_end_matches('/').to_owned(),
             authorization: format!("Bearer {}", token.expose()),
             worker_id: edge_worker_id(token.expose()),
@@ -291,6 +389,16 @@ impl EdgeClient {
 
     pub fn worker_id(&self) -> &str {
         &self.worker_id
+    }
+
+    /// Whether the connected Center advertised `kproof_z2` support on the latest heartbeat/claim.
+    pub fn accepts_kproof_z2(&self) -> bool {
+        self.accepts_kproof_z2.load(Ordering::Relaxed)
+    }
+
+    /// Shared capability flag passed to `LeanEngine` without changing the `JobEngine` trait.
+    pub fn kpz2_capability_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.accepts_kproof_z2)
     }
 
     pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatResponse, CallError> {
@@ -448,27 +556,32 @@ impl EdgeClient {
         max_reply: usize,
         abort: &dyn Fn() -> bool,
     ) -> Result<Reply, CallError> {
-        let sending = Duration::from_secs(encoded.body.len() as u64 / MIN_UPLOAD_BYTES_PER_SEC);
-        // 链路停住时发送会一直阻塞到超时，长达几分钟，所以放到单独的线程里。
-        // 中断后不等它：它在下一次读请求体或超时的时候自行结束。
+        let sending = Duration::from_secs(encoded.total_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);
         let aborted = Arc::new(AtomicBool::new(false));
         let (answer, answered) = mpsc::channel();
         let (client, path, encoded) = (self.clone(), path.to_owned(), encoded.clone());
         let flag = Arc::clone(&aborted);
-        thread::Builder::new()
-            .name("upload".into())
-            .spawn(move || {
-                let _ = answer.send(client.post(
-                    &path,
-                    &encoded.content_type,
-                    &encoded.body,
-                    Duration::from_secs(60) + sending,
-                    CALL_TIMEOUT,
-                    max_reply,
-                    &flag,
-                ));
-            })
-            .map_err(|error| CallError::transient(format!("upload thread: {}", error.kind())))?;
+        let op: UploadOp = Box::new(move || {
+            let mut reader = SegmentedAbortable::new(&encoded.segments, &flag);
+            let _ = answer.send(client.post_reader(
+                &client.data_agent,
+                &path,
+                &encoded.content_type,
+                encoded.total_len,
+                &mut reader,
+                Duration::from_secs(60) + sending,
+                CALL_TIMEOUT,
+                max_reply,
+            ));
+        });
+        if let Err(mpsc::TrySendError::Full(op) | mpsc::TrySendError::Disconnected(op)) =
+            upload_op_pool().try_send(op)
+        {
+            thread::Builder::new()
+                .name("upload-overflow".into())
+                .spawn(op)
+                .map_err(|error| CallError::transient(format!("upload thread: {}", error.kind())))?;
+        }
         loop {
             match answered.recv_timeout(ABORT_POLL) {
                 Ok(reply) => return reply,
@@ -516,14 +629,37 @@ impl EdgeClient {
         abort: &AtomicBool,
     ) -> Result<Reply, CallError> {
         let mut source = Abortable { bytes: body, abort };
-        let response = self
-            .agent
+        self.post_reader(
+            &self.control_agent,
+            path,
+            content_type,
+            body.len(),
+            &mut source,
+            respond,
+            receive,
+            max_reply,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_reader(
+        &self,
+        agent: &ureq::Agent,
+        path: &str,
+        content_type: &str,
+        content_len: usize,
+        source: &mut dyn Read,
+        respond: Duration,
+        receive: Duration,
+        max_reply: usize,
+    ) -> Result<Reply, CallError> {
+        let response = agent
             .post(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
             .header(header::CONTENT_TYPE, content_type)
             // 从 `Read` 发送时 ureq 不知道长度，不写明就会改用分块传输编码。
-            .header(header::CONTENT_LENGTH, body.len())
-            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::CONTENT_LENGTH, content_len)
+            .header(header::ACCEPT_ENCODING, "zstd, identity")
             .config()
             .timeout_send_request(Some(respond))
             .timeout_send_body(Some(respond))
@@ -531,25 +667,80 @@ impl EdgeClient {
             .timeout_recv_body(Some(receive))
             .timeout_global(Some(respond + receive))
             .build()
-            .send(ureq::SendBody::from_reader(&mut source))
+            .send(ureq::SendBody::from_reader(source))
             .map_err(|error| CallError::transient(describe(&error)))?;
         let at = Instant::now();
         let status = response.status().as_u16();
+        if status == 200 && matches!(path, PATH_HEARTBEAT | PATH_CLAIM) {
+            let negotiated = response
+                .headers()
+                .get(HEADER_ACCEPT_KPROOF_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(header_accepts_kproof_z2);
+            self.accepts_kproof_z2.store(negotiated, Ordering::Relaxed);
+        }
         let server_ms = date_ms(response.headers());
         let retry_after = retry_after(response.headers());
+        let encoding = response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase());
+        let is_zstd = match encoding.as_deref() {
+            None | Some("") | Some("identity") => false,
+            Some("zstd") => true,
+            Some(_) => {
+                if matches!(status, 200 | 204) {
+                    return Err(CallError::Protocol("unsupported content-encoding".into()));
+                }
+                return Err(refusal(status, &[], retry_after));
+            }
+        };
         let limit = if matches!(status, 200 | 204) {
             max_reply as u64
         } else {
             MAX_ERROR_BODY
         };
-        let mut bytes = Vec::new();
+        // Read wire bytes first under strict cap, then decode zstd uniformly for BOTH
+        // 2xx and 4xx/5xx responses so compressed JSON error bodies never turn into binary garbage.
+        let wire_limit = if is_zstd {
+            limit.saturating_add(1024)
+        } else {
+            limit
+        };
+        let mut raw = Vec::new();
         let read = response
             .into_body()
             .into_reader()
-            .take(limit + 1)
-            .read_to_end(&mut bytes);
+            .take(wire_limit + 1)
+            .read_to_end(&mut raw);
+        let bytes = if is_zstd {
+            match read {
+                Ok(_) if raw.is_empty() => Ok(Vec::new()),
+                Ok(_) if raw.len() as u64 > wire_limit => {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "compressed reply too large"))
+                }
+                Ok(_) => match zstd::stream::read::Decoder::new(&raw[..]) {
+                    Ok(mut dec) => {
+                        if let Err(err) = dec.window_log_max(24) {
+                            Err(err)
+                        } else {
+                            let mut decoded = Vec::new();
+                            dec.take(limit + 1)
+                                .read_to_end(&mut decoded)
+                                .map(|_| decoded)
+                        }
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            }
+        } else {
+            read.map(|_| raw)
+        };
         if matches!(status, 200 | 204) {
-            read.map_err(|error| CallError::transient(format!("reading reply: {}", error.kind())))?;
+            let bytes = bytes
+                .map_err(|error| CallError::transient(format!("reading reply: {}", error.kind())))?;
             if bytes.len() as u64 > limit {
                 return Err(CallError::Protocol("reply is too large".into()));
             }
@@ -560,7 +751,8 @@ impl EdgeClient {
                 at,
             });
         }
-        Err(refusal(status, &bytes, retry_after))
+        let err_bytes = bytes.unwrap_or_default();
+        Err(refusal(status, &err_bytes, retry_after))
     }
 }
 
@@ -703,7 +895,18 @@ mod tests {
             reason: String::new(),
             retry_after: Some(Duration::from_secs(90)),
         };
-        assert_eq!(backoff.after(&asked), Duration::from_secs(90));
+        let retry_samples: std::collections::BTreeSet<_> = (0..25)
+            .map(|_| {
+                backoff.reset();
+                let w = backoff.after(&asked);
+                assert!(
+                    w >= Duration::from_secs(90) && w <= Duration::from_millis(112_500),
+                    "retry_after wait out of [90s, 112.5s]: {w:?}"
+                );
+                w
+            })
+            .collect();
+        assert!(retry_samples.len() > 3, "retry_after lost jitter");
     }
 
     #[test]

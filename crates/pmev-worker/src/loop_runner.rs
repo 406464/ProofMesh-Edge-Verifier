@@ -712,10 +712,22 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     continue;
                 }
             };
+            let wait_secs = if self.settings.claim_wait_secs >= 10 {
+                // Phase-desync jitter `[w-4, w]` breaks 200-worker 25.0s lockstep waves
+                // hitting `BlockingGate(8)` with 0ms blind gap between long polls.
+                let span = 5u64;
+                let offset = (std::hash::BuildHasher::hash_one(
+                    &std::collections::hash_map::RandomState::new(),
+                    self.client.worker_id(),
+                ) % span) as u8;
+                self.settings.claim_wait_secs.saturating_sub(offset)
+            } else {
+                self.settings.claim_wait_secs
+            };
             let request = ClaimRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),
-                wait_secs: self.settings.claim_wait_secs,
+                wait_secs,
                 memory_tier: self.profile.memory_tier,
                 free_ram_mb: self.claimable_memory_mb(),
                 capabilities,
@@ -1119,7 +1131,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         };
         let halt = || lease_over() || leaving();
         let mut backoff = self.backoff();
-        let mut next = None;
+        // Fresh upload (rounds == 0): start optimistically with chunk 0 to eliminate
+        // one full cross-network probe RTT + SQLite write lock; probe only on resume.
+        let mut next = (upload.rounds == 0).then_some(0);
         loop {
             if lease_over() {
                 return Err(NotSent::LeaseOver);

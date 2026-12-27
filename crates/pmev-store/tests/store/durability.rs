@@ -166,7 +166,7 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 6);
     assert_eq!(f.store.lease_history(LANE, "done").unwrap(), history);
     assert_eq!(f.store.job_status(LANE, "done").unwrap(), Some(status));
     let waiting = f.store.waiting_jobs(LANE, None, 10, T0).unwrap();
@@ -309,6 +309,29 @@ fn pruning_is_explicit_and_keeps_shared_payloads() {
 }
 
 #[test]
+fn striped_prune_and_sweep_handle_many_files_and_optimize() {
+    let f = Fixture::new();
+    f.enqueue("live");
+    // Limit 0 and idle windows must be no-ops.
+    assert_eq!(f.store.prune_settled(T0 + 10, 0).unwrap(), []);
+    assert_eq!(f.store.prune_settled(T0 + 10, 128).unwrap(), []);
+
+    // Create 40 orphan blobs spanning all 16 payload lock stripes and multiple chunks.
+    let blobs_dir = f.dir.path().join("blobs/payloads");
+    for i in 0..40u32 {
+        fs::write(
+            blobs_dir.join(format!("{}.zst", sha(&format!("orphan-{i}")))),
+            b"x",
+        )
+        .unwrap();
+    }
+    assert_eq!(f.store.sweep_payloads().unwrap(), 40);
+    f.store.load_payload(LANE, "live").unwrap();
+    f.store.optimize().unwrap();
+    f.store.integrity_check().unwrap();
+}
+
+#[test]
 fn payloads_of_another_encoding_are_compared_by_content() {
     let f = Fixture::new();
     f.enqueue("r");
@@ -363,7 +386,7 @@ fn refuses_shared_foreign_and_newer_databases() {
         open(dir.path()),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 3
+            supported: 4
         })
     );
 

@@ -325,10 +325,45 @@ impl Store {
         let now = int(now_ms)?;
         let worker_id = worker_id.to_owned();
         self.write(Durability::Normal, move |conn, _| {
-            conn.prepare_cached("UPDATE workers SET last_seen_at_ms = ?2 WHERE worker_id = ?1")?
-                .execute(params![worker_id, now])?;
+            conn.prepare_cached(
+                "UPDATE workers SET last_seen_at_ms = ?2
+                 WHERE worker_id = ?1 AND last_seen_at_ms <> ?2",
+            )?
+            .execute(params![worker_id, now])?;
             trust_state(conn, &worker_id)
         })
+    }
+
+    /// Heartbeat fast-path: checks live `trust_state` and `last_seen_at_ms` through the
+    /// lock-free `ReaderPool` first, skipping the `WriterLoop` transaction whenever the
+    /// worker was already touched within `min_interval_ms`. Always reflects immediate
+    /// `TrustState::Quarantined` transitions with zero staleness.
+    pub fn touch_worker_throttled(
+        &self,
+        worker_id: &str,
+        now_ms: u64,
+        min_interval_ms: u64,
+    ) -> Result<TrustState> {
+        let _ = int(now_ms)?;
+        let seen: Option<(String, i64)> = self.read_single(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT trust_state, last_seen_at_ms FROM workers WHERE worker_id = ?1",
+                )?
+                .query_row([worker_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?)
+        })?;
+        let Some((state_text, last_seen_raw)) = seen else {
+            return Err(StoreError::UnknownWorker);
+        };
+        let state: TrustState = parse_enum(state_text)?;
+        let last_seen = uint(last_seen_raw);
+        if state == TrustState::Quarantined
+            || (now_ms >= last_seen && now_ms.saturating_sub(last_seen) < min_interval_ms)
+        {
+            return Ok(state);
+        }
+        self.touch_worker(worker_id, now_ms)
     }
 
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {

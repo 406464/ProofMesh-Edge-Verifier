@@ -1993,6 +1993,206 @@ async fn repeated_invalid_certificates_pause_formal_work() {
 }
 
 #[tokio::test]
+async fn pending_unverified_certificates_cap_pauses_untrusted_formal_claims_only() {
+    let central = |c: &mut EdgeConfig| c.central_members = ["member-2".to_owned()].into();
+    let rig = rig_with(EdgeHooks::default(), central).await;
+    let (untrusted, trusted_center) = (rig.node(1).await, rig.node(2).await);
+    let plain = kproof(100);
+
+    // 1. Untrusted member-1 uploads 4 unverified certificates (without center review).
+    for n in 0..5 {
+        rig.enqueue(&format!("u{n}"));
+    }
+    for _ in 0..4 {
+        let lease = untrusted.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        let answer = untrusted
+            .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+            .await;
+        assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    }
+    assert_eq!(rig.store.pending_certificates("member-1"), Ok(4));
+
+    // 5th formal claim from untrusted member-1 MUST be paused (MAX_PENDING_CERTS_PER_MEMBER = 4).
+    assert_eq!(untrusted.claim_for(1, "lean4:l1").await.0, 204);
+
+    // Drafts remain available for member-1.
+    let draft = lean_payload("u-draft", DRAFT_CAPABILITY, GOOD);
+    rig.enqueue_as(draft, JobSchedule::default());
+    assert_eq!(untrusted.claim_for(5, DRAFT_CAPABILITY).await.0, 200);
+
+    // 2. Trusted central member-2 is NEVER capped even past 4 pending unverified certs.
+    for n in 0..5 {
+        rig.enqueue(&format!("c{n}"));
+    }
+    for _ in 0..5 {
+        let lease = trusted_center.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        let answer = trusted_center
+            .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+            .await;
+        assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    }
+    assert_eq!(rig.store.pending_certificates("member-2"), Ok(5));
+}
+
+#[tokio::test]
+async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker() {
+    async fn register_32core(rig: &Rig, number: u8) -> Node<'_> {
+        let node = rig.stranger(number, "trusted_verifier");
+        let mut hb = heartbeat(&node.worker_id, true);
+        hb.profile.as_mut().unwrap().cpu_logical_cores = 32;
+        assert_eq!(node.json(PATH_HEARTBEAT, &hb).await.0, 200);
+        node
+    }
+    fn settle_passed(rig: &Rig, lease_id: &str) {
+        let real = rig.store.find_lease(lease_id).unwrap().unwrap().lease;
+        let job = rig.store.job("L1", &real.request_id).unwrap().unwrap();
+        let receipt = Receipt::from_request_and_lease(
+            &job.request,
+            &real.execution_lease(),
+            Outcome::Passed,
+            None,
+            true,
+            None,
+        );
+        let verdict = Verdict::Signed(signer(&rig.dir).sign(&receipt).unwrap());
+        rig.store
+            .complete(&real.lease_ref(), &real.worker_id, verdict, now_ms())
+            .unwrap();
+    }
+
+    let rig = rig().await;
+    let plain = kproof(100);
+
+    // Quadrant 1: Brand-new 32-core Sybil (0 verified accepted certs) stays pinned at 4.
+    let donor = register_32core(&rig, 1).await;
+    for n in 0..5 {
+        rig.enqueue(&format!("syb-{n}"));
+    }
+    let mut syb_leases = Vec::new();
+    for _ in 0..4 {
+        let lease = donor.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        syb_leases.push(lease.lease_id);
+    }
+    assert_eq!(donor.claim_for(1, "lean4:l1").await.0, 204);
+
+    // Quadrant 2: Settle those 4 + 6 more (total = 10 centrally-verified accepted formal certs).
+    // Clean 32-core donor (slots = 16) MUST expand cap to `clamp(16 * 2, 4, 16) = 16`.
+    for lid in &syb_leases {
+        settle_passed(&rig, lid);
+    }
+    for n in 0..6 {
+        rig.enqueue(&format!("warm-{n}"));
+        let lease = donor.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        settle_passed(&rig, &lease.lease_id);
+    }
+    // Drain the 1 remaining queued job `syb-4` first so the queue is empty and clean.
+    let extra = donor.begin().await;
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    assert_eq!(donor.submit(&extra, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+    settle_passed(&rig, &extra.lease_id);
+
+    for n in 0..17 {
+        rig.enqueue(&format!("burst-{n}"));
+    }
+    let mut burst_leases = Vec::new();
+    for _ in 0..16 {
+        let lease = donor.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        burst_leases.push(lease.lease_id);
+    }
+    assert_eq!(rig.store.pending_certificates("member-1"), Ok(16));
+    // 17th concurrent pending cert pauses at the adaptive ceiling of 16.
+    assert_eq!(donor.claim_for(1, "lean4:l1").await.0, 204);
+
+    // Quadrant 3: First-offense circuit-breaker — rejecting 1 forged cert immediately drops
+    // the donor's cap back from 16 to 4 (even after draining pending certs down to 4).
+    let bad = rig.store.find_lease(&burst_leases[0]).unwrap().unwrap().lease;
+    rig.store
+        .reject_evidence(&bad.lease_ref(), &donor.worker_id, "forged", now_ms())
+        .unwrap();
+    for lid in &burst_leases[1..12] {
+        settle_passed(&rig, lid);
+    }
+    assert_eq!(rig.store.pending_certificates("member-1"), Ok(4));
+    assert_eq!(rig.store.invalid_certificates("member-1", 0), Ok(1));
+    assert_eq!(
+        donor.claim_for(1, "lean4:l1").await.0,
+        204,
+        "first invalid cert must immediately trip circuit-breaker back to cap = 4"
+    );
+
+    // Quadrant 4: Cooldown / slow-lane member (0 invalid certs, 10 accepted certs, 32 cores,
+    // but 1 unconfirmed timeout awaiting center adjudication) MUST stay pinned at cap = 4.
+    let cooldown = register_32core(&rig, 2).await;
+    // Drain the 2 leftover jobs (`burst-16` + rejected `burst-0`) via `cooldown` first.
+    for _ in 0..2 {
+        let lease = cooldown.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        settle_passed(&rig, &lease.lease_id);
+    }
+    for n in 0..8 {
+        rig.enqueue(&format!("cd-ok-{n}"));
+        let lease = cooldown.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        settle_passed(&rig, &lease.lease_id);
+    }
+    assert_eq!(
+        rig.store.has_verified_accepted_certificates("member-2", 0, 10),
+        Ok(true)
+    );
+    // Inject 1 wall-clock-elapsed unconfirmed timeout (timeout_secs = 1 -> >= 900 ms elapsed).
+    let to_sched = JobSchedule {
+        timeout_secs: 1,
+        ..JobSchedule::default()
+    };
+    rig.enqueue_as(lean_payload("cd-to", "lean4:l1", GOOD), to_sched);
+    let to_lease = cooldown.begin().await;
+    let to_real = rig.store.find_lease(&to_lease.lease_id).unwrap().unwrap().lease;
+    rig.store
+        .submit(
+            pmev_store::Submission {
+                lease: to_real.lease_ref(),
+                worker_id: cooldown.worker_id.clone(),
+                digest: sha(b"cd-timeout"),
+                report: WorkerReport::InfraFault {
+                    failure_class: FailureClass::Timeout,
+                    detail: Some("timed out".into()),
+                },
+            },
+            now_ms() + 1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        rig.store.member_fault_status("member-2", 0, 5).unwrap().unconfirmed_timeouts,
+        1
+    );
+    // Cooldown member may upload up to base cap 4, and MUST pause on the 5th.
+    for n in 0..5 {
+        rig.enqueue(&format!("cd-pend-{n}"));
+    }
+    for _ in 0..4 {
+        let lease = cooldown.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+    }
+    assert_eq!(rig.store.pending_certificates("member-2"), Ok(4));
+    assert_eq!(
+        cooldown.claim_for(1, "lean4:l1").await.0,
+        204,
+        "member in cooldown watch must NOT receive adaptive expansion"
+    );
+}
+
+#[tokio::test]
 async fn floods_are_slowed_down_per_node_and_per_source() {
     let rig = rig_with(EdgeHooks::default(), |c| c.worker_per_minute = 6).await;
     let (one, two) = (rig.stranger(1, "verifier"), rig.stranger(2, "verifier"));
@@ -2328,4 +2528,113 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
     assert!(new
         .rendered()
         .contains("pmev_outdated_trust_root_nodes 0\n"));
+}
+
+#[tokio::test]
+async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33() {
+    async fn register_32core(rig: &Rig, number: u8) -> Node<'_> {
+        let node = rig.stranger(number, "trusted_verifier");
+        let mut hb = heartbeat(&node.worker_id, true);
+        hb.profile.as_mut().unwrap().cpu_logical_cores = 32;
+        assert_eq!(node.json(PATH_HEARTBEAT, &hb).await.0, 200);
+        node
+    }
+    fn settle_passed(rig: &Rig, lease_id: &str) {
+        let real = rig.store.find_lease(lease_id).unwrap().unwrap().lease;
+        let job = rig.store.job("L1", &real.request_id).unwrap().unwrap();
+        let receipt = Receipt::from_request_and_lease(
+            &job.request,
+            &real.execution_lease(),
+            Outcome::Passed,
+            None,
+            true,
+            None,
+        );
+        let verdict = Verdict::Signed(signer(&rig.dir).sign(&receipt).unwrap());
+        rig.store
+            .complete(&real.lease_ref(), &real.worker_id, verdict, now_ms())
+            .unwrap();
+    }
+
+    let rig = rig().await;
+    let plain = kproof(100);
+    let gray = register_32core(&rig, 1).await;
+    let honest = rig.node(2).await;
+
+    // 1. Warm gray-hat 32-core donor with 10 clean passes so it initially earns W8 cap = 16.
+    for n in 0..10 {
+        rig.enqueue(&format!("gh-warm-{n}"));
+        let lease = gray.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        settle_passed(&rig, &lease.lease_id);
+    }
+
+    // 2. First countable fault (`faults = 1 < 5`): MUST immediately revoke W8 cap back to 4
+    //    without banning formal claims below 4 pending certs.
+    rig.enqueue("gh-fault-0");
+    let f0 = gray.begin().await;
+    let fault = EdgeResult::InfraFault(InfraFaultReport {
+        failure_class: FailureClass::Environment,
+        detail: None,
+    });
+    assert_eq!(gray.submit(&f0, fault, &[]).await.0, 200);
+
+    for n in 0..5 {
+        rig.enqueue(&format!("gh-pend-{n}"));
+    }
+    let mut pend_ids = Vec::new();
+    for _ in 0..4 {
+        let lease = gray.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        pend_ids.push(lease.lease_id);
+    }
+    assert_eq!(rig.store.pending_certificates("member-1"), Ok(4));
+    assert_eq!(
+        gray.claim_for(1, "lean4:l1").await.0,
+        204,
+        "1st countable fault must immediately strip W8 adaptive cap back to 4"
+    );
+    for lid in &pend_ids {
+        settle_passed(&rig, lid);
+    }
+
+    // 3. Push gray-hat from 1/15 to 6/20 (30.0% fault rate: strictly inside the 25%..50% band
+    //    that escaped the old >=50% threshold) -> hardened D33 MUST pause formal work!
+    for k in 1..=5 {
+        rig.enqueue(&format!("gh-fault-{k}"));
+        let fk = gray.begin().await;
+        let fault = EdgeResult::InfraFault(InfraFaultReport {
+            failure_class: FailureClass::Environment,
+            detail: None,
+        });
+        assert_eq!(gray.submit(&fk, fault, &[]).await.0, 200);
+    }
+    let recent = rig.store.member_faults("member-1", 0).unwrap();
+    assert_eq!(recent.faults, 6);
+    assert!(
+        recent.faults * 4 > recent.runs && recent.faults * 2 < recent.runs,
+        "must sit strictly in the 25%..50% gray-hat band: {recent:?}"
+    );
+    rig.enqueue("gh-after-ban");
+    assert_eq!(
+        gray.claim_for(1, "lean4:l1").await.0,
+        204,
+        "gray-hat in 25%..50% fault band MUST be paused by hardened D33"
+    );
+
+    // 4. Honest co-located worker (`member-2`) with 1 transient fault (<5) suffers 0 false ban.
+    let hf = honest.begin().await;
+    let fault = EdgeResult::InfraFault(InfraFaultReport {
+        failure_class: FailureClass::Environment,
+        detail: None,
+    });
+    assert_eq!(honest.submit(&hf, fault, &[]).await.0, 200);
+    rig.enqueue("honest-still-ok");
+    assert_eq!(
+        honest.claim_for(1, "lean4:l1").await.0,
+        200,
+        "honest worker with 1 transient fault must continue receiving formal work"
+    );
 }

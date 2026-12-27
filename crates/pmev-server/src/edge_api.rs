@@ -31,6 +31,7 @@ pub use vault::Vault;
 
 use crate::config::{validate_artifact_base_url, ConfigError, ConnectionLimits, Env, LaneConfig};
 use crate::http_util::{read_body, stopped, ApiError, BlockingGate};
+use crate::internal_api::StatusWaiters;
 use crate::metrics::{FormalLimit, Metrics};
 use crate::now_ms;
 use crate::scheduling::{fault_rate_exceeded, Advice, Scheduler, FAULT_WINDOW_MS};
@@ -97,6 +98,54 @@ const EDGE_ATTEMPT: u32 = 1;
 /// until the oldest one is over.
 const MAX_INVALID_CERTIFICATES: u32 = 3;
 const INVALID_CERTIFICATE_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// Anti-forged-certificate-flood cap: baseline limit of unverified `.kproof` certificates
+/// simultaneously awaiting central review per untrusted member. Trusted central machines
+/// are never capped.
+const BASE_MAX_PENDING_CERTS: u32 = 4;
+/// Adaptive ceiling for proven clean multi-slot donor members (e.g., 32–44 core community
+/// servers). Prevents Little's Law (`L = lambda * W`) throttling while keeping brand-new,
+/// small, suspect, or cooldown members pinned at `BASE_MAX_PENDING_CERTS`.
+const ADAPTIVE_MAX_PENDING_CERTS: u32 = 16;
+/// 24-hour cleanliness and verified-work window for adaptive donor cap expansion.
+const ADAPTIVE_DONOR_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// Minimum centrally-verified accepted formal certificates in the last 24h required
+/// before an untrusted member may expand past `BASE_MAX_PENDING_CERTS` (blocks Sybils).
+const ADAPTIVE_MIN_VERIFIED_ACCEPTED: u32 = 10;
+/// Minimum reported worker concurrency slots before adaptive expansion engages.
+const ADAPTIVE_MIN_SLOTS: u32 = 4;
+
+/// Dynamic in-flight unverified certificate cap for an untrusted member.
+///
+/// Defaults to [`BASE_MAX_PENDING_CERTS`] (4) for all members. Expands up to
+/// `(slots * 2).clamp(4, 16)` ONLY when ALL four anti-Sybil conditions hold:
+///   1. Zero rejected certificates in the last 24h (`invalid_24h == 0`, instant
+///      first-offense circuit-breaker drops back to 4 on the very first forged cert);
+///   2. At least 10 centrally-verified accepted formal certificates in the last 24h
+///      (`has_min_verified_24h == true`, blocks brand-new Sybil accounts);
+///   3. Member is NOT in slow-lane or cooldown (`!in_slow_or_cooldown`);
+///   4. Reported concurrency slots >= 4 (`slots >= 4`).
+fn pending_certificates_cap(
+    slots: u32,
+    invalid_24h: u32,
+    has_min_verified_24h: bool,
+    in_slow_or_cooldown: bool,
+) -> u32 {
+    if invalid_24h == 0
+        && has_min_verified_24h
+        && !in_slow_or_cooldown
+        && slots >= ADAPTIVE_MIN_SLOTS
+    {
+        slots
+            .saturating_mul(2)
+            .clamp(BASE_MAX_PENDING_CERTS, ADAPTIVE_MAX_PENDING_CERTS)
+    } else {
+        BASE_MAX_PENDING_CERTS
+    }
+}
+/// R1 Byzantine pending-timeout blackhole cap: an untrusted member with this many
+/// wall-clock-elapsed formal `timeout` reports still awaiting trusted center adjudication
+/// pauses formal claims until the center confirms or disproves at least one.
+const MAX_UNCONFIRMED_TIMEOUTS: u32 = 3;
 /// Leases one node may hold at once.
 const MAX_ACTIVE_LEASES: u16 = 16;
 /// A role checked this recently is good enough to hand out a job.
@@ -109,12 +158,18 @@ const MAX_UPLOADS: usize = 16;
 /// A member with many nodes must not take all of them.
 const MAX_MEMBER_UPLOADS: usize = 4;
 /// Announced sizes of all unfinished uploads in chunks together.
-const CHUNKED_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Bounded to 1.5 GiB (6 concurrent max-size 256 MiB formal proofs or 400+ typical proofs)
+/// so chunked uploads cannot over-subscribe a shared 6 GiB center tmpfs alongside
+/// Vault (512 MiB), Custody (1 GiB), header snapshots, and SQLite/payloads.
+const CHUNKED_UPLOAD_BYTES: u64 = 1_536 * 1024 * 1024;
 /// Slowest uplink that is given the time for a certificate, see decision D36.
 const UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
 /// Before a job is offered again after the store failed on it.
 const TROUBLE_PAUSE_MS: u64 = 5_000;
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Vault & dead-chunk sweep interval. Running every 5 minutes (down from 60 minutes)
+/// closes the 59-minute unbounded Vault burst overshoot window so `MAX_VAULT_BYTES`
+/// (512 MiB) actively protects a shared 6 GiB tmpfs during submission spikes.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Frequent eviction of stale in-memory P2P peer IPs (Audit MEDIUM #7).
 const P2P_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 const PACK_RETRY: Duration = Duration::from_secs(300);
@@ -426,6 +481,8 @@ pub struct Center {
 #[derive(Default)]
 pub struct EdgeHooks {
     pub review: Option<Arc<dyn FinalReview>>,
+    /// Optional targeted `/v1/status` long-poll wakeup registry.
+    pub status_waiters: Option<Arc<StatusWaiters>>,
     /// Trusted central checkers by environment id. Canaries are confirmed with them
     /// before use, so environments without one get none.
     ///
@@ -435,6 +492,8 @@ pub struct EdgeHooks {
     pub checkers: Checkers,
     /// Optional Strategy-B verified module source & dependency catalog (D38).
     pub module_catalog: Option<Arc<ModuleIndexCatalog>>,
+    /// Optional shared settler notification so enqueue-time guard rejections wake `Settler`.
+    pub settle: Option<Arc<Notify>>,
 }
 
 // ------------------------------------------------------------------ errors
@@ -523,7 +582,7 @@ impl From<StoreError> for EdgeError {
             StoreError::Invalid(_) | StoreError::VerdictNotPermitted(_) => Self::INVALID,
             // Send a heartbeat with a profile first.
             StoreError::UnknownWorker => Self::busy(5),
-            StoreError::Busy | StoreError::Closed => Self::busy(2),
+            StoreError::Busy | StoreError::ReadTimeout | StoreError::Closed => Self::busy(2),
             // The operator is told once, elsewhere.
             StoreError::DatabaseCorrupt(_) => Self::busy(60),
             StoreError::Corrupt(_)
@@ -643,6 +702,7 @@ struct Edge {
     judge: Arc<Notify>,
     handles: Handles,
     wake: Arc<Notify>,
+    status_waiters: Option<Arc<StatusWaiters>>,
     metrics: Arc<Metrics>,
     shutdown: watch::Receiver<bool>,
 }
@@ -725,7 +785,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let handles =
         Handles::open(&state_dir.join("edge").join("handle.key")).map_err(EdgeSetupError::Io)?;
     let settler = Settler::new(store.clone(), state_dir, lanes)
-        .map(Arc::new)
+        .map(|s| Arc::new(s.with_status_waiters(hooks.status_waiters.clone())))
         .map_err(EdgeSetupError::Signer)?;
     let mut served: Vec<EdgeLane> = Vec::new();
     for lane in lanes {
@@ -832,7 +892,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         desk.clone(),
         wake.clone(),
     ));
-    let settle = Arc::new(Notify::new());
+    let settle = hooks.settle.unwrap_or_else(|| Arc::new(Notify::new()));
     let edge = Arc::new(Edge {
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
@@ -867,6 +927,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         judge: judge.clone(),
         handles,
         wake: wake.clone(),
+        status_waiters: hooks.status_waiters,
         metrics,
         shutdown: shutdown.clone(),
         store: store.clone(),
@@ -1374,9 +1435,13 @@ impl Edge {
     }
 
     /// Tell whoever has to act on a new state.
-    fn announce(&self, outcome: &SubmitOutcome) {
+    fn announce(&self, request_id: &str, outcome: &SubmitOutcome) {
         match outcome {
-            SubmitOutcome::DraftCompleted => {}
+            SubmitOutcome::DraftCompleted => {
+                if let Some(waiters) = &self.status_waiters {
+                    waiters.notify_request(request_id);
+                }
+            }
             SubmitOutcome::NeedsReceipt { .. } => self.settle.notify_one(),
             SubmitOutcome::VerifyingCentral => {
                 if let Some(review) = &self.review {
@@ -1471,7 +1536,13 @@ async fn heartbeat(
                 },
                 now_ms(),
             ),
-            None => store.touch_worker(&worker_id, now_ms()),
+            None => {
+                // Edge heartbeats arrive every 15 s while `ONLINE_WINDOW_MS` is 120 s;
+                // throttling `last_seen_at_ms` DB writes to 30 s cuts heartbeat writer ops
+                // in half while still reading live `TrustState::Quarantined` every call.
+                const WORKER_TOUCH_THROTTLE_MS: u64 = 30_000;
+                store.touch_worker_throttled(&worker_id, now_ms(), WORKER_TOUCH_THROTTLE_MS)
+            }
         };
         match result {
             Ok(TrustState::Quarantined) => Ok((Some(TrustState::Quarantined), Advice::default())),
@@ -1491,7 +1562,7 @@ async fn heartbeat(
     // D37 §4 / Audit HIGH #2: P2P peer lists are handed out ONLY with dispatched
     // ClaimAssignments, never on heartbeat prewarm_packs (prevents IP harvesting
     // and avoids blocking Tokio async threads on Scheduler mutex lookups).
-    message(&heartbeat_answer(
+    let mut response = message(&heartbeat_answer(
         // The only thing a node learns about its standing.
         state == Some(TrustState::Quarantined),
         state.is_none(),
@@ -1499,7 +1570,12 @@ async fn heartbeat(
         &edge.prewarm,
         min_trust_root_version,
         trust_root_base_url,
-    ))
+    ))?;
+    response.headers_mut().insert(
+        header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
+        HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
+    );
+    Ok(response)
 }
 
 // ------------------------------------------------------------------- claim
@@ -1521,18 +1597,70 @@ async fn claim(
     let until = Instant::now() + Duration::from_secs(u64::from(request.wait_secs.max(1)));
     let (store, worker_id) = (edge.store.clone(), caller.identity.worker_id.clone());
     let member_id = caller.identity.member_id.clone();
-    let (record, active, invalid, faulty) = blocking(&edge.reads, move || {
-        let now = now_ms();
-        let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
-        let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
-        let invalid = store.invalid_certificates(&member_id, since)?;
-        let since = now.saturating_sub(FAULT_WINDOW_MS);
-        let recent = store.member_faults(&member_id, since)?;
-        let faulty = fault_rate_exceeded(recent.runs, recent.faults);
-        let active = store.active_leases(&worker_id, now)?;
-        Ok((record, active, invalid, faulty))
-    })
-    .await?;
+    let central = edge.is_central(&caller.identity);
+    let (record, active, invalid, pending_certs, pending_certs_cap, faulty, slots) =
+        blocking(&edge.reads, move || {
+            let now = now_ms();
+            let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
+            let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
+            let invalid = store.invalid_certificates(&member_id, since)?;
+            let pending_certs = store.pending_certificates(&member_id)?;
+            let since = now.saturating_sub(FAULT_WINDOW_MS);
+            // Wave 12 RT-1: pass `min_faults = 1` (0 extra SQL on the 99% clean path where
+            // `total_faults == 0`; indexed ~5.8 us covering scan only when `faults >= 1`) so
+            // ANY recent countable fault immediately revokes W8 adaptive `cap > 4` expansion
+            // without triggering D33 below `MIN_FAULTS = 5`.
+            let fault_status = store.member_fault_status(&member_id, since, 1)?;
+            let faulty = fault_status.unconfirmed_timeouts >= MAX_UNCONFIRMED_TIMEOUTS
+                || fault_status
+                    .faults
+                    .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
+            let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
+            let slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
+            let in_slow_or_cooldown = invalid > 0
+                || faulty
+                || fault_status.unconfirmed_timeouts > 0
+                || has_recent_faults;
+            // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
+            // central/small/cooldown) and run 0 extra SQLite queries. Only clean multi-slot
+            // untrusted donors reaching the base cap of 4 pay the indexed 24h check (<20 us).
+            let pending_certs_cap = if !central
+                && pending_certs >= BASE_MAX_PENDING_CERTS
+                && !in_slow_or_cooldown
+                && slots >= ADAPTIVE_MIN_SLOTS
+            {
+                let donor_since = now.saturating_sub(ADAPTIVE_DONOR_WINDOW_MS);
+                let invalid_24h = store.invalid_certificates(&member_id, donor_since)?;
+                let has_min_verified_24h = if invalid_24h == 0 {
+                    store.has_verified_accepted_certificates(
+                        &member_id,
+                        donor_since,
+                        ADAPTIVE_MIN_VERIFIED_ACCEPTED,
+                    )?
+                } else {
+                    false
+                };
+                pending_certificates_cap(
+                    slots,
+                    invalid_24h,
+                    has_min_verified_24h,
+                    in_slow_or_cooldown,
+                )
+            } else {
+                BASE_MAX_PENDING_CERTS
+            };
+            let active = store.active_leases(&worker_id, now)?;
+            Ok((
+                record,
+                active,
+                invalid,
+                pending_certs,
+                pending_certs_cap,
+                faulty,
+                slots,
+            ))
+        })
+        .await?;
     if record.trust_state == TrustState::Quarantined {
         edge.p2p.remove(&caller.identity.worker_id);
         return Err(EdgeError::QUARANTINED);
@@ -1541,13 +1669,11 @@ async fn claim(
         // The center spends minutes on each certificate, valid or not.
         (
             FormalLimit::Certificates,
-            invalid >= MAX_INVALID_CERTIFICATES,
+            invalid >= MAX_INVALID_CERTIFICATES
+                || (!central && pending_certs >= pending_certs_cap),
         ),
         // The center keeps its own machines in order, and their results are final.
-        (
-            FormalLimit::Faults,
-            faulty && !edge.is_central(&caller.identity),
-        ),
+        (FormalLimit::Faults, faulty && !central),
     ];
     let mut formal = caller.identity.trusted;
     for (reason, limited) in limits {
@@ -1565,12 +1691,12 @@ async fn claim(
     }
     let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
     let demand = Arc::new(Demand {
-        trusted: edge.is_central(&caller.identity),
+        trusted: central,
         worker_id: caller.identity.worker_id.clone(),
         filters: edge.filters(&caller, &request, formal, memory_cap_mb),
         memory_cap_mb,
         active_leases: active,
-        slots: u32::from(profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES)),
+        slots,
     });
     let mut shutdown = edge.shutdown.clone();
     if active >= demand.slots || memory_cap_mb < MIN_MEMORY_CAP_MB || demand.filters.is_empty() {
@@ -1608,7 +1734,12 @@ async fn claim(
             }
             Ok(Prepared::Ready(assignment)) => {
                 offer.keep();
-                return Ok(answer(StatusCode::OK, assignment));
+                let mut response = answer(StatusCode::OK, assignment);
+                response.headers_mut().insert(
+                    header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
+                    HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
+                );
+                return Ok(response);
             }
             Ok(Prepared::Refused(refusal)) => edge.refuse(offer, refusal).await?,
         }
@@ -1754,10 +1885,11 @@ impl Edge {
             })
         })
         .await;
+        let request_id = offer.claimed.job.request.request_id.clone();
         match settled {
             Ok(outcome) => {
                 offer.keep();
-                self.announce(&outcome);
+                self.announce(&request_id, &outcome);
                 Ok(())
             }
             Err(error) => {
@@ -1991,6 +2123,7 @@ async fn submit_result(
         Checked::New(submission) => {
             edge.receive_attachments(&caller, &request, upload).await?;
             let shared = edge.clone();
+            let request_id = submission.lease.request_id.clone();
             let reply = blocking(&edge.writes, move || {
                 let lease_id = submission.lease.lease_id.clone();
                 let reply = shared.store.submit(*submission, now_ms())?;
@@ -1999,7 +2132,7 @@ async fn submit_result(
             })
             .await?;
             if !reply.replayed {
-                edge.announce(&reply.outcome);
+                edge.announce(&request_id, &reply.outcome);
                 edge.judge.notify_one();
             }
             reply
@@ -2249,5 +2382,37 @@ impl Edge {
         }
         let mut parts = upload.receive(vec![spec], &self.staging).await?;
         parts.pop().ok_or(EdgeError::INVALID)
+    }
+}
+
+#[cfg(test)]
+mod adaptive_cap_tests {
+    use super::{pending_certificates_cap, ADAPTIVE_MAX_PENDING_CERTS, BASE_MAX_PENDING_CERTS};
+
+    #[test]
+    fn adaptive_pending_cert_cap_covers_all_four_quadrants() {
+        // Q1: Brand-new Sybil (even claiming 32/44 cores) stays pinned at 4 until >=10 verified.
+        assert_eq!(pending_certificates_cap(16, 0, false, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(4, 0, false, false), BASE_MAX_PENDING_CERTS);
+
+        // Q2: Proven clean multi-slot donors scale `clamp(slots * 2, 4, 16)`; small (<4) stay at 4.
+        assert_eq!(pending_certificates_cap(1, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(2, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(3, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(4, 0, true, false), 8);
+        assert_eq!(pending_certificates_cap(6, 0, true, false), 12);
+        assert_eq!(pending_certificates_cap(8, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(16, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(32, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+
+        // Q3: First-offense circuit-breaker: a single invalid cert in 24h drops straight back to 4.
+        assert_eq!(pending_certificates_cap(16, 1, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(8, 2, true, false), BASE_MAX_PENDING_CERTS);
+
+        // Q4: Slow-lane or cooldown member (including `has_recent_faults` RT-1 revocation)
+        // never gets expanded cap even with 0 invalid certs in 24h.
+        assert_eq!(pending_certificates_cap(16, 0, true, true), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(8, 0, true, true), BASE_MAX_PENDING_CERTS);
+        assert_eq!(pending_certificates_cap(4, 0, true, true), BASE_MAX_PENDING_CERTS);
     }
 }

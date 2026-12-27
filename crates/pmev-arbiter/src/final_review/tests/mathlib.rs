@@ -125,6 +125,10 @@ impl InTurn {
 }
 
 impl Kernels for InTurn {
+    fn has_secondary(&self) -> bool {
+        true
+    }
+
     fn check(
         &self,
         proof: &StagedProof,

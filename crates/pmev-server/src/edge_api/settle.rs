@@ -7,6 +7,7 @@
 use crate::app::lane_signer;
 use crate::config::LaneConfig;
 use crate::http_util::{stopped, ApiError, BlockingGate};
+use crate::internal_api::StatusWaiters;
 use crate::now_ms;
 use pmev_arbiter::receipt_signer::{receipt_worker_id, ReceiptSigner, SignerError};
 use pmev_contract::lane::LeanLane;
@@ -55,6 +56,7 @@ pub(crate) fn is_dag(request: &Request) -> bool {
 pub struct Settler {
     store: Store,
     lanes: HashMap<String, LaneKeys>,
+    status_waiters: Option<Arc<StatusWaiters>>,
 }
 
 impl Settler {
@@ -62,7 +64,13 @@ impl Settler {
         Ok(Self {
             store,
             lanes: lane_keys(state_dir, lanes)?,
+            status_waiters: None,
         })
+    }
+
+    pub fn with_status_waiters(mut self, waiters: Option<Arc<StatusWaiters>>) -> Self {
+        self.status_waiters = waiters;
+        self
     }
 
     /// Sign what an earlier process left unsigned, before leases may expire and jobs be
@@ -177,14 +185,16 @@ impl Settler {
             .signer
             .issue(&receipt)
             .map_err(|_| StoreError::Invalid("receipt cannot be signed"))?;
-        self.store
-            .complete(
-                &item.lease.lease_ref(),
-                &item.lease.worker_id,
-                Verdict::Signed(signed),
-                now_ms(),
-            )
-            .map(drop)
+        self.store.complete(
+            &item.lease.lease_ref(),
+            &item.lease.worker_id,
+            Verdict::Signed(signed),
+            now_ms(),
+        )?;
+        if let Some(waiters) = &self.status_waiters {
+            waiters.notify_request(&item.lease.request_id);
+        }
+        Ok(())
     }
 }
 

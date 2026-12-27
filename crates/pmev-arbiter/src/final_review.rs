@@ -7,6 +7,7 @@
 //! plus an optional independent secondary kernel (such as `sieve`) when configured
 //! (docs/DECISIONS.md D16 to D18, D46).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -16,6 +17,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use pmev_contract::kproof_meta::dag::{Constant, ConstantKind, KproofDag, Name};
 use pmev_contract::kproof_meta::SUBMISSION_MODULE;
 use pmev_contract::pm_v1::{
     sanitize_detail, ExecutionLease, FailureClass, LeanPayload, Outcome, Receipt, Request,
@@ -23,7 +25,7 @@ use pmev_contract::pm_v1::{
 };
 use serde_json::json;
 
-use crate::guard_v2::{guard, FrozenStatement, GuardInput, GuardedSource};
+use crate::guard_v2::{guard, FrozenStatement, FrozenTarget, GuardInput, GuardedSource};
 use crate::kernel_pool::{
     KProof, KProofError, KernelAccepted, KernelFailure, KernelFailureKind, KernelPool, StagedProof,
     Staging,
@@ -34,6 +36,11 @@ use crate::statement_lock::{Frozen, LockError};
 
 /// Samples are up to 256 MiB each and come from strangers.
 const MAX_SAVED_SAMPLES: usize = 32;
+/// Proofs up to 4 MiB (100% of observed live XUPT traffic; max observed = 3.60 MiB) run
+/// `sieve` and official `kproof-replay` concurrently to cut dual-kernel wall latency.
+/// Oversized proofs (> 4 MiB) still screen through `sieve` serially first so an adversarial
+/// DoS blob that times out or hits OOM in `sieve` does not consume an official replay slot.
+const PARALLEL_DUAL_KERNEL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// What the statement lock hands to the kernels.
 #[derive(Debug, Clone)]
@@ -77,6 +84,11 @@ impl StatementGate for CompiledStatements {
         frozen: &FrozenStatement,
         proof: &KProof,
     ) -> Result<LockedInput, LockError> {
+        // Anti-flood preflight (<0.5 ms) BEFORE invoking CenterCompiler (4–28 s of Lean):
+        // reject malformed DAGs, axiom/unsafe/sorryAx injections, and wrong-theorem replays
+        // (e.g., 466 B `1 = 1` flood payloads) with zero Lean compiler burn. Every check
+        // here is a strict necessary subset of `Frozen::lock()`, guaranteeing 0% false rejects.
+        preflight_check_proof(proof.bytes(), &frozen.targets)?;
         let central = self
             .0
             .compile(environment_id, SUBMISSION_MODULE, frozen)
@@ -93,10 +105,88 @@ impl StatementGate for CompiledStatements {
     }
 }
 
+/// Lightweight read-only `.kproof` DAG preflight executed before `StatementCompiler::compile`.
+/// Strictly mirrors the target/declaration invariants of `statement_lock::Frozen::lock`
+/// without touching any frozen file.
+fn preflight_check_proof(edge: &[u8], targets: &[FrozenTarget]) -> Result<(), LockError> {
+    if targets.is_empty() {
+        return Err(LockError::Unconfirmed("there are no targets".into()));
+    }
+    let dag = KproofDag::parse(edge).map_err(|e| LockError::Refused(e.to_string()))?;
+    for constant in dag.constants() {
+        if constant.is_axiom() {
+            return Err(LockError::Refused(format!(
+                "{} is an axiom",
+                dag.display(constant.name)
+            )));
+        }
+        if !constant.is_safe() {
+            return Err(LockError::Refused(format!(
+                "{} is unsafe or partial",
+                dag.display(constant.name)
+            )));
+        }
+    }
+    if let Some(sorry) = dag.find_name(&[Name::Str(0, "sorryAx")]) {
+        if dag.referenced_names().contains(&sorry) {
+            return Err(LockError::Refused("the file uses sorry".into()));
+        }
+    }
+    let by_name: HashMap<u32, &Constant> = dag
+        .constants()
+        .iter()
+        .map(|constant| (constant.name, constant))
+        .collect();
+    for target in targets {
+        let parts: Vec<Name<'_>> = target
+            .constant
+            .split('.')
+            .map(|part| Name::Str(0, part))
+            .collect();
+        let goal = dag
+            .find_name(&parts)
+            .and_then(|id| by_name.get(&id).copied())
+            .ok_or_else(|| LockError::Refused(format!("{} is not declared", target.constant)))?;
+        if !goal.is_theorem() {
+            return Err(LockError::Refused(format!(
+                "{} is not a theorem",
+                target.constant
+            )));
+        }
+        let expected_id = dag
+            .find_name(&[
+                Name::Str(0, "_private"),
+                Name::Str(0, SUBMISSION_MODULE),
+                Name::Num(0, &[0]),
+                Name::Str(0, &target.expected_type),
+            ])
+            .ok_or_else(|| LockError::Refused(format!("{} is missing", target.expected_type)))?;
+        let expected = by_name
+            .get(&expected_id)
+            .copied()
+            .filter(|constant| matches!(constant.kind, ConstantKind::Definition { .. }))
+            .ok_or_else(|| LockError::Refused(format!("{} is missing", target.expected_type)))?;
+        let mut goal_levels = goal.level_params.clone();
+        let mut expected_levels = expected.level_params.clone();
+        goal_levels.sort_unstable();
+        expected_levels.sort_unstable();
+        if goal_levels != expected_levels {
+            return Err(LockError::Refused(format!(
+                "{} has other universe parameters than its statement",
+                target.constant
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Official Lean kernel plus optional independent secondary kernel, so that the tests can
 /// replace them. The results carry private fields, hence nobody outside this crate can make
 /// one up.
 trait Kernels: Send + Sync {
+    /// Whether an independent secondary kernel (`sieve`) is configured.
+    fn has_secondary(&self) -> bool;
+
     /// Optional independent secondary kernel (e.g., `sieve`). `None` means official-only mode (D46).
     fn check(
         &self,
@@ -119,6 +209,9 @@ struct Pools {
 }
 
 impl Kernels for Pools {
+    fn has_secondary(&self) -> bool {
+        self.secondary.is_some()
+    }
     fn check(
         &self,
         proof: &StagedProof,
@@ -596,11 +689,34 @@ impl FinalReviewer {
                 KernelFailureKind::ProofRejected | KernelFailureKind::NotAllowed
             )
         };
-        let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
+        let (sieve, official) =
+            if self.kernels.has_secondary()
+                && locked.kernel.bytes().len() <= PARALLEL_DUAL_KERNEL_MAX_BYTES
+            {
+                let (sieve, official) = std::thread::scope(|scope| {
+                    let official_task =
+                        scope.spawn(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
+                    let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
+                    let official = official_task.join().unwrap_or_else(|_| {
+                        Err(ReplayFailure::NotChecked(KernelFailure::new(
+                            KernelFailureKind::NotChecked,
+                            "official replay worker thread panicked",
+                        )))
+                    });
+                    (sieve, official)
+                });
+                (sieve, Some(official))
+            } else {
+                (
+                    self.kernels.check(staged, &locked.roots, &guarded.imports),
+                    None,
+                )
+            };
         let Some(sieve) = sieve else {
             // Official-only mode (D46): no secondary kernel configured; guard, center statement
             // compilation, statement lock, and official Lean 4.36.0 replay decide.
-            let official = self.kernels.replay(staged, &locked.roots, &guarded.imports);
+            let official = official
+                .unwrap_or_else(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
             return match official {
                 Ok(second) => PassedEvidence::new_official_only(guarded, locked, &second)
                     .ok_or_else(|| {
@@ -624,7 +740,8 @@ impl FinalReviewer {
                 return Err(inconclusive("sieve", failure));
             }
         }
-        let official = self.kernels.replay(staged, &locked.roots, &guarded.imports);
+        let official = official
+            .unwrap_or_else(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
         match (&sieve, &official) {
             (_, Err(ReplayFailure::NotChecked(failure))) => Err(inconclusive("official", failure)),
             (Ok(first), Ok(second)) => PassedEvidence::new(guarded, locked, first, second)

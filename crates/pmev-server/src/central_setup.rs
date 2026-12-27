@@ -63,23 +63,77 @@ pub struct LibraryDir {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Resources {
-    /// Processes of each kernel, and proofs reviewed at the same time.
+    /// Review threads running at the same time (and default for `replay_workers`).
     pub workers: usize,
+    /// Resident `sieve` processes. Defaults to `1` when omitted: `sieve` holds ~99% unshareable
+    /// private heap (`USS`) yet runs 3x-5x faster than `kproof-replay`, so 1 process saturates
+    /// multi-thread review without duplicating ~3.5 GiB of private RAM per extra worker.
+    pub sieve_workers: Option<usize>,
+    /// Resident official `kproof-replay` processes. Defaults to `workers` when omitted:
+    /// `kproof-replay` shares >90% of `.olean*` mmap pages across processes, so a 2nd process
+    /// costs only ~7%-8% marginal physical RAM and hides `proofs_per_process` rotation latency.
+    pub replay_workers: Option<usize>,
+    /// Concurrent `CenterCompiler` + `CenterCanaryChecker` (`lean`) statement-compilation slots.
+    /// Defaults to `(workers / 4).clamp(1, 8)` when omitted: stays `1` on small `1..=7`-worker
+    /// hosts (preventing cold Mathlib `lean` overlap) while scaling to `4` on 16-worker hosts and
+    /// capping at `8` on 32..=64-worker servers (saving ~25.6 GiB vs 1:1 coupling at 48 workers).
+    pub compiler_parallel: Option<usize>,
     pub kernel_threads: u32,
     /// Per kernel process. Lean with Mathlib alone needs about 8 GB.
     pub kernel_memory_mb: u64,
+    /// Optional soft post-job RSS ceiling per kernel process (MiB). When strictly above the
+    /// worker's freshly-warmed baseline, exceeding it after a 300 ms allocator-purge grace
+    /// window cleanly replaces the worker without error or backoff.
+    pub kernel_recycle_memory_mb: Option<u64>,
+    /// Soft post-job RSS growth ceiling above each worker's freshly-warmed baseline (MiB).
+    /// Defaults to `2048` MiB (clamped to `kernel_memory_mb`) when omitted, preventing a single
+    /// heavy Formal proof from leaving `sieve` or `kproof-replay` bloated for hours; set `0` to
+    /// disable growth-based soft recycling.
+    pub kernel_recycle_growth_mb: Option<u64>,
     pub compiler_memory_mb: u64,
     pub startup_secs: u64,
     pub check_secs: u64,
     pub proofs_per_process: NonZeroU32,
 }
 
+impl Resources {
+    pub fn effective_sieve_workers(&self) -> usize {
+        self.sieve_workers.unwrap_or(1)
+    }
+
+    pub fn effective_replay_workers(&self) -> usize {
+        self.replay_workers.unwrap_or(self.workers)
+    }
+
+    pub fn effective_compiler_parallel(&self) -> usize {
+        self.compiler_parallel
+            .unwrap_or_else(|| (self.workers / 4).clamp(1, 8))
+    }
+
+    pub fn effective_recycle_memory_bytes(&self) -> Option<u64> {
+        self.kernel_recycle_memory_mb.map(|mb| mb << 20)
+    }
+
+    pub fn effective_recycle_growth_bytes(&self) -> Option<u64> {
+        match self.kernel_recycle_growth_mb {
+            Some(0) => None,
+            Some(mb) => Some(mb.min(self.kernel_memory_mb) << 20),
+            None => Some(2_048u64.min(self.kernel_memory_mb) << 20),
+        }
+    }
+}
+
 impl Default for Resources {
     fn default() -> Self {
         Self {
             workers: 1,
+            sieve_workers: None,
+            replay_workers: None,
+            compiler_parallel: None,
             kernel_threads: 4,
             kernel_memory_mb: 16_384,
+            kernel_recycle_memory_mb: None,
+            kernel_recycle_growth_mb: None,
             compiler_memory_mb: 4_096,
             startup_secs: 900,
             check_secs: 900,
@@ -154,8 +208,17 @@ impl CentralEnvironment {
         }
         let limits = &self.resources;
         if !(1..=64).contains(&limits.workers)
+            || !(1..=64).contains(&limits.effective_sieve_workers())
+            || !(1..=64).contains(&limits.effective_replay_workers())
+            || !(1..=64).contains(&limits.effective_compiler_parallel())
             || !(1..=256).contains(&limits.kernel_threads)
             || !(256..=1 << 20).contains(&limits.kernel_memory_mb)
+            || !limits
+                .kernel_recycle_memory_mb
+                .is_none_or(|mb| (256..=limits.kernel_memory_mb).contains(&mb))
+            || !limits
+                .kernel_recycle_growth_mb
+                .is_none_or(|mb| mb == 0 || (64..=limits.kernel_memory_mb).contains(&mb))
             || !(256..=1 << 20).contains(&limits.compiler_memory_mb)
             || !(1..=86_400).contains(&limits.startup_secs)
             || !(1..=86_400).contains(&limits.check_secs)
@@ -284,7 +347,7 @@ fn prepare(
         &directory.join("compiler"),
         CompilerLimits {
             memory_bytes: resources.compiler_memory_mb << 20,
-            parallel: resources.workers,
+            parallel: resources.effective_compiler_parallel(),
             ..CompilerLimits::default()
         },
         stop.clone(),
@@ -298,7 +361,8 @@ fn prepare(
             ..CanaryCheckerLimits::default()
         },
         stop.clone(),
-    )?;
+    )?
+    .with_compile_gate(compiler.compile_gate());
 
     let samples = directory.join("disagreements");
     std::fs::create_dir_all(&samples).map_err(|error| format!("sample directory: {error}"))?;
@@ -306,8 +370,8 @@ fn prepare(
         .map_err(|error| format!("staging directory: {error}"))?;
     let base =
         Arc::new(BaseInventory::new(toolchain, base).map_err(|error| format!("base: {error}"))?);
-    let limits = PoolLimits {
-        workers: resources.workers,
+    let base_limits = PoolLimits {
+        workers: resources.effective_replay_workers(),
         max_waiting: REVIEW_QUEUE,
         queue_timeout: Duration::from_secs(resources.check_secs),
         startup_timeout: Duration::from_secs(resources.startup_secs),
@@ -315,17 +379,21 @@ fn prepare(
         ping_interval: Duration::from_secs(60),
         ping_timeout: Duration::from_secs(30),
         memory_limit_bytes: resources.kernel_memory_mb << 20,
+        recycle_memory_bytes: resources.effective_recycle_memory_bytes(),
+        recycle_growth_bytes: resources.effective_recycle_growth_bytes(),
         backoff_min: Duration::from_secs(1),
         backoff_max: Duration::from_secs(300),
     };
     let sieve = match &environment.sieve {
         Some(program) => {
+            let mut sieve_limits = base_limits.clone();
+            sieve_limits.workers = resources.effective_sieve_workers();
             let config = KernelConfig {
                 program: program.program.clone(),
                 program_sha256: program.sha256.clone(),
                 preload: environment.preload.clone(),
                 threads: resources.kernel_threads,
-                limits: limits.clone(),
+                limits: sieve_limits,
             };
             let pool = KernelPool::start(config, base.clone(), staging.clone())
                 .map_err(|error| format!("sieve: {error}"))?;
@@ -347,7 +415,7 @@ fn prepare(
         toolchain: environment.lean.clone(),
         preload: environment.preload.clone(),
         proofs_per_process: resources.proofs_per_process,
-        limits,
+        limits: base_limits,
     };
     let official = Arc::new(
         ReplayPool::start(official, base, &staging)
@@ -527,6 +595,14 @@ mod tests {
         }
         for resources in [
             serde_json::json!({ "workers": 0 }),
+            serde_json::json!({ "sieve_workers": 0 }),
+            serde_json::json!({ "replay_workers": 0 }),
+            serde_json::json!({ "compiler_parallel": 0 }),
+            serde_json::json!({ "sieve_workers": 65 }),
+            serde_json::json!({ "kernel_recycle_memory_mb": 128 }),
+            serde_json::json!({ "kernel_memory_mb": 4096, "kernel_recycle_memory_mb": 8192 }),
+            serde_json::json!({ "kernel_recycle_growth_mb": 32 }),
+            serde_json::json!({ "kernel_memory_mb": 4096, "kernel_recycle_growth_mb": 8192 }),
             serde_json::json!({ "check_secs": 0 }),
             serde_json::json!({ "proofs_per_process": 0 }),
             serde_json::json!({ "proofs_per_process": 100_000 }),
@@ -535,6 +611,65 @@ mod tests {
             let mut value = environment();
             value["resources"] = resources.clone();
             assert!(check(value).is_err(), "{resources}");
+        }
+    }
+
+    #[test]
+    fn decoupled_pool_resources_default_to_low_memory_asymmetric_sizing() {
+        let mut value = environment();
+        value["resources"] = serde_json::json!({ "workers": 2 });
+        let parsed: CentralEnvironment = serde_json::from_value(value).unwrap();
+        parsed.check().unwrap();
+        assert_eq!(parsed.resources.effective_sieve_workers(), 1);
+        assert_eq!(parsed.resources.effective_replay_workers(), 2);
+        assert_eq!(parsed.resources.effective_compiler_parallel(), 1);
+        assert_eq!(parsed.resources.effective_recycle_memory_bytes(), None);
+        assert_eq!(
+            parsed.resources.effective_recycle_growth_bytes(),
+            Some(2_048 << 20)
+        );
+
+        let mut explicit = environment();
+        explicit["resources"] = serde_json::json!({
+            "workers": 4,
+            "sieve_workers": 2,
+            "replay_workers": 3,
+            "compiler_parallel": 2,
+            "kernel_memory_mb": 12288,
+            "kernel_recycle_memory_mb": 6144,
+            "kernel_recycle_growth_mb": 0
+        });
+        let parsed2: CentralEnvironment = serde_json::from_value(explicit).unwrap();
+        parsed2.check().unwrap();
+        assert_eq!(parsed2.resources.effective_sieve_workers(), 2);
+        assert_eq!(parsed2.resources.effective_replay_workers(), 3);
+        assert_eq!(parsed2.resources.effective_compiler_parallel(), 2);
+        assert_eq!(
+            parsed2.resources.effective_recycle_memory_bytes(),
+            Some(6_144 << 20)
+        );
+        assert_eq!(parsed2.resources.effective_recycle_growth_bytes(), None);
+
+        for (workers, expected_compiler_parallel) in [
+            (1, 1),
+            (2, 1),
+            (4, 1),
+            (7, 1),
+            (8, 2),
+            (16, 4),
+            (32, 8),
+            (48, 8),
+            (64, 8),
+        ] {
+            let mut scaled = environment();
+            scaled["resources"] = serde_json::json!({ "workers": workers });
+            let parsed_scaled: CentralEnvironment = serde_json::from_value(scaled).unwrap();
+            parsed_scaled.check().unwrap();
+            assert_eq!(
+                parsed_scaled.resources.effective_compiler_parallel(),
+                expected_compiler_parallel,
+                "workers={workers}"
+            );
         }
     }
 

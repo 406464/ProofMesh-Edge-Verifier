@@ -92,6 +92,10 @@ impl HostAuth {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            // Strictly below Caddy/Host 60s idle timeout to eliminate half-closed socket 503s.
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(16)
             .timeout(HOST_TIMEOUT)
             .build()?;
         Ok(Self {
