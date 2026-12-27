@@ -144,6 +144,7 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
              DROP INDEX idx_jobs_dispatch;
              DROP INDEX idx_jobs_waiting;
              ALTER TABLE jobs DROP COLUMN queue_at_ms;
+             ALTER TABLE workers DROP COLUMN client_version;
              CREATE INDEX idx_jobs_dispatch
                  ON jobs (lane_id, capability, min_memory_tier, priority DESC, created_at_ms)
                  WHERE state = 'queued' AND canary_kind IS NULL;
@@ -166,7 +167,7 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(f.store.lease_history(LANE, "done").unwrap(), history);
     assert_eq!(f.store.job_status(LANE, "done").unwrap(), Some(status));
     let waiting = f.store.waiting_jobs(LANE, None, 10, T0).unwrap();
@@ -386,7 +387,7 @@ fn refuses_shared_foreign_and_newer_databases() {
         open(dir.path()),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 6
+            supported: 7
         })
     );
 
@@ -440,4 +441,37 @@ fn unreadable_values_cannot_be_stored() {
             "{column}: {err}"
         );
     }
+}
+
+#[test]
+fn worker_client_version_persists_and_bypasses_touch_throttle_on_upgrade() {
+    let f = Fixture::new();
+    let prof = profile("ver-node", pmev_contract::tier::MemoryTier::T2_32G);
+    f.store
+        .register_worker_with_version(prof.clone(), Some("0.1.0"), T0)
+        .unwrap();
+    let rec = f.store.worker("ver-node").unwrap().unwrap();
+    assert_eq!(rec.client_version.as_deref(), Some("0.1.0"));
+    assert_eq!(rec.last_seen_at_ms, T0);
+
+    // Same version within throttle window skips the write.
+    f.store
+        .touch_worker_with_version("ver-node", Some("0.1.0"), T0 + 5_000, 30_000)
+        .unwrap();
+    let rec = f.store.worker("ver-node").unwrap().unwrap();
+    assert_eq!(rec.last_seen_at_ms, T0);
+
+    // Upgraded version inside throttle window writes immediately.
+    f.store
+        .touch_worker_with_version("ver-node", Some("0.2.0"), T0 + 6_000, 30_000)
+        .unwrap();
+    let rec = f.store.worker("ver-node").unwrap().unwrap();
+    assert_eq!(rec.client_version.as_deref(), Some("0.2.0"));
+    assert_eq!(rec.last_seen_at_ms, T0 + 6_000);
+
+    // Re-registering without a version preserves the stored version across reopen.
+    f.store.register_worker(prof, T0 + 7_000).unwrap();
+    let f = f.reopen();
+    let rec = f.store.worker("ver-node").unwrap().unwrap();
+    assert_eq!(rec.client_version.as_deref(), Some("0.2.0"));
 }

@@ -604,6 +604,8 @@ struct WorkerRow {
     worker_id: String,
     member_id: String,
     display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_version: Option<String>,
     status: &'static str,
     health_status: &'static str,
     ready: bool,
@@ -710,6 +712,13 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         worker_id: worker.profile.worker_id,
         member_id: worker.profile.member_id,
         display_name: worker.profile.display_name,
+        worker_version: worker.client_version.map(|v| {
+            if v.starts_with("pmev-") {
+                v
+            } else {
+                format!("pmev-{v}")
+            }
+        }),
         status,
         health_status,
         ready,
