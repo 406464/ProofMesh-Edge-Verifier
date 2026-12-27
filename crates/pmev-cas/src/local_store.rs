@@ -1319,11 +1319,11 @@ impl Partial {
             .ok_or_else(|| io::Error::other("partial file is closed"))?;
         // 续传期间，已校验的前缀可能损坏，或路径被换成了别的文件。
         let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || has_other_links(&metadata)
-            || verification_stamp(&metadata) != verification_stamp(&file.metadata()?)
-        {
+        if !metadata.is_file() || has_other_links(&metadata) {
             return Err(StoreError::UnsafeLayout(path));
+        }
+        if verification_stamp(&metadata) != verification_stamp(&file.metadata()?) {
+            return Err(StoreError::HashMismatch);
         }
         file.rewind()?;
         if hash_reader(&mut file)? != self.hash {

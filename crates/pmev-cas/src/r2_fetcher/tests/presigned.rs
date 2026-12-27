@@ -271,14 +271,10 @@ fn rotated_grant_reuses_verified_files_and_metadata_without_retaining_a_seed() {
     assert!(resumed.start.is_multiple_of(G));
     assert_eq!(resumed.end, new.size);
     assert!(!store.contains(&root));
-    assert!(http.is_whole_pack_cached(
-        &new, toolchain, &trust, &store
-    ));
+    assert!(http.is_whole_pack_cached(&new, toolchain, &trust, &store));
     let mut wrong = new.clone();
     wrong.manifest_size -= 1;
-    assert!(!http.is_whole_pack_cached(
-        &wrong, toolchain, &trust, &store
-    ));
+    assert!(!http.is_whole_pack_cached(&wrong, toolchain, &trust, &store));
     let error = http
         .install_whole_pack(&wrong, toolchain, &trust, &store)
         .unwrap_err();

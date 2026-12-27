@@ -953,7 +953,19 @@ impl HttpFetcher {
             if let Some(err) = extract_err {
                 return Err(err);
             }
-            stream_res?;
+            if let Err(error) = stream_res {
+                // The last verified group may contain complete files from
+                // the unfinished batch. Keep those files for the next grant,
+                // never the incomplete frame or any unverified tail bytes.
+                if let Some((files, _)) = batches.peek() {
+                    let end = window.offset() + window.data().len() as u64;
+                    let count = files.partition_point(|file| file.stored_range().end <= end);
+                    if count > 0 {
+                        install(&files[..count], &window)?;
+                    }
+                }
+                return Err(error);
+            }
         }
         self.resolve(store, modules)
     }
