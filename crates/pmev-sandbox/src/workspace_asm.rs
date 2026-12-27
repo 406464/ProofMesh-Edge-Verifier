@@ -42,7 +42,7 @@ pub enum CrossVolume {
 pub struct JobWorkspace {
     root: PathBuf,
     identity: DirIdentity,
-    names: Names,
+    names: Option<Names>,
     removed: bool,
 }
 
@@ -71,7 +71,7 @@ impl JobWorkspace {
         let workspace = Self {
             identity: dir_identity(&root).map_err(SandboxError::io("identify job directory"))?,
             root,
-            names,
+            names: Some(names),
             removed: false,
         };
         let lib = workspace.lib_dir();
@@ -88,6 +88,12 @@ impl JobWorkspace {
         Ok(workspace)
     }
 
+    /// A complete shared base never needs another insertion. Release the
+    /// case-folded path index and permanently disable additions to this view.
+    pub fn seal_library(&mut self) {
+        self.names = None;
+    }
+
     /// Adds more CAS objects to `lib`, for example modules compiled by an earlier run.
     ///
     /// Do not call it while a program is running on this workspace. The same rules as for
@@ -102,10 +108,12 @@ impl JobWorkspace {
         if self.removed {
             return Err(SandboxError::invalid("job directory was already removed"));
         }
-        let added = checked_root(cas_root).and_then(|cas_root| {
-            let dirs = self.names.reserve(entries)?;
-            self.fill(&cas_root, &dirs, entries, cross_volume)
-        });
+        let Some(names) = self.names.as_mut() else {
+            return Err(SandboxError::invalid("the library is sealed"));
+        };
+        let added = checked_root(cas_root)
+            .and_then(|root| names.reserve(entries).map(|dirs| (root, dirs)))
+            .and_then(|(root, dirs)| self.fill(&root, &dirs, entries, cross_volume));
         if added.is_err() {
             // The first error matters more. `Drop` tries again if this fails.
             let _ = self.remove_once();

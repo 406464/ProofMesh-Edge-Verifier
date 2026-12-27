@@ -236,14 +236,16 @@ fn namespace_error(capability: &'static str, source: io::Error) -> SandboxError 
 
 fn namespace_hint(sysctl: impl Fn(&str) -> Option<String>) -> &'static str {
     let is = |name, value| sysctl(name).is_some_and(|v| v.trim() == value);
-    if is("kernel/apparmor_restrict_unprivileged_userns", "1") {
+    // A nested user namespace can have a zero quota even when AppArmor allows
+    // this executable. Check explicit prohibitions before a host-wide policy flag.
+    if is("user/max_user_namespaces", "0") {
+        "set the sysctl user.max_user_namespaces to a positive number"
+    } else if is("kernel/unprivileged_userns_clone", "0") {
+        "set the sysctl kernel.unprivileged_userns_clone=1"
+    } else if is("kernel/apparmor_restrict_unprivileged_userns", "1") {
         "AppArmor restricts unprivileged user namespaces: install an AppArmor profile with \
          a `userns,` rule for the worker binary, or set the sysctl \
          kernel.apparmor_restrict_unprivileged_userns=0"
-    } else if is("kernel/unprivileged_userns_clone", "0") {
-        "set the sysctl kernel.unprivileged_userns_clone=1"
-    } else if is("user/max_user_namespaces", "0") {
-        "set the sysctl user.max_user_namespaces to a positive number"
     } else {
         "allow unprivileged user namespaces for the worker (kernel, container or LSM policy)"
     }
@@ -1657,6 +1659,24 @@ mod tests {
         // Other failures are passed on without a guess.
         let error = setup_error(Step::MountNamespace, libc::ENOMEM).to_string();
         assert!(!error.contains("sysctl"), "{error}");
+    }
+
+    #[test]
+    fn explicit_namespace_limits_take_priority_over_the_apparmor_flag() {
+        for (quota, clone, expected) in [
+            ("0", "1", "user.max_user_namespaces"),
+            ("0", "0", "user.max_user_namespaces"),
+            ("65536", "0", "kernel.unprivileged_userns_clone"),
+            ("65536", "1", "AppArmor"),
+        ] {
+            let hint = namespace_hint(|name| match name {
+                "user/max_user_namespaces" => Some(format!("{quota}\n")),
+                "kernel/unprivileged_userns_clone" => Some(format!("{clone}\n")),
+                "kernel/apparmor_restrict_unprivileged_userns" => Some("1\n".into()),
+                _ => None,
+            });
+            assert!(hint.contains(expected), "{quota} {clone}: {hint}");
+        }
     }
 
     #[test]

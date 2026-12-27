@@ -36,6 +36,9 @@ usage() {
   --component 角色,LEAN版本,SHA256,来源
                      一起安装的附件，来源是本地文件或 https:// 地址；与 --url 或 --file 同用，可重复。
                      正式档任务需要 kproof-export，没有它只接草稿任务
+  --server-url URL   首次写入中心边缘地址（HTTPS），须与 --toolchain 同用
+  --toolchain 名称=目录
+                     例如 leanprover/lean4:v4.36.0=/opt/lean。已有配置不会被覆盖
   --no-service       不安装 systemd 用户服务
   --skip-capability-check
                      缺少沙箱所需的系统能力时仍安装；worker 在补齐之前不会执行任务
@@ -122,6 +125,34 @@ namespace_reason() {
     echo "被内核、容器或 LSM 策略拒绝"
   fi
 }
+
+# 只初始化一条本机工具链。版本由 worker 在沙箱内核对，令牌仍由 enroll 保存。
+init_config() (
+  local target=$1 server=$2 name=${3%%=*} root=${3#*=} tmp
+  local dir=${target%/*}
+  [[ ! -L $dir && ! -L $target ]] || die "不通过符号链接初始化配置"
+  if [[ -f $target ]]; then
+    echo "已保留原配置 $target，忽略 --server-url 和 --toolchain。" >&2
+    return
+  fi
+  local https='^https://([a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
+  local loop='^http://(127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
+  [[ $server =~ $https || $server =~ $loop ]] || die "请给出 HTTPS 中心地址，不能包含凭据、查询或片段"
+  local port=${BASH_REMATCH[2]#:}
+  [[ -z $port ]] || ((10#$port > 0 && 10#$port <= 65535)) || die "中心端口无效"
+  [[ $name =~ ^leanprover/lean4:v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-rc[0-9]{1,6})?$ ]] ||
+    die "工具链名称应为 leanprover/lean4:vX.Y.Z 或其 -rcN 版本"
+  [[ $root == /* && ! $root =~ [[:cntrl:]] && -f $root/bin/lean && -x $root/bin/lean ]] ||
+    die "工具链目录应为绝对路径，且包含可执行的 bin/lean"
+  root=${root//\\/\\\\}
+  root=${root//\"/\\\"}
+  mkdir -p -- "$dir"
+  tmp=$(mktemp -- "$dir/.config.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '{"server_url":"%s","toolchains":{"%s":"%s"}}\n' "$server" "$name" "$root" >"$tmp"
+  # 同目录发布，若并发创建了配置，保留对方的版本。
+  ln -T -- "$tmp" "$target" || die "无法新建配置，未覆盖已有文件"
+)
 
 write_unit() {
   cat >"$1" <<'UNIT'
@@ -270,10 +301,10 @@ uninstall() {
 
 main() {
   local url="" file="" sha256="" version="" service=yes action=install purge=no check=yes
-  local bytes="" entries=()
+  local bytes="" entries=() server_url="" toolchain="" config_path
   while (($#)); do
     case $1 in
-      --url | --file | --sha256 | --version | --component)
+      --url | --file | --sha256 | --version | --component | --server-url | --toolchain)
         (($# >= 2)) || die "$1 缺少参数"
         case $1 in
           --url) url=$2 ;;
@@ -281,6 +312,8 @@ main() {
           --sha256) sha256=$2 ;;
           --version) version=$2 ;;
           --component) entries+=("$2") ;;
+        --server-url) server_url=$2 ;;
+        --toolchain) toolchain=$2 ;;
         esac
         shift
         ;;
@@ -307,6 +340,7 @@ main() {
   state_dir=$HOME/.local/state/pmev-worker
   link=$HOME/.local/bin/pmev-worker
   unit_path=$HOME/.config/systemd/user/$SERVICE
+  config_path=$HOME/.config/pmev-worker/config.json
 
   if [[ $action == uninstall ]]; then
     uninstall "$purge"
@@ -363,6 +397,10 @@ main() {
   fi
   lock_idle
   sync -- "$candidate"
+  if [[ -n $server_url || -n $toolchain ]]; then
+    [[ -n $server_url && -n $toolchain ]] || die "--server-url 与 --toolchain 须一起提供"
+    init_config "$config_path" "$server_url" "$toolchain"
+  fi
   local old set
   old=$(sha256sum 2>/dev/null <"$program" || true)
   # 先放好附件再换程序：换程序是一次改名，之前的一套始终完整。
@@ -394,6 +432,9 @@ main() {
   echo "已安装 pmev-worker $version：$program"
   echo "节点互传（P2P）默认关闭；在配置中主动开启后，其他成员的节点会看到本机的公网 IP。"
 
+  if [[ ! -f $config_path ]]; then
+    echo "启动前请先创建 $config_path，或重跑本脚本并同时指定 --server-url 与 --toolchain。仅登记令牌无法启动。" >&2
+  fi
   if [[ $service == no ]]; then
     echo "未安装服务。登记后手动运行：systemd-run --user --scope -p Delegate=yes $program start"
   elif have_user_systemd; then

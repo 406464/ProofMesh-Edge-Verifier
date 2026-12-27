@@ -381,6 +381,7 @@ fn a_job_nobody_has_the_memory_for_says_so() {
         detail: "oom".into(),
         next: ResourceDecision::Retry {
             min_tier: T1,
+            min_offer_mb: 0,
             preferred_tier: T1,
             trusted_only,
         },

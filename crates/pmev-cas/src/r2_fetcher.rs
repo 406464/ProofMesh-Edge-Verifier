@@ -3,12 +3,12 @@
 //! 对象存储与 GitHub Release 都只当作不可信的字节源，请求不携带任何凭据。
 //! 重定向由本模块逐跳检查。错误信息只含去掉查询串的地址，因为重定向目标常带临时签名。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use blake3::Hash;
@@ -63,6 +63,111 @@ fn fetch_op_pool() -> &'static mpsc::SyncSender<FetchOp> {
 }
 /// 等待数据和退避期间检查取消标志的间隔。
 const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+// 安装任务共享两组独立额度。每组允许四路并发，超过各自阈值的单件独占。
+const MAX_SLOTS: usize = 4;
+const RANGE_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_PARALLEL_FILES: usize = 16;
+const SMALL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+static RANGES: SlotBudget = SlotBudget::new();
+static WRITERS: SlotBudget = SlotBudget::new();
+
+struct SlotBudget {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+struct SlotState {
+    free: usize,
+    waiting: VecDeque<std::thread::ThreadId>,
+}
+
+struct Slots<'a> {
+    budget: &'a SlotBudget,
+    count: usize,
+}
+
+impl SlotBudget {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState {
+                free: MAX_SLOTS,
+                waiting: VecDeque::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire_range(&self, len: u64, cancel: &AtomicBool) -> Result<Slots<'_>, FetchError> {
+        self.acquire(1, len > RANGE_BYTES, cancel)
+    }
+
+    /// 按到达顺序分配。独占请求排到队首后，后续小件不能抢走归还的槽位。
+    fn acquire(
+        &self,
+        requested: usize,
+        exclusive: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Slots<'_>, FetchError> {
+        // 同步等待，同一线程在队列中至多有一项。
+        let id = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiting.push_back(id);
+        let needed = if exclusive { MAX_SLOTS } else { 1 };
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                state.waiting.retain(|&waiter| waiter != id);
+                self.ready.notify_all();
+                return Err(FetchError::Cancelled);
+            }
+            if state.waiting.front() == Some(&id) && state.free >= needed {
+                state.waiting.pop_front();
+                let count = requested.clamp(needed, state.free);
+                state.free -= count;
+                if state.free > 0 && !state.waiting.is_empty() {
+                    self.ready.notify_all();
+                }
+                return Ok(Slots {
+                    budget: self,
+                    count,
+                });
+            }
+            state = self
+                .ready
+                .wait_timeout(state, CANCEL_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for Slots<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .free += self.count;
+        self.budget.ready.notify_all();
+    }
+}
+
+// 每个小文件批次在压缩包内最多跨 4 MiB（另加首尾 bao 对齐）。
+// 大文件独立成批，既不切断 zstd 帧，也不与其他解包器同时持有原文。
+fn write_batches<'a>(mut files: &'a [&'a FileEntry]) -> impl Iterator<Item = &'a [&'a FileEntry]> {
+    std::iter::from_fn(move || {
+        let first = files.first()?;
+        let limit = first.offset + SMALL_FILE_BYTES;
+        let count = files
+            .iter()
+            .take_while(|f| f.raw_len <= SMALL_FILE_BYTES && f.stored_range().end <= limit)
+            .count()
+            .max(1);
+        let (batch, rest) = files.split_at(count);
+        files = rest;
+        Some(batch)
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct FetchConfig {
@@ -351,7 +456,7 @@ impl HttpFetcher {
 
     /// 按派单取得 `modules` 的整组文件：核对清单，只下载本地缺少的部分，解包入库。
     ///
-    /// 本地已齐全时不发任何请求，但仍会对缓存的清单重新验签。
+    /// 本地已齐全时不发任何请求，但仍会对缓存的清单重新验签。空切片只核对、缓存清单。
     pub fn install_pack(
         &self,
         pack: &PackRef,
@@ -360,48 +465,11 @@ impl HttpFetcher {
         trust: &TrustStore,
         store: &LocalStore,
     ) -> Result<Vec<InstalledModule>, FetchError> {
-        let bao_root =
-            Hash::from_hex(&pack.bao_root).map_err(|_| PackError::Mismatch("bao_root"))?;
-        let expected = ExpectedPack {
-            pack_id: &pack.pack_id,
-            bao_root,
-            lcas_len: pack.size,
-            toolchain,
-            modules,
-        };
-        // 缓存可能损坏，或因信任根轮转而失效，此时重新下载。
-        let cached = store
-            .cached_manifest(&bao_root)
-            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok());
-        let manifest = match cached {
-            Some(manifest) => manifest,
-            None => {
-                let limit = u64::from(pack.manifest_size).min(MAX_TOC_LEN as u64);
-                let signed = self.document(&pack.manifest_url, limit)?;
-                let manifest = trust.verify_manifest(&signed, &expected)?;
-                store.cache_manifest(&bao_root, &signed)?;
-                manifest
-            }
-        };
-        let entries = find_modules(&manifest, modules)?;
-        match resolve(store, &entries) {
-            Err(StoreError::MissingFile(_)) => {}
-            result => return Ok(result?),
-        }
-        let outboard = self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
-        let dictionary = self.load_dictionary(pack, &manifest, store)?;
-        let source = PackSource {
-            lcas_url: &pack.r2_url,
-            manifest: &manifest,
-            outboard: &outboard,
-            dictionary: dictionary.as_ref(),
-        };
-        self.install_modules(source, store, modules)
+        self.install_selection(pack, toolchain, Some(modules), trust, store)
+            .map(|(modules, _)| modules)
     }
 
-    /// Single-pass whole-pack install: verifies `.ltoc` ONCE instead of the 3x
-    /// redundant read + Ed25519 verify + decode/sort cycle previously incurred by
-    /// `whole_pack()` calling `install_pack(&[])`, re-verifying, then calling `install_pack(&all)`.
+    /// 取得本次验签的清单中列出的全部模块，保持清单顺序。
     pub fn install_whole_pack(
         &self,
         pack: &PackRef,
@@ -409,6 +477,34 @@ impl HttpFetcher {
         trust: &TrustStore,
         store: &LocalStore,
     ) -> Result<Vec<InstalledModule>, FetchError> {
+        self.install_whole_pack_with_digest(pack, toolchain, trust, store)
+            .map(|(modules, _)| modules)
+    }
+
+    /// Return the digest of the exact signed manifest used during this
+    /// installation. The pack root alone does not bind target paths. A
+    /// worker can reuse an immutable view only under the same trust root
+    /// and with this identical manifest, without a second signature check.
+    pub fn install_whole_pack_with_digest(
+        &self,
+        pack: &PackRef,
+        toolchain: &str,
+        trust: &TrustStore,
+        store: &LocalStore,
+    ) -> Result<(Vec<InstalledModule>, Hash), FetchError> {
+        self.install_selection(pack, toolchain, None, trust, store)
+    }
+
+    /// 同一次安装始终使用同一个已验签的清单。下次安装即使命中缓存也须按当时的信任根验签。
+    fn install_selection(
+        &self,
+        pack: &PackRef,
+        toolchain: &str,
+        modules: Option<&[&str]>,
+        trust: &TrustStore,
+        store: &LocalStore,
+    ) -> Result<(Vec<InstalledModule>, Hash), FetchError> {
+        self.check_cancel()?;
         let bao_root =
             Hash::from_hex(&pack.bao_root).map_err(|_| PackError::Mismatch("bao_root"))?;
         let expected = ExpectedPack {
@@ -416,28 +512,35 @@ impl HttpFetcher {
             bao_root,
             lcas_len: pack.size,
             toolchain,
-            modules: &[],
+            modules: modules.unwrap_or_default(),
         };
-        let cached = store
-            .cached_manifest(&bao_root)
-            .and_then(|signed| trust.verify_manifest(&signed, &expected).ok());
-        let manifest = match cached {
-            Some(manifest) => manifest,
+        // 缓存可能损坏，或因信任根轮转而失效，此时重新下载。
+        let cached = store.cached_manifest(&bao_root).and_then(|signed| {
+            let manifest = trust.verify_manifest(&signed, &expected).ok()?;
+            Some((manifest, blake3::hash(&signed)))
+        });
+        let (manifest, digest) = match cached {
+            Some(verified) => verified,
             None => {
                 let limit = u64::from(pack.manifest_size).min(MAX_TOC_LEN as u64);
                 let signed = self.document(&pack.manifest_url, limit)?;
                 let manifest = trust.verify_manifest(&signed, &expected)?;
                 store.cache_manifest(&bao_root, &signed)?;
-                manifest
+                (manifest, blake3::hash(&signed))
             }
         };
-        let entries: Vec<&ModuleEntry> = manifest.modules.iter().collect();
-        match resolve(store, &entries) {
-            Err(StoreError::MissingFile(_)) => {}
-            result => return Ok(result?),
+        self.check_cancel()?;
+        let entries = match modules {
+            None => manifest.modules.iter().collect(),
+            Some([]) => return Ok((Vec::new(), digest)),
+            Some(names) => find_modules(&manifest, names)?,
+        };
+        match self.resolve(store, &entries) {
+            Err(FetchError::Store(StoreError::MissingFile(_))) => {}
+            result => return result.map(|modules| (modules, digest)),
         }
-        let names: Vec<&str> = manifest.modules.iter().map(|m| m.name.as_str()).collect();
-        let outboard = self.fetch_outboard(&pack.outboard_url, bao_root, pack.size)?;
+        let outboard =
+            self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
         let dictionary = self.load_dictionary(pack, &manifest, store)?;
         let source = PackSource {
             lcas_url: &pack.r2_url,
@@ -445,7 +548,8 @@ impl HttpFetcher {
             outboard: &outboard,
             dictionary: dictionary.as_ref(),
         };
-        self.install_modules(source, store, &names)
+        self.install_entries(source, store, &entries)
+            .map(|modules| (modules, digest))
     }
 
     /// 字典由多个包共用，按哈希存在 CAS 里。
@@ -630,6 +734,17 @@ impl HttpFetcher {
         store: &LocalStore,
         names: &[&str],
     ) -> Result<Vec<InstalledModule>, FetchError> {
+        self.check_cancel()?;
+        let entries = find_modules(pack.manifest, names)?;
+        self.install_entries(pack, store, &entries)
+    }
+
+    fn install_entries(
+        &self,
+        pack: PackSource<'_>,
+        store: &LocalStore,
+        modules: &[&ModuleEntry],
+    ) -> Result<Vec<InstalledModule>, FetchError> {
         let PackSource {
             lcas_url,
             manifest,
@@ -639,17 +754,23 @@ impl HttpFetcher {
         if outboard.root() != manifest.lcas_root || outboard.object_len() != manifest.lcas_len {
             return Err(PackError::Mismatch("outboard").into());
         }
-        let modules = find_modules(manifest, names)?;
         let mut unpacker = Unpacker::new(manifest, dictionary)?;
         // 全程固定已有和新装的文件，避免后装的把先装的淘汰掉。
         let mut pins: HashMap<Hash, Pinned> = HashMap::new();
         let mut missing: Vec<&FileEntry> = Vec::new();
+        // 调用方可能重复点名同一模块，下载计划和并行写入均只处理一次。
+        let mut seen = HashSet::new();
         for file in modules.iter().flat_map(|module| &module.files) {
+            self.check_cancel()?;
+            if !seen.insert(file.hash) {
+                continue;
+            }
             match store.get(&file.hash) {
                 Some(pinned) => drop(pins.insert(file.hash, pinned)),
                 None => missing.push(file),
             }
         }
+        drop(seen);
         // Sort missing files once by ascending offset for O(N) single-pass streaming
         // extraction instead of scanning all files per range.
         missing.sort_unstable_by_key(|file| file.offset);
@@ -657,6 +778,7 @@ impl HttpFetcher {
         self.keep_pack(lcas_url, outboard, &missing, store)?;
         let mut cursor = 0usize;
         for range in self.plan(outboard, &needed)? {
+            self.check_cancel()?;
             while cursor < missing.len() && missing[cursor].offset < range.start {
                 cursor += 1;
             }
@@ -668,51 +790,50 @@ impl HttpFetcher {
             if slice_files.is_empty() {
                 continue;
             }
-            if let Some(data) = read_kept_pack(store, outboard, &range)? {
-                for file in slice_files {
-                    if let std::collections::hash_map::Entry::Vacant(e) = pins.entry(file.hash) {
-                        let bytes = unpacker.extract(file, &data)?;
-                        e.insert(store.put_bytes(file.hash, &bytes)?);
-                    }
-                }
-                continue;
+            // 64 MiB 合并请求只保留一个滚动窗口。按最大实际窗口一次领足
+            // 读额度，避免持小额度等升级。写额度仅在数据就绪的批次内持有。
+            let batches = write_batches(slice_files)
+                .map(|files| {
+                    let span = files[0].offset..files[files.len() - 1].stored_range().end;
+                    outboard.align(span).map(|aligned| (files, aligned))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let peak = batches
+                .iter()
+                .map(|(_, span)| span.end - span.start)
+                .max()
+                .unwrap_or(0);
+            let _range_slots = RANGES.acquire_range(peak, &self.cancel)?;
+            let mut install = |files: &[&FileEntry], data: &VerifiedRange| {
+                self.install_batch(pack, store, data, files, &mut unpacker, &mut pins)
+            };
+            // 本地整包也按窗口校验。中途被淘汰或损坏，从第一个未安装的窗口回源。
+            let mut batches = batches.into_iter().peekable();
+            while let Some((files, span)) = batches.peek() {
+                self.check_cancel()?;
+                let Some(data) = read_kept_pack(store, outboard, span)? else {
+                    break;
+                };
+                install(files, &data)?;
+                batches.next();
             }
-            // Streaming rolling-window unpack: decompresses & persists each file the moment
-            // its bao-verified groups arrive, dropping consumed 16 KiB groups so peak heap
-            // stays bounded to ~1 file (<4.5 MiB) instead of buffering the full 64 MiB range.
+            let Some((_, first)) = batches.peek() else {
+                continue;
+            };
+            let range = first.start..range.end;
             let mut window = VerifiedRange::empty(outboard.root(), range.start);
-            let mut file_idx = 0usize;
-            let mut extract_err: Option<FetchError> = None;
+            let mut extract_err = None;
             let stream_res = self.stream(lcas_url, outboard, range, &mut |group| {
                 window.append(&group).map_err(io::Error::other)?;
                 let avail_end = window.offset() + window.data().len() as u64;
-                while file_idx < slice_files.len() {
-                    let file = slice_files[file_idx];
-                    if file.stored_range().end > avail_end {
-                        break;
+                while let Some((files, _)) = batches.next_if(|(_, span)| span.end <= avail_end) {
+                    if let Err(err) = install(files, &window) {
+                        extract_err = Some(err);
+                        return Err(io::Error::other("unpack failed"));
                     }
-                    if let std::collections::hash_map::Entry::Vacant(e) = pins.entry(file.hash) {
-                        let bytes = match unpacker.extract(file, &window) {
-                            Ok(bytes) => bytes,
-                            Err(err) => {
-                                extract_err = Some(err.into());
-                                return Err(io::Error::other("unpack failed"));
-                            }
-                        };
-                        let pinned = match store.put_bytes(file.hash, &bytes) {
-                            Ok(pinned) => pinned,
-                            Err(err) => {
-                                extract_err = Some(err.into());
-                                return Err(io::Error::other("store failed"));
-                            }
-                        };
-                        e.insert(pinned);
-                    }
-                    file_idx += 1;
                 }
-                let keep_from = slice_files
-                    .get(file_idx)
-                    .map_or(avail_end, |next| next.offset);
+                // 相邻窗口可能共享一个 16 KiB 组，该组留给下一批。
+                let keep_from = batches.peek().map_or(avail_end, |(_, span)| span.start);
                 window.drop_verified_before(keep_from);
                 Ok(())
             });
@@ -721,7 +842,112 @@ impl HttpFetcher {
             }
             stream_res?;
         }
-        Ok(resolve(store, &modules)?)
+        self.resolve(store, modules)
+    }
+
+    /// 一批全为小文件，或仅含一个大文件。只传递区间的借用，每路解包器同时
+    /// 只持有一份原文，仍由 put_bytes 执行完整校验、同步、原子发布。
+    fn install_batch(
+        &self,
+        pack: PackSource<'_>,
+        store: &LocalStore,
+        data: &VerifiedRange,
+        files: &[&FileEntry],
+        unpacker: &mut Unpacker,
+        pins: &mut HashMap<Hash, Pinned>,
+    ) -> Result<(), FetchError> {
+        let large = files[0].raw_len > SMALL_FILE_BYTES;
+        let requested = if files.len() < MIN_PARALLEL_FILES {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SLOTS))
+        };
+        let slots = WRITERS.acquire(requested, large, &self.cancel)?;
+        let write = |worker: &mut Unpacker, file: &FileEntry| -> Result<Pinned, FetchError> {
+            self.check_cancel()?;
+            let bytes = worker.extract(file, data)?;
+            self.check_cancel()?;
+            Ok(store.put_bytes(file.hash, &bytes)?)
+        };
+        if large || slots.count == 1 {
+            for file in files {
+                pins.insert(file.hash, write(unpacker, file)?);
+            }
+            return self.check_cancel();
+        }
+
+        let next = AtomicUsize::new(0);
+        let failure = OnceLock::new();
+        let run = |worker: &mut Unpacker| {
+            let mut done = Vec::new();
+            while failure.get().is_none() {
+                let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                match write(worker, file) {
+                    Ok(pin) => done.push(pin),
+                    Err(error) => {
+                        let _ = failure.set(error);
+                        break;
+                    }
+                }
+            }
+            done
+        };
+        std::thread::scope(|scope| {
+            let mut helpers = Vec::new();
+            for _ in 1..slots.count {
+                let spawned =
+                    std::thread::Builder::new().spawn_scoped(scope, || {
+                        match Unpacker::new(pack.manifest, pack.dictionary) {
+                            Ok(mut worker) => run(&mut worker),
+                            Err(error) => {
+                                let _ = failure.set(error.into());
+                                Vec::new()
+                            }
+                        }
+                    });
+                // 无法再创建线程时，调用线程和已有的助手仍会取完余下的文件。
+                let Ok(handle) = spawned else { break };
+                helpers.push(handle);
+            }
+            let mut keep = |done: Vec<Pinned>| {
+                pins.extend(done.into_iter().map(|pin| (pin.hash(), pin)));
+            };
+            keep(run(unpacker));
+            for helper in helpers {
+                match helper.join() {
+                    Ok(done) => keep(done),
+                    Err(_) => {
+                        let error = StoreError::Io(io::Error::other("CAS writer panicked"));
+                        let _ = failure.set(error.into());
+                    }
+                }
+            }
+        });
+        // 所有在途写入均已收尾。其他线程停止取件不影响原始故障的分类。
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => self.check_cancel(),
+        }
+    }
+
+    fn resolve(
+        &self,
+        store: &LocalStore,
+        modules: &[&ModuleEntry],
+    ) -> Result<Vec<InstalledModule>, FetchError> {
+        modules
+            .iter()
+            .map(|module| {
+                self.check_cancel()?;
+                Ok(InstalledModule {
+                    name: module.name.clone(),
+                    layout: module.layout,
+                    files: store.resolve_module(module)?,
+                })
+            })
+            .collect()
     }
 
     /// 按 [`FetchConfig::keep_packs`] 先取回整包。空间不宽裕时跳过，之后仍按区间下载。
@@ -1238,22 +1464,6 @@ fn find_modules<'a>(
         .collect()
 }
 
-fn resolve(
-    store: &LocalStore,
-    modules: &[&ModuleEntry],
-) -> Result<Vec<InstalledModule>, StoreError> {
-    modules
-        .iter()
-        .map(|module| {
-            Ok(InstalledModule {
-                name: module.name.clone(),
-                layout: module.layout,
-                files: store.resolve_module(module)?,
-            })
-        })
-        .collect()
-}
-
 fn read_some(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
         match reader.read(buffer) {
@@ -1298,7 +1508,7 @@ fn transport(url: &Url, error: &io::Error) -> FetchError {
 pub(crate) mod tests {
     use super::*;
     use crate::bao_verify::GROUP_LEN;
-    use crate::packfile::testing::{key, Fixture};
+    use crate::packfile::testing::{key, Fixture, MANIFEST_CHECKS};
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex;
@@ -1899,6 +2109,304 @@ pub(crate) mod tests {
         ));
         install(&pack, &names).unwrap();
         assert!(private.exists());
+    }
+
+    #[test]
+    fn write_slots_are_bounded_shared_cancellable_and_released() {
+        let budget = SlotBudget::new();
+        let cancel = AtomicBool::new(false);
+        let one = budget.acquire(1, false, &cancel).unwrap();
+        let rest = budget.acquire(usize::MAX, false, &cancel).unwrap();
+        assert_eq!(one.count + rest.count, MAX_SLOTS);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            budget.acquire(1, false, &cancel),
+            Err(FetchError::Cancelled)
+        ));
+        drop((one, rest));
+        cancel.store(false, Ordering::Relaxed);
+        let large = budget.acquire(1, true, &cancel).unwrap();
+        assert_eq!(large.count, MAX_SLOTS);
+        drop(large);
+        assert_eq!(budget.state.lock().unwrap().free, MAX_SLOTS);
+    }
+
+    const SLOT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn wait_for_queue(budget: &SlotBudget, len: usize) {
+        let start = std::time::Instant::now();
+        while budget.state.lock().unwrap().waiting.len() < len {
+            assert!(start.elapsed() < SLOT_TIMEOUT, "expected {len} waiters");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn queued_large_writer_precedes_later_small_writes() {
+        let budget = &SlotBudget::new();
+        let cancel = &AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let held = budget.acquire(1, false, cancel).unwrap();
+            let (small, received) = mpsc::channel();
+            let large = small.clone();
+            scope.spawn(move || large.send(budget.acquire(1, true, cancel)).unwrap());
+            wait_for_queue(budget, 1);
+            scope.spawn(move || small.send(budget.acquire(1, false, cancel)).unwrap());
+            // 尚有三个空位，后到的小件也必须等。
+            wait_for_queue(budget, 2);
+            drop(held);
+            let first = received.recv_timeout(SLOT_TIMEOUT).unwrap().unwrap();
+            assert_eq!(first.count, MAX_SLOTS);
+            assert!(received.try_recv().is_err());
+            drop(first);
+            let next = received.recv_timeout(SLOT_TIMEOUT).unwrap().unwrap();
+            assert_eq!(next.count, 1);
+        });
+        assert_eq!(budget.state.lock().unwrap().free, MAX_SLOTS);
+    }
+
+    #[test]
+    fn range_slots_bound_buffers_and_cancelling_a_waiter_unblocks_the_next() {
+        let budget = &SlotBudget::new();
+        let active = &AtomicBool::new(false);
+        let cancel = &AtomicBool::new(false);
+        let limit = 16 * 1024 * 1024;
+        assert_eq!(budget.acquire_range(limit + 1, active).unwrap().count, 4);
+        std::thread::scope(|scope| {
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                let slot = budget.acquire_range(limit, active).unwrap();
+                assert_eq!(slot.count, 1);
+                held.push(slot);
+            }
+            let (large, result) = mpsc::channel();
+            scope.spawn(move || large.send(budget.acquire_range(limit + 1, cancel)).unwrap());
+            wait_for_queue(budget, 1);
+            drop(held.pop());
+            let (small, received) = mpsc::channel();
+            scope.spawn(move || small.send(budget.acquire_range(limit, active)).unwrap());
+            wait_for_queue(budget, 2);
+            // 不归还其余三个区间，检查等待中的取消以及队首移除后的唤醒。
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                result.recv_timeout(SLOT_TIMEOUT).unwrap(),
+                Err(FetchError::Cancelled)
+            ));
+            let next = received.recv_timeout(SLOT_TIMEOUT).unwrap().unwrap();
+            assert_eq!(next.count, 1);
+            assert_eq!(budget.state.lock().unwrap().free, 0);
+        });
+        assert_eq!(budget.state.lock().unwrap().free, MAX_SLOTS);
+    }
+
+    #[test]
+    fn large_objects_get_their_own_batch() {
+        let fixture = Fixture::new();
+        let mut small = fixture.pack.manifest.modules[0].files[0].clone();
+        small.raw_len = SMALL_FILE_BYTES;
+        let mut large = small.clone();
+        large.raw_len += 1;
+        let files = [&small, &small, &large, &large, &small, &small];
+        let lengths: Vec<_> = write_batches(&files).map(<[_]>::len).collect();
+        assert_eq!(lengths, [2, 1, 1, 2]);
+
+        let mut distant = small.clone();
+        distant.offset = small.offset + SMALL_FILE_BYTES;
+        let files = [&small, &distant];
+        assert_eq!(write_batches(&files).count(), 2);
+    }
+
+    #[test]
+    fn one_get_serves_rolling_batches_that_share_a_bao_group() {
+        let mut fixture = Fixture::new();
+        // 大件压缩后不足一组，下一批的开头也在这一组内。
+        let first = &mut fixture.modules[0].files[0].1;
+        first.truncate(88);
+        let base = crate::packfile::BASE_WINDOW.end - 2 * SMALL_FILE_BYTES;
+        first[80..88].copy_from_slice(&base.to_le_bytes());
+        first.resize(SMALL_FILE_BYTES as usize + 1, 0);
+        fixture.pack =
+            crate::packfile::testing::build(&fixture.modules, Some(&fixture.dictionary)).unwrap();
+        let manifest = &fixture.pack.manifest;
+        assert!(manifest.modules[0].files[1].offset < G);
+        let (server, pack) = pack_server(&fixture);
+        for local in [false, true] {
+            let (_dir, store) = store();
+            if local {
+                store
+                    .put_bytes(manifest.lcas_root, &fixture.pack.lcas)
+                    .unwrap();
+            }
+            let installed = fetcher()
+                .install_whole_pack(&pack, &manifest.toolchain, &fixture.trust(), &store)
+                .unwrap();
+            assert_eq!(installed.len(), manifest.modules.len());
+            assert_eq!(server.ranges(), [0..pack.size]);
+        }
+    }
+
+    #[test]
+    fn whole_pack_rechecks_cached_outboard_and_replaces_a_corrupt_tree() {
+        let fixture = Fixture::new();
+        let (server, pack) = pack_server(&fixture);
+        let (_dir, store) = store();
+        let manifest = &fixture.pack.manifest;
+        let http = fetcher();
+        let install = || {
+            http.install_whole_pack(&pack, &manifest.toolchain, &fixture.trust(), &store)
+                .unwrap();
+            assert_eq!(store.shrink_to(0), 0);
+        };
+        let requests = || {
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path == "/p.obao")
+                .count()
+        };
+        install();
+        install();
+        assert_eq!(requests(), 1);
+        let mut tree = fixture.pack.outboard.encode();
+        tree[0] ^= 1;
+        store.cache_outboard(&manifest.lcas_root, &tree).unwrap();
+        install();
+        assert_eq!(requests(), 2);
+        assert_eq!(
+            store
+                .cached_outboard(&manifest.lcas_root, tree.len() as u64)
+                .unwrap(),
+            fixture.pack.outboard.encode()
+        );
+    }
+
+    #[test]
+    fn a_range_pins_each_hash_once_even_with_repeated_requests_and_exact_capacity() {
+        let fixture = Fixture::new();
+        let (server, pack) = pack_server(&fixture);
+        let manifest = fixture
+            .trust()
+            .open_manifest(&fixture.signed_toc())
+            .unwrap();
+        let names: Vec<_> = manifest.modules.iter().map(|m| m.name.as_str()).collect();
+        let files: Vec<_> = manifest.modules.iter().flat_map(|m| &m.files).collect();
+        assert!(files.len() >= MIN_PARALLEL_FILES);
+        let total = files.iter().map(|f| f.raw_len).sum();
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), total).unwrap();
+        let source = PackSource {
+            lcas_url: &pack.r2_url,
+            manifest: &manifest,
+            outboard: &fixture.pack.outboard,
+            dictionary: Some(&fixture.dictionary),
+        };
+        let installed = fetcher()
+            .install_modules(source, &store, &names.repeat(2))
+            .unwrap();
+        assert_eq!(installed.len(), 2 * names.len());
+        assert_eq!(server.ranges().len(), 1);
+        assert_eq!(store.usage().objects, files.len());
+        assert_eq!(store.usage().used, total);
+        assert_eq!(store.shrink_to(0), total);
+        drop(installed);
+        assert_eq!(store.shrink_to(0), 0);
+    }
+
+    #[test]
+    fn range_writers_preserve_the_original_failure_and_leave_no_pins_or_temporaries() {
+        let mut fixture = Fixture::new();
+        let bad_hash = blake3::hash(b"wrong file digest");
+        fixture.pack.manifest.modules[0].files[0].hash = bad_hash;
+        let (_server, pack) = pack_server(&fixture);
+        let trust = fixture.trust();
+        let toolchain = &fixture.pack.manifest.toolchain;
+        let (_dir, store) = store();
+        let result = fetcher().install_whole_pack(&pack, toolchain, &trust, &store);
+        assert!(matches!(
+            result,
+            Err(FetchError::Pack(PackError::ContentMismatch))
+        ));
+        assert!(!store.contains(&bad_hash));
+        assert_eq!(store.shrink_to(0), 0);
+        assert_eq!(
+            std::fs::read_dir(store.root().join(".tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn whole_pack_uses_one_verified_manifest_per_install() {
+        let fixture = Fixture::new();
+        let trust = fixture.trust();
+        let (server, pack) = pack_server(&fixture);
+        let http = fetcher();
+        let (_dir, store) = store();
+        let toolchain = &fixture.pack.manifest.toolchain;
+        let install = || http.install_whole_pack(&pack, toolchain, &trust, &store);
+        let checks = || MANIFEST_CHECKS.with(|count| count.replace(0));
+        checks();
+        let installed = install().unwrap();
+        assert_eq!(checks(), 1);
+        assert_eq!(installed.len(), fixture.modules.len());
+        for (actual, expected) in installed.iter().zip(&fixture.modules) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.layout, expected.layout);
+            assert_eq!(actual.files.len(), expected.files.len());
+            for (file, (kind, data)) in actual.files.iter().zip(&expected.files) {
+                assert_eq!(file.kind, *kind);
+                assert_eq!(file.file.hash(), blake3::hash(data));
+            }
+        }
+        let requests = server.count();
+        drop(installed);
+        install().unwrap();
+        assert_eq!(checks(), 1);
+        assert_eq!(server.count(), requests);
+
+        let cancelled = http.with_cancel(Arc::new(AtomicBool::new(true)));
+        assert!(matches!(
+            cancelled.install_whole_pack(&pack, toolchain, &trust, &store),
+            Err(FetchError::Cancelled)
+        ));
+        assert_eq!(checks(), 0);
+        assert_eq!(server.count(), requests);
+
+        // 缓存损坏时先拒绝损坏的副本，再从网络核对一份新清单，不重下已齐全的文件。
+        let root = fixture.pack.manifest.lcas_root;
+        store.cache_manifest(&root, b"truncated").unwrap();
+        install().unwrap();
+        assert_eq!(checks(), 2);
+        assert_eq!(server.count(), requests + 1);
+        assert_eq!(store.cached_manifest(&root).unwrap(), fixture.signed_toc());
+
+        // 热缓存不能绕过任务匹配及当前的信任根。
+        let wrong_toolchain = http.install_whole_pack(&pack, "other", &trust, &store);
+        assert_eq!(
+            wrong_toolchain.unwrap_err().kind(),
+            FetchErrorKind::Untrusted
+        );
+        let stranger = TrustStore::new(crate::packfile::testing::trust_root(1, 1, &[key(9)]));
+        let wrong_root = http.install_whole_pack(&pack, toolchain, &stranger, &store);
+        assert_eq!(wrong_root.unwrap_err().kind(), FetchErrorKind::Untrusted);
+    }
+
+    #[test]
+    fn empty_selection_only_fetches_the_manifest() {
+        let fixture = Fixture::new();
+        let (server, pack) = pack_server(&fixture);
+        let (_dir, store) = store();
+        let manifest = &fixture.pack.manifest;
+        let installed = fetcher()
+            .install_pack(&pack, &manifest.toolchain, &[], &fixture.trust(), &store)
+            .unwrap();
+        assert!(installed.is_empty());
+        assert_eq!(server.count(), 1);
+        assert!(store.cached_manifest(&manifest.lcas_root).is_some());
+        assert!(store.hashes().is_empty());
     }
 
     #[test]

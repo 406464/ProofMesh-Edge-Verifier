@@ -498,17 +498,41 @@ fn lean_threads(config: &Config) -> u16 {
 fn profile(config: &Config) -> Result<NodeProfile, String> {
     let memory = host::host_memory().map_err(|error| error.to_string())?;
     let total = u32::try_from(memory.total_bytes / MIB).unwrap_or(u32::MAX);
-    let memory_tier = MemoryTier::from_total_ram_mb(total)
-        .ok_or("this machine has too little memory to take part")?;
     let zram = u32::try_from(host::usable_swap() / MIB).unwrap_or(u32::MAX);
+    let profile = profile_for(config, total, zram, logical_cores())?;
+    if total < MemoryTier::T1_FULL_RAM_MB {
+        log!(
+            "low-memory T1: {total} MiB effective RAM, at most {} MiB shared by all jobs",
+            profile.sandbox_cap_ram_mb
+        );
+    }
+    Ok(profile)
+}
+
+fn profile_for(config: &Config, total: u32, zram: u32, cores: u16) -> Result<NodeProfile, String> {
+    let memory_tier = MemoryTier::from_total_ram_mb(total).ok_or_else(|| {
+        format!(
+            "detected {total} MiB effective RAM, need at least {} MiB after system reservations and cgroup limits (8 GiB class)",
+            MemoryTier::MIN_HOME_RAM_MB
+        )
+    })?;
+    // A full Mathlib import on a busy 8 GiB Linux desktop can spend the
+    // entire ordinary lease refaulting clean pages. Advertise enough for
+    // narrow leaves by default. An explicit limit can opt into larger jobs,
+    // still subject to the live host budget and cgroup hard limits.
+    let default_mb = if cfg!(target_os = "linux") && total <= 8 * 1024 {
+        2_816
+    } else {
+        total / 2
+    };
     Ok(NodeProfile {
         display_name: config.display_name.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         memory_tier,
         total_ram_mb: total,
-        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(u32::MAX)),
+        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(default_mb)),
         zram_cap_mb: zram.min(memory_tier.zram_mb()),
-        cpu_logical_cores: logical_cores(),
+        cpu_logical_cores: cores,
         isp_region_tag: config.isp_region_tag.clone(),
     })
 }
@@ -615,6 +639,10 @@ fn cache_clean(dirs: &Dirs, config: &Config) -> Outcome {
             error => format!("cache: {error}"),
         })?;
     let before = store.usage().used;
+    // The store lock excludes any live worker. Remove abandoned hard links first.
+    #[cfg(target_os = "linux")]
+    lean_engine::remove_stale_jobs(&jobs_root(dirs))
+        .map_err(|error| format!("job directory: {error}"))?;
     let after = store.shrink_to(0);
     println!("已释放 {} MiB", before.saturating_sub(after) / MIB);
     Ok(())
@@ -750,6 +778,44 @@ mod tests {
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    #[test]
+    fn home_profiles_use_effective_memory_without_rounding_up_to_a_tier_size() {
+        let mut config = Config::parse(br#"{"server_url":"https://e.org"}"#).unwrap();
+        let min = MemoryTier::MIN_HOME_RAM_MB;
+        let error = profile_for(&config, min - 1, 0, 4).unwrap_err();
+        assert!(error.contains(&(min - 1).to_string()));
+        assert!(error.contains(&min.to_string()));
+        for total in [min, 7_823, 8_192, MemoryTier::T1_FULL_RAM_MB, 16_384] {
+            let profile = profile_for(&config, total, 16_384, 4).unwrap();
+            assert_eq!(profile.memory_tier, MemoryTier::T1_16G);
+            assert_eq!(profile.total_ram_mb, total);
+            let expected = if cfg!(target_os = "linux") && total <= 8_192 {
+                2_816
+            } else {
+                total / 2
+            };
+            assert_eq!(profile.sandbox_cap_ram_mb, expected);
+            assert_eq!(profile.zram_cap_mb, 0);
+            assert_eq!(profile.cpu_logical_cores, 4);
+        }
+        for (limit, expected) in [(2_048, 2_048), (4_096, 4_096), (8_192, 4_096)] {
+            config.max_memory_mb = Some(limit);
+            assert_eq!(
+                profile_for(&config, 8_192, 0, 4)
+                    .unwrap()
+                    .sandbox_cap_ram_mb,
+                expected
+            );
+        }
+        config.max_memory_mb = Some(3_072);
+        assert_eq!(
+            profile_for(&config, 8_192, 0, 4)
+                .unwrap()
+                .sandbox_cap_ram_mb,
+            3_072
+        );
     }
 
     #[test]

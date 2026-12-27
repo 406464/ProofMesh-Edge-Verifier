@@ -688,10 +688,12 @@ async fn run_full_chain(with_sieve: bool) {
 
     let worker = start_worker(home.path(), &config);
     let both = [&server, &worker];
-    for (job, expected) in [
-        (&good_draft, "passed"),
-        (&bad_draft, "failed"),
-        (&hollow_draft, "failed"),
+    let draft_worker = edge_worker_id(WORKER_TOKEN);
+    for (job, expected, executor) in [
+        (&good_draft, "passed", draft_worker.as_str()),
+        (&bad_draft, "failed", draft_worker.as_str()),
+        // The 0.2.0 enqueue guard rejects sorry before a lease can be sent.
+        (&hollow_draft, "failed", "center-guard"),
     ] {
         let status = until(240, "no verdict on a draft", both, async || {
             let status = judged(&host, job).await;
@@ -705,7 +707,7 @@ async fn run_full_chain(with_sieve: bool) {
             panic!("{status:?}");
         };
         assert_eq!(outcome, expected, "{status:?}\n{}", worker.log());
-        assert_eq!(worker_id.as_deref(), Some(&*edge_worker_id(WORKER_TOKEN)));
+        assert_eq!(worker_id.as_deref(), Some(executor), "{status:?}");
     }
 
     // The certificate of the worker, seen on its way through the center.

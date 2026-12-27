@@ -25,9 +25,13 @@ fn text(output: &Output) -> String {
 }
 
 fn compile(source: &str, library: &Path) -> (bool, String) {
+    compile_with_limit(source, library, "-M4096")
+}
+
+fn compile_with_limit(source: &str, library: &Path, rss_limit: &str) -> (bool, String) {
     let mut child = Command::new(lean_bin())
         .args(LEAN_OPTIONS)
-        .args(["-j1", "-M4096", "--stdin"])
+        .args(["-j1", rss_limit, "--stdin"])
         .env("LEAN_PATH", library)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -289,7 +293,16 @@ fn lean_reads_code_that_the_old_comment_mask_hid() {
 /// `PMEV_MATHLIB_PATH` is the search path of a built Mathlib v4.36.0 (`fc4f59e5`).
 fn compile_with_mathlib(source: &str) -> (bool, String) {
     let path = std::env::var_os("PMEV_MATHLIB_PATH").expect("PMEV_MATHLIB_PATH");
-    compile(source, Path::new(&path))
+    // On Linux, the Mathlib mappings alone account for about 7 GiB of RSS.
+    // A tool failure must not masquerade as an expected rejection.
+    let rss = if cfg!(target_os = "linux") {
+        "-M8192"
+    } else {
+        "-M4096"
+    };
+    let (ok, text) = compile_with_limit(source, Path::new(&path), rss);
+    assert!(!text.contains("lean::memory_exception"), "{text}");
+    (ok, text)
 }
 
 /// An upgrade that adds a token able to hide code from the text rules fails here.

@@ -24,7 +24,7 @@ const WORK_PREFIX: &str = "pmev-canary-";
 
 #[derive(Debug, Clone)]
 pub struct CanaryCheckerLimits {
-    /// Also given to Lean itself as `-M`.
+    /// Hard OS sandbox budget, independent of the Lean process RSS check.
     pub memory_bytes: u64,
     pub threads: u16,
     pub wall_timeout: Duration,
@@ -102,7 +102,9 @@ impl CenterCanaryChecker {
         let mut args: Vec<OsString> = LEAN_OPTIONS.iter().map(Into::into).collect();
         args.extend([
             "-M".into(),
-            (self.limits.memory_bytes / MIB).to_string().into(),
+            pmev_sandbox::limits::lean_rss_limit_mb(self.limits.memory_bytes / MIB)
+                .to_string()
+                .into(),
             "-j".into(),
             self.limits.threads.to_string().into(),
             "--stdin".into(),
@@ -534,18 +536,18 @@ mod tests {
         let toy = ToyInstall::new();
         let install = toy.verify_with(b"init-v1");
         let runner = FakeRunner::default();
-        runner.push(|spec, _| {
-            let args: Vec<String> = spec
-                .args
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            for option in LEAN_OPTIONS {
-                assert!(args.iter().any(|a| a == option), "{args:?}");
-            }
-            assert!(args.iter().any(|a| a == "--stdin"), "{args:?}");
-            assert!(args.iter().any(|a| a == "--json"), "{args:?}");
-            assert!(!args.iter().any(|a| a == "-o"), "no -o expected: {args:?}");
+        runner.push(|spec, limits| {
+            let args: Vec<_> = spec.args.iter().map(|arg| arg.to_str().unwrap()).collect();
+            let mut expected = LEAN_OPTIONS.to_vec();
+            let rss = if cfg!(target_os = "linux") {
+                "12288"
+            } else {
+                "4096"
+            };
+            expected.extend(["-M", rss, "-j", "1", "--stdin", "--json"]);
+            assert_eq!(args, expected);
+            assert_eq!(limits.memory_bytes, 4096 * MIB);
+            assert_eq!(limits.swap_bytes, 0);
             assert!(spec.outputs.is_empty());
             assert!(spec.env.contains_key(&OsString::from("LEAN_PATH")));
             let stdin = String::from_utf8_lossy(&spec.stdin);

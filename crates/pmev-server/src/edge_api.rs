@@ -55,11 +55,11 @@ use pmev_cas::fetch_policy::ArtifactFetchPolicy;
 use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
-    ACCEPT_KPROOF_ENCODINGS_VALUE, HEADER_ACCEPT_KPROOF_ENCODING,
     ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
     EdgeMessage, EdgeResult, HeartbeatRequest, HeartbeatResponse, KproofChunkRequest,
     KproofChunkResponse, LeaseRef, OomReport, PackRef, RenewRequest, RenewResponse, StartRequest,
-    StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState, EDGE_PROTOCOL_VERSION,
+    StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState,
+    ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_KPROOF_ENCODING,
     HEARTBEAT_INTERVAL_SECS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
     PATH_KPROOF_CHUNK, PATH_RENEW, PATH_START, PATH_SUBMIT_RESULT, RENEW_INTERVAL_SECS,
 };
@@ -268,9 +268,8 @@ impl EdgeConfig {
                 }
             }
         };
-        let environments = read_environments(Path::new(&file)).map_err(|reason| {
-            ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}"))
-        })?;
+        let environments = read_environments(Path::new(&file))
+            .map_err(|reason| ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}")))?;
         let module_index_paths = env.list("PM_VERIFY_EDGE_MODULE_INDEXES")?;
         let module_indexes = if module_index_paths.is_empty() {
             Arc::new(Vec::new())
@@ -1016,6 +1015,10 @@ async fn load_packs(
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     let environments = Arc::new(environments);
+    // A blocking network refresh can outlive the task after shutdown. Let
+    // this task own the database handle until an import actually needs it,
+    // so a pending download cannot keep the old store locked on restart.
+    let store = Arc::new(store);
     let poll_rotations = packs.polls_trust_root();
     let sync_state = Arc::new(Mutex::new((
         packs.trust_root_version(),
@@ -1026,7 +1029,7 @@ async fn load_packs(
         let (index, wanted, store_ref, docs, state_ref) = (
             packs.clone(),
             environments.clone(),
-            store.clone(),
+            Arc::downgrade(&store),
             module_indexes.clone(),
             sync_state.clone(),
         );
@@ -1042,6 +1045,7 @@ async fn load_packs(
             let (imported_now, pending) = if docs.is_empty() {
                 (0, 0)
             } else {
+                let store_ref = store_ref.upgrade().ok_or(ApiError::BUSY)?;
                 let (_, ref mut synced, ref mut reconciled) = *guard;
                 sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
             };
@@ -1643,10 +1647,8 @@ async fn claim(
                     .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
             let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
             let slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
-            let in_slow_or_cooldown = invalid > 0
-                || faulty
-                || fault_status.unconfirmed_timeouts > 0
-                || has_recent_faults;
+            let in_slow_or_cooldown =
+                invalid > 0 || faulty || fault_status.unconfirmed_timeouts > 0 || has_recent_faults;
             // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
             // central/small/cooldown) and run 0 extra SQLite queries. Only clean multi-slot
             // untrusted donors reaching the base cap of 4 pay the indexed 24h check (<20 us).
@@ -1695,8 +1697,7 @@ async fn claim(
         // The center spends minutes on each certificate, valid or not.
         (
             FormalLimit::Certificates,
-            invalid >= MAX_INVALID_CERTIFICATES
-                || (!central && pending_certs >= pending_certs_cap),
+            invalid >= MAX_INVALID_CERTIFICATES || (!central && pending_certs >= pending_certs_cap),
         ),
         // The center keeps its own machines in order, and their results are final.
         (FormalLimit::Faults, faulty && !central),
@@ -2418,27 +2419,66 @@ mod adaptive_cap_tests {
     #[test]
     fn adaptive_pending_cert_cap_covers_all_four_quadrants() {
         // Q1: Brand-new Sybil (even claiming 32/44 cores) stays pinned at 4 until >=10 verified.
-        assert_eq!(pending_certificates_cap(16, 0, false, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(4, 0, false, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(16, 0, false, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(4, 0, false, false),
+            BASE_MAX_PENDING_CERTS
+        );
 
         // Q2: Proven clean multi-slot donors scale `clamp(slots * 2, 4, 16)`; small (<4) stay at 4.
-        assert_eq!(pending_certificates_cap(1, 0, true, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(2, 0, true, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(3, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(1, 0, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(2, 0, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(3, 0, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
         assert_eq!(pending_certificates_cap(4, 0, true, false), 8);
         assert_eq!(pending_certificates_cap(6, 0, true, false), 12);
-        assert_eq!(pending_certificates_cap(8, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(16, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(32, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(8, 0, true, false),
+            ADAPTIVE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(16, 0, true, false),
+            ADAPTIVE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(32, 0, true, false),
+            ADAPTIVE_MAX_PENDING_CERTS
+        );
 
         // Q3: First-offense circuit-breaker: a single invalid cert in 24h drops straight back to 4.
-        assert_eq!(pending_certificates_cap(16, 1, true, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(8, 2, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(16, 1, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(8, 2, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
 
         // Q4: Slow-lane or cooldown member (including `has_recent_faults` RT-1 revocation)
         // never gets expanded cap even with 0 invalid certs in 24h.
-        assert_eq!(pending_certificates_cap(16, 0, true, true), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(8, 0, true, true), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(4, 0, true, true), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(16, 0, true, true),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(8, 0, true, true),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(4, 0, true, true),
+            BASE_MAX_PENDING_CERTS
+        );
     }
 }

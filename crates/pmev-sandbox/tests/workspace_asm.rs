@@ -364,6 +364,19 @@ fn assembles_a_large_tree() {
 }
 
 #[test]
+fn sealed_library_rejects_further_additions_without_losing_its_files() {
+    let f = Fixture::new();
+    f.object("a", "data");
+    let mut job = f.assemble(&[("M/A.olean", "a")]).unwrap();
+    job.seal_library();
+    assert!(job
+        .add_library_files(&f.cas, &[], CrossVolume::Reject)
+        .is_err());
+    assert_eq!(fs::read(job.lib_dir().join("M/A.olean")).unwrap(), b"data");
+    job.remove().unwrap();
+}
+
+#[test]
 fn files_can_be_added_later_under_the_same_rules() {
     let entry = |target: &str, source: &str| WorkspaceEntry {
         target: target.into(),

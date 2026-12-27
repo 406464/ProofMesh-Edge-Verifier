@@ -78,6 +78,8 @@ pub struct LaneConfig {
     /// Worker name the Host expects in receipts. Required outside L1.
     pub canonical_worker_id: Option<String>,
     pub plans: Option<PlansConfig>,
+    /// Opt-in wall time for large, standalone formal L1 submissions.
+    pub large_leaf_timeout_secs: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -435,6 +437,8 @@ fn lane_from(
         },
         canonical_worker_id,
         plans: None,
+        large_leaf_timeout_secs: env.number(&var("LARGE_LEAF_TIMEOUT_SECS"), 180..=1_200, 180)?
+            as u32,
     })
 }
 
@@ -1063,7 +1067,10 @@ mod tests {
         let edge = loaded.edge.unwrap();
         assert_eq!(edge.module_indexes.len(), 1);
         assert_eq!(edge.module_indexes[0].pack_id, "ext-bsd-0000");
-        assert_eq!(edge.module_indexes[0].modules[0].depends_on, vec!["Mathlib"]);
+        assert_eq!(
+            edge.module_indexes[0].modules[0].depends_on,
+            vec!["Mathlib"]
+        );
 
         // Loads explicit file cleanly.
         let mut with_file = edge_vars.clone();
@@ -1071,7 +1078,10 @@ mod tests {
             "PM_VERIFY_EDGE_MODULE_INDEXES".into(),
             idx_file.to_str().unwrap().into(),
         );
-        assert_eq!(load(&with_file).unwrap().edge.unwrap().module_indexes.len(), 1);
+        assert_eq!(
+            load(&with_file).unwrap().edge.unwrap().module_indexes.len(),
+            1
+        );
 
         // Duplicate pack index is refused.
         let mut duplicate = edge_vars.clone();

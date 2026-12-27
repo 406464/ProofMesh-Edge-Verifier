@@ -58,8 +58,39 @@ pub enum StoreError {
     MissingFile(String),
 }
 
-struct Object {
+/// 与对象代际一起保留，最后一个工作区释放后仍能识别被替换的文件。
+/// 硬链接的增删会改变 ctime 和链接数，不应使内容失效。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
     len: u64,
+    #[cfg(target_os = "linux")]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            #[cfg(target_os = "linux")]
+            identity: link_identity(metadata),
+        }
+    }
+
+    fn matches(self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file()
+            && metadata.permissions().readonly()
+            && self == Self::from_metadata(metadata)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn link_identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec())
+}
+
+struct Object {
+    stamp: FileStamp,
     last_use: u64,
     pins: u64,
     /// 同一哈希被移除后重新放入时编号不同，旧的 [`Pinned`] 不会误减新对象的计数。
@@ -199,12 +230,12 @@ impl State {
         self.tick
     }
 
-    fn insert(&mut self, hash: Hash, len: u64) -> u64 {
+    fn insert(&mut self, hash: Hash, stamp: FileStamp) -> u64 {
         let tick = self.touch();
         if let Some(prev) = self.objects.insert(
             hash,
             Object {
-                len,
+                stamp,
                 last_use: tick,
                 pins: 1,
                 generation: tick,
@@ -219,7 +250,7 @@ impl State {
     fn forget(&mut self, hash: &Hash) {
         if let Some(object) = self.objects.remove(hash) {
             self.lru_order.remove(&(object.last_use, *hash.as_bytes()));
-            self.used -= object.len;
+            self.used -= object.stamp.len;
         }
     }
 }
@@ -274,8 +305,8 @@ impl Inner {
                 let linked = fs::symlink_metadata(self.object_path(&hash))
                     .is_ok_and(|m| has_other_links(&m));
                 if !linked {
-                    victims.push((true, hash, object.len));
-                    collected = collected.saturating_add(object.len);
+                    victims.push((true, hash, object.stamp.len));
+                    collected = collected.saturating_add(object.stamp.len);
                     if collected >= needed {
                         break;
                     }
@@ -337,14 +368,10 @@ impl Inner {
                         let hash = Hash::from_bytes(raw_hash);
                         state.objects.get(&hash).is_some_and(|o| o.pins == 0)
                     }),
-                None => state
-                    .lru_order
-                    .iter()
-                    .copied()
-                    .find(|&(_, raw_hash)| {
-                        let hash = Hash::from_bytes(raw_hash);
-                        state.objects.get(&hash).is_some_and(|o| o.pins == 0)
-                    }),
+                None => state.lru_order.iter().copied().find(|&(_, raw_hash)| {
+                    let hash = Hash::from_bytes(raw_hash);
+                    state.objects.get(&hash).is_some_and(|o| o.pins == 0)
+                }),
             };
             let Some(entry) = next else {
                 break;
@@ -399,12 +426,18 @@ impl Inner {
     }
 
     /// 把已校验、已落盘且只读的临时文件改名为正式对象。空间须已计入 `used`。
-    fn publish(&self, state: &mut State, hash: Hash, len: u64, from: &Path) -> io::Result<u64> {
+    fn publish(
+        &self,
+        state: &mut State,
+        hash: Hash,
+        stamp: FileStamp,
+        from: &Path,
+    ) -> io::Result<u64> {
         let path = self.object_path(&hash);
         // 索引里没有它，若磁盘上有同名文件则是残留。
         remove(&path)?;
         fs::rename(from, &path)?;
-        Ok(state.insert(hash, len))
+        Ok(state.insert(hash, stamp))
     }
 }
 
@@ -466,9 +499,9 @@ impl LocalStore {
         };
         let mut found = scan_objects(&root)?;
         found.sort_unstable_by_key(|(_, _, modified)| *modified);
-        for (hash, len, _) in found {
-            state.insert(hash, len);
-            state.used = state.used.saturating_add(len);
+        for (hash, stamp, _) in found {
+            state.insert(hash, stamp);
+            state.used = state.used.saturating_add(stamp.len);
         }
         for object in state.objects.values_mut() {
             object.pins = 0;
@@ -527,6 +560,7 @@ impl LocalStore {
     }
 
     /// 固定并返回对象。文件丢失、长度不符或不再只读时移除该条目并返回 `None`。
+    /// Linux 还要求设备、inode 和修改时间与扫描或发布时一致。
     pub fn get(&self, hash: &Hash) -> Option<Pinned> {
         self.pin_inner(&mut self.0.lock(), hash, true)
     }
@@ -541,17 +575,34 @@ impl LocalStore {
         self.pin_inner(state, hash, true)
     }
 
-    fn pin_inner(&self, state: &mut State, hash: &Hash, touch_lru: bool) -> Option<Pinned> {
-        let len = state.objects.get(hash)?.len;
-        let path = self.0.object_path(hash);
-        let intact = fs::symlink_metadata(&path)
-            .is_ok_and(|m| m.is_file() && m.len() == len && m.permissions().readonly());
-        if !intact {
-            state.forget(hash);
-            // 删除失败也无妨：重新放入时 publish 会再清一次。
-            let _ = remove(&path);
+    /// 核对正式路径，不改变固定计数或 LRU。旧句柄不得使后来重建的对象失效。
+    fn checked_object(
+        &self,
+        state: &mut State,
+        hash: &Hash,
+        expected_generation: Option<u64>,
+    ) -> Option<(FileStamp, u64)> {
+        let object = state.objects.get(hash)?;
+        let generation = object.generation;
+        if expected_generation.is_some_and(|expected| expected != generation) {
             return None;
         }
+        let stamp = object.stamp;
+        let path = self.0.object_path(hash);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| stamp.matches(&m)) {
+            state.forget(hash);
+            // 分片目录本身被替换为链接时，不要沿着它删除别处的同名文件。
+            let real_dir = |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+            if real_dir(self.root()) && path.parent().is_some_and(real_dir) {
+                let _ = remove(&path);
+            }
+            return None;
+        }
+        Some((stamp, generation))
+    }
+
+    fn pin_inner(&self, state: &mut State, hash: &Hash, touch_lru: bool) -> Option<Pinned> {
+        let (stamp, generation) = self.checked_object(state, hash, None)?;
         let next_tick = if touch_lru { Some(state.touch()) } else { None };
         let old_use = {
             let object = state.objects.get_mut(hash)?;
@@ -566,20 +617,14 @@ impl LocalStore {
             state.lru_order.remove(&(old_use, *hash.as_bytes()));
             state.lru_order.insert((tick, *hash.as_bytes()));
         }
-        let generation = state.objects.get(hash)?.generation;
-        Some(Pinned {
-            store: self.clone(),
-            hash: *hash,
-            len,
-            generation,
-        })
+        Some(self.pinned(*hash, stamp, generation))
     }
 
-    fn pinned(&self, hash: Hash, len: u64, generation: u64) -> Pinned {
+    fn pinned(&self, hash: Hash, stamp: FileStamp, generation: u64) -> Pinned {
         Pinned {
             store: self.clone(),
             hash,
-            len,
+            stamp,
             generation,
         }
     }
@@ -589,11 +634,51 @@ impl LocalStore {
         if blake3::hash(data) != expected {
             return Err(StoreError::HashMismatch);
         }
+        self.get_or_insert(expected, data.len() as u64, |file| {
+            file.write_all(data)?;
+            Ok(())
+        })
+    }
+
+    /// Return a cached object, or copy a bounded input into the CAS. On a
+    /// cache hit the reader is left untouched. On a miss recheck the exact
+    /// bytes written before publishing, even if the caller hashed the input.
+    pub fn get_or_put_reader(
+        &self,
+        expected: Hash,
+        len: u64,
+        mut input: impl Read,
+    ) -> Result<Pinned, StoreError> {
+        self.get_or_insert(expected, len, |file| {
+            let mut hash = blake3::Hasher::new();
+            let mut buf = vec![0; 128 * 1024];
+            while hash.count() < len {
+                let n = (len - hash.count()).min(buf.len() as u64) as usize;
+                input.read_exact(&mut buf[..n])?;
+                hash.update(&buf[..n]);
+                file.write_all(&buf[..n])?;
+            }
+            if input.read(&mut [0])? != 0 || hash.finalize() != expected {
+                return Err(StoreError::HashMismatch);
+            }
+            Ok(())
+        })
+    }
+
+    fn get_or_insert(
+        &self,
+        expected: Hash,
+        len: u64,
+        write: impl FnOnce(&mut File) -> Result<(), StoreError>,
+    ) -> Result<Pinned, StoreError> {
         let inner = &*self.0;
-        let len = data.len() as u64;
         let serial = {
             let mut state = inner.lock();
             if let Some(pinned) = self.pin(&mut state, &expected) {
+                drop(state);
+                if pinned.len() != len {
+                    return Err(StoreError::HashMismatch);
+                }
                 return Ok(pinned);
             }
             inner.reserve(&mut state, len)?;
@@ -604,16 +689,13 @@ impl LocalStore {
             .root
             .join(TMP_DIR)
             .join(format!("{serial}-{}", expected.to_hex()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         let written = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
-            set_read_only(&path)?;
-            self.publish(expected, len, &path)
+            write(&mut file)?;
+            self.publish(expected, len, &path, file)
         })();
         match written {
             Ok((pinned, consumed)) => {
@@ -630,7 +712,32 @@ impl LocalStore {
     }
 
     /// 返回对象，以及调用方预留的空间是否已转给它；并发写入者抢先时后者为 false。
-    fn publish(&self, hash: Hash, len: u64, from: &Path) -> Result<(Pinned, bool), StoreError> {
+    fn publish(
+        &self,
+        hash: Hash,
+        len: u64,
+        from: &Path,
+        file: File,
+    ) -> Result<(Pinned, bool), StoreError> {
+        file.sync_all()?;
+        // 从已写入的句柄记录身份，不在首次 get 时采信路径上出现的文件。
+        let stamp = FileStamp {
+            len,
+            #[cfg(target_os = "linux")]
+            identity: link_identity(&file.metadata()?),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        }
+        drop(file);
+        #[cfg(not(target_os = "linux"))]
+        set_read_only(from)?;
+        #[cfg(target_os = "linux")]
+        if !stamp.matches(&fs::symlink_metadata(from)?) {
+            return Err(StoreError::HashMismatch);
+        }
         let directory = self.0.object_path(&hash);
         let directory = directory.parent().unwrap_or(&self.0.root);
         ensure_dir(directory)?;
@@ -639,9 +746,9 @@ impl LocalStore {
             let _ = remove(from);
             return Ok((pinned, false));
         }
-        let generation = self.0.publish(&mut state, hash, len, from)?;
+        let generation = self.0.publish(&mut state, hash, stamp, from)?;
         drop(state);
-        let pinned = self.pinned(hash, len, generation);
+        let pinned = self.pinned(hash, stamp, generation);
         // 改名已生效，目录 fsync 失败只影响断电后的持久性，届时重新下载即可。
         let _ = sync_dir(directory);
         Ok((pinned, true))
@@ -773,7 +880,8 @@ impl LocalStore {
             .root
             .join(TMP_DIR)
             .join(format!("{}.ltoc", state.touch()));
-        if let Err(error) = fs::write(&temporary, signed).and_then(|()| fs::rename(&temporary, &path))
+        if let Err(error) =
+            fs::write(&temporary, signed).and_then(|()| fs::rename(&temporary, &path))
         {
             let _ = remove(&temporary);
             return Err(error.into());
@@ -873,7 +981,7 @@ impl LocalStore {
     }
 }
 
-fn scan_objects(root: &Path) -> Result<Vec<(Hash, u64, SystemTime)>, StoreError> {
+fn scan_objects(root: &Path) -> Result<Vec<(Hash, FileStamp, SystemTime)>, StoreError> {
     let mut found = Vec::new();
     for prefix in fs::read_dir(root)? {
         let prefix = prefix?;
@@ -899,7 +1007,7 @@ fn scan_objects(root: &Path) -> Result<Vec<(Hash, u64, SystemTime)>, StoreError>
                 set_read_only(&entry.path())?;
             }
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            found.push((hash, metadata.len(), modified));
+            found.push((hash, FileStamp::from_metadata(&metadata), modified));
         }
     }
     Ok(found)
@@ -909,7 +1017,7 @@ fn scan_objects(root: &Path) -> Result<Vec<(Hash, u64, SystemTime)>, StoreError>
 pub struct Pinned {
     store: LocalStore,
     hash: Hash,
-    len: u64,
+    stamp: FileStamp,
     generation: u64,
 }
 
@@ -917,19 +1025,42 @@ impl std::fmt::Debug for Pinned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pinned")
             .field("hash", &self.hash)
-            .field("len", &self.len)
+            .field("len", &self.stamp.len)
             .finish_non_exhaustive()
     }
 }
 
 impl Pinned {
+    /// 复查本代 CAS 正式路径，失效则移出索引。此检查不续期 LRU 或重新计算文件哈希。
+    #[cfg(target_os = "linux")]
+    pub fn is_current(&self) -> bool {
+        self.store
+            .checked_object(&mut self.store.0.lock(), &self.hash, Some(self.generation))
+            .is_some()
+    }
+
+    /// 比较两个固定对象的仓库、代际和文件身份，不访问磁盘。
+    #[cfg(target_os = "linux")]
+    pub fn same_file(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store.0, &other.store.0)
+            && self.hash == other.hash
+            && self.generation == other.generation
+            && self.stamp == other.stamp
+    }
+
+    /// 核对工作区硬链接。传入 symlink_metadata 的结果，避免跟随末级符号链接。
+    #[cfg(target_os = "linux")]
+    pub fn matches_link(&self, metadata: &fs::Metadata) -> bool {
+        self.stamp.matches(metadata)
+    }
+
     pub fn hash(&self) -> Hash {
         self.hash
     }
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> u64 {
-        self.len
+        self.stamp.len
     }
 
     pub fn path(&self) -> PathBuf {
@@ -942,7 +1073,19 @@ impl Pinned {
     }
 
     pub fn open(&self) -> io::Result<File> {
-        File::open(self.path())
+        let file = File::open(self.path())?;
+        #[cfg(target_os = "linux")]
+        {
+            // pin 与打开文件之间可能发生失效和重建，旧 pin 不能读到替换物或新代。
+            let metadata = file.metadata()?;
+            let state = self.store.0.lock();
+            if !state.objects.get(&self.hash).is_some_and(|object| {
+                object.generation == self.generation && object.stamp.matches(&metadata)
+            }) {
+                return Err(io::Error::other("CAS object changed since pinning"));
+            }
+        }
+        Ok(file)
     }
 }
 
@@ -1056,13 +1199,13 @@ impl Partial {
                 need: self.len,
             });
         }
-        if let Some(file) = self.file.take() {
-            file.sync_all()?;
-        }
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| io::Error::other("partial file is closed"))?;
         let path = self.path();
-        set_read_only(&path)?;
         let store = self.store.clone();
-        let (pinned, consumed) = store.publish(self.hash, self.len, &path)?;
+        let (pinned, consumed) = store.publish(self.hash, self.len, &path, file)?;
         let mut state = store.0.lock();
         state.partials.remove(&self.hash);
         if !consumed {
@@ -1119,6 +1262,70 @@ mod tests {
 
     fn put(store: &LocalStore, data: &[u8]) -> Pinned {
         store.put_bytes(blake3::hash(data), data).unwrap()
+    }
+
+    #[test]
+    fn streamed_object_has_bounded_reads_exact_length_and_atomic_publication() {
+        struct CountReads<'a>(&'a [u8], usize);
+        impl Read for CountReads<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                assert!(bytes.len() <= 128 * 1024);
+                self.1 += 1;
+                self.0.read(bytes)
+            }
+        }
+        let raw = sample(7, (1 << 20) + 7);
+        let len = raw.len() as u64;
+        let hash = blake3::hash(&raw);
+        let (_, other) = raw.split_at(1);
+        let (_dir, cas) = store(len);
+        for bytes in [other, &sample(9, raw.len()), &sample(7, raw.len() + 1)] {
+            assert!(cas.get_or_put_reader(hash, len, bytes).is_err());
+            assert!(!cas.contains(&hash));
+            assert_eq!(cas.usage().used, 0);
+            assert_eq!(files_in(&cas.root().join(TMP_DIR)), 0);
+        }
+        let mut reads = CountReads(&raw, 0);
+        let pin = cas.get_or_put_reader(hash, len, &mut reads).unwrap();
+        assert!(reads.1 > 8);
+        assert_eq!(fs::read(pin.path()).unwrap(), raw);
+        assert_eq!(cas.usage().used, len);
+        let second = cas.get_or_put_reader(hash, len, io::empty()).unwrap();
+        assert_eq!(second.path(), pin.path());
+        assert!(matches!(
+            cas.get_or_put_reader(hash, len + 1, io::empty()),
+            Err(StoreError::HashMismatch)
+        ));
+        assert_eq!(cas.shrink_to(0), len);
+        drop((pin, second));
+        assert_eq!(cas.shrink_to(0), 0);
+    }
+
+    #[test]
+    fn streamed_object_reserves_before_reading_and_rolls_back_on_io_error() {
+        struct Fail(bool);
+        impl Read for Fail {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0 = true;
+                Err(io::Error::other("test read failed"))
+            }
+        }
+        let (_dir, cas) = store(3);
+        let hash = blake3::hash(b"abc");
+        let mut reader = Fail(false);
+        assert!(matches!(
+            cas.get_or_put_reader(hash, 4, &mut reader),
+            Err(StoreError::CapacityExceeded { .. })
+        ));
+        assert!(!reader.0);
+        assert!(matches!(
+            cas.get_or_put_reader(hash, 3, &mut reader),
+            Err(StoreError::Io(_))
+        ));
+        assert!(reader.0);
+        assert_eq!(cas.usage().used, 0);
+        assert_eq!(files_in(&cas.root().join(TMP_DIR)), 0);
+        assert_eq!(put(&cas, b"abc").hash(), hash);
     }
 
     fn partial(store: &LocalStore, outboard: &Outboard) -> Partial {
@@ -1281,6 +1488,200 @@ mod tests {
         assert!(fresh.path().exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_link_identity_tracks_the_store_generation() {
+        let (dir, store) = store(1024);
+        let hash = put(&store, b"data").hash();
+        let first = store.get(&hash).unwrap();
+        let link = dir.path().join("held");
+        fs::hard_link(first.path(), &link).unwrap();
+        assert!(first.same_file(&store.get(&hash).unwrap()));
+        assert!(first.matches_link(&fs::symlink_metadata(&link).unwrap()));
+        fs::remove_file(first.path()).unwrap();
+        assert!(store.get(&hash).is_none());
+        drop(put(&store, b"data"));
+        let second = store.get(&hash).unwrap();
+        assert!(!first.same_file(&second));
+        assert!(!second.matches_link(&fs::symlink_metadata(&link).unwrap()));
+        drop(first);
+        assert_eq!(store.shrink_to(0), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn replace_read_only(path: &Path, bytes: &[u8]) {
+        // 先建新文件再改名，保证 inode 不同，长度、只读位和 mtime 均相同。
+        let original = fs::metadata(path).unwrap();
+        assert_eq!(original.len(), bytes.len() as u64);
+        let next = path.with_extension("replacement");
+        let mut file = File::create_new(&next).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(original.modified().unwrap()).unwrap();
+        drop(file);
+        set_read_only(&next).unwrap();
+        fs::rename(next, path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_length_replacement_is_rejected_without_a_live_pin() {
+        let (_dir, store) = store(4);
+        let hash = blake3::hash(b"data");
+        let path = put(&store, b"data").path();
+        // 首次 get 前就发生替换，不得把替换物作为这一代的身份基线。
+        replace_read_only(&path, b"oops");
+        assert!(store.get(&hash).is_none());
+        assert_eq!(store.usage().used, 0);
+        assert!(!path.exists());
+
+        drop(put(&store, b"data"));
+        let link = path.with_extension("workspace");
+        fs::hard_link(store.get(&hash).unwrap().path(), &link).unwrap();
+        fs::remove_file(link).unwrap();
+        // 旧版工作区、旧 pin 都已释放，再次替换也应检出。
+        replace_read_only(&path, b"oops");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert!(store.get(&hash).is_none()));
+            }
+        });
+        assert!(!store.contains(&hash));
+        assert_eq!(store.usage().used, 0);
+        let rebuilt = put(&store, b"data");
+        assert_eq!(fs::read(rebuilt.path()).unwrap().as_slice(), b"data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_records_identity_before_the_first_pin_and_put_repairs_a_replacement() {
+        let (dir, store) = store(4);
+        let path = put(&store, b"data").path();
+        drop(store);
+        let store = LocalStore::open(dir.path().join("cas"), 4).unwrap();
+        replace_read_only(&path, b"oops");
+        // put_bytes 的已存在分支也必须检查身份，不能丢掉刚校验过的正确内容。
+        let rebuilt = put(&store, b"data");
+        assert_eq!(fs::read(rebuilt.path()).unwrap().as_slice(), b"data");
+        assert_eq!(store.usage().used, 4);
+        assert!(store.scrub(&rebuilt.hash()).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_old_pins_cannot_read_or_unpin_a_rebuilt_generation() {
+        let (_dir, store) = store(4);
+        let published = put(&store, b"data");
+        let hash = published.hash();
+        let old: Vec<_> = (0..8).map(|_| store.get(&hash).unwrap()).collect();
+        replace_read_only(&published.path(), b"oops");
+        assert!(published.open().is_err());
+        assert!(store.get(&hash).is_none());
+        drop(put(&store, b"data"));
+        let fresh = store.get(&hash).unwrap();
+        std::thread::scope(|scope| {
+            let store = &store;
+            let fresh = &fresh;
+            for stale in old {
+                scope.spawn(move || {
+                    assert!(!stale.same_file(fresh));
+                    assert!(stale.open().is_err());
+                    drop(stale);
+                    assert!(store.get(&hash).unwrap().same_file(fresh));
+                });
+            }
+        });
+        drop(published);
+        assert_eq!(store.shrink_to(0), 4);
+        assert!(fresh.open().is_ok());
+        drop(fresh);
+        assert_eq!(store.shrink_to(0), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_commit_records_identity_and_changed_mtime_invalidates_the_object() {
+        let (_dir, store) = store(4);
+        let data = b"data";
+        let outboard = Outboard::create(data).unwrap();
+        let mut first = partial(&store, &outboard);
+        append(&mut first, &outboard, data, 1);
+        let path = first.commit().unwrap().path();
+        replace_read_only(&path, b"oops");
+        let mut next = partial(&store, &outboard);
+        append(&mut next, &outboard, data, 1);
+        let valid = next.commit().unwrap();
+        assert_eq!(fs::read(valid.path()).unwrap().as_slice(), data);
+        File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(store.get(&outboard.root()).is_none());
+        assert_eq!(store.usage().used, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_commit_refuses_a_replaced_staging_file() {
+        let (_dir, store) = store(4);
+        let outboard = Outboard::create(b"data").unwrap();
+        let mut pending = partial(&store, &outboard);
+        append(&mut pending, &outboard, b"data", 1);
+        replace_read_only(&pending.path(), b"oops");
+        assert!(matches!(pending.commit(), Err(StoreError::HashMismatch)));
+        assert!(!store.contains(&outboard.root()));
+        let retry = partial(&store, &outboard);
+        assert_eq!(retry.position(), 0);
+        drop(retry);
+        assert_eq!(store.usage().used, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalidating_a_replaced_shard_preserves_the_external_file() {
+        let (dir, store) = store(4);
+        let pin = put(&store, b"data");
+        let path = pin.path();
+        let shard = path.parent().unwrap();
+        fs::rename(shard, dir.path().join("original")).unwrap();
+        let foreign = dir.path().join("foreign");
+        fs::create_dir(&foreign).unwrap();
+        let external = foreign.join(path.file_name().unwrap());
+        fs::write(&external, b"oops").unwrap();
+        set_read_only(&external).unwrap();
+        std::os::unix::fs::symlink(&foreign, shard).unwrap();
+        assert!(store.get(&pin.hash()).is_none());
+        assert_eq!(fs::read(external).unwrap().as_slice(), b"oops");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rechecking_a_cached_pin_preserves_lru_and_invalidates_only_its_generation() {
+        let (dir, store) = store(16);
+        let old = put(&store, b"data");
+        let other = put(&store, b"next").hash();
+        let link = dir.path().join("workspace");
+        fs::hard_link(old.path(), &link).unwrap();
+        assert!(old.is_current());
+        assert!(old.matches_link(&fs::symlink_metadata(&link).unwrap()));
+        assert_eq!(store.hashes(), [other, old.hash()]);
+
+        // 旧硬链接仍然正确，CAS 正式文件却已被替换。两者必须分别检查。
+        replace_read_only(&old.path(), b"oops");
+        assert!(old.matches_link(&fs::symlink_metadata(&link).unwrap()));
+        assert!(!old.is_current());
+        assert_eq!(store.hashes(), [other]);
+        assert_eq!(store.usage().used, 4);
+
+        let rebuilt = put(&store, b"data");
+        assert!(!old.is_current());
+        assert!(rebuilt.is_current());
+        assert!(!rebuilt.matches_link(&fs::symlink_metadata(&link).unwrap()));
+        assert!(rebuilt.same_file(&store.get(&old.hash()).unwrap()));
+        assert_eq!(store.hashes(), [old.hash(), other]);
+        drop(old);
+        assert_eq!(store.shrink_to(0), 4);
+    }
+
     #[test]
     fn reopen_rebuilds_index_and_rejects_modified_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -1315,7 +1716,7 @@ mod tests {
         let hash = blake3::hash(&data);
         let path = put(&store, &data).path();
         assert!(store.scrub(&hash).unwrap());
-        // 长度与只读位都不变，只有重算哈希才能发现。
+        // 长度与只读位都不变，Linux 也可能先在 get 时发现身份变化。
         remove(&path).unwrap();
         fs::write(&path, sample(2, 5000)).unwrap();
         set_read_only(&path).unwrap();

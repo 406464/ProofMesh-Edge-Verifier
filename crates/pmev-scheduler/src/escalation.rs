@@ -23,6 +23,9 @@ pub const REPORT_WINDOW_MS: u64 = 60 * 60 * 1_000;
 const MAX_TRACKED_MEMBERS: usize = 16_384;
 /// Unbelieved reports on one job before only trusted nodes may run it.
 const MAX_UNCONFIRMED: u8 = 3;
+const MIB: u64 = 1 << 20;
+// A full T1 sandbox can use half the RAM at the 16 GiB admission threshold.
+const FULL_T1_BYTES: u64 = (MemoryTier::T1_FULL_RAM_MB / 2) as u64 * MIB;
 /// Pressure stall limits of the sandbox: more than 20% for 60 s.
 const PSI_PERCENT: u8 = 20;
 const PSI_DURATION_MS: u64 = 60_000;
@@ -140,6 +143,8 @@ pub enum Decision {
     Retry {
         attempt: u32,
         min_tier: MemoryTier,
+        /// Tighten the existing estimate to at least this many MiB, or zero for no change.
+        min_offer_mb: u32,
         preferred_tier: MemoryTier,
         trusted_only: bool,
         escalated: bool,
@@ -263,16 +268,31 @@ impl EscalationState {
         self.reporters.iter().map(|r| r.member_id.clone()).collect()
     }
 
-    /// The largest tier on which two members ran out of memory. What is too large for one
-    /// tier is too large for the smaller ones.
-    fn confirmed_tier(&self) -> Option<MemoryTier> {
-        let reports = self.reporters.iter();
-        let mut tiers: Vec<MemoryTier> = reports
-            .filter(|r| r.believed && !r.runaway)
-            .map(|r| r.tier)
-            .collect();
-        tiers.sort_unstable();
-        tiers.iter().rev().nth(1).copied()
+    /// A hard change must be supported by this lease and, outside the center,
+    /// one independent report. A small lease on any tier can confirm only an
+    /// offer floor. Above the full T1 threshold, compare tiers as before.
+    fn confirmed_memory(&self, report: &ResourceReport<'_>) -> (Option<MemoryTier>, u32) {
+        let mut tier = report.worker_tier;
+        let mut limit = report.limit_bytes;
+        if !report.trusted {
+            let Some(other) = self
+                .reporters
+                .iter()
+                .filter(|r| {
+                    r.believed && !r.runaway && !r.member_id.eq_ignore_ascii_case(report.member_id)
+                })
+                .max_by_key(|r| (r.limit_bytes.min(FULL_T1_BYTES), r.tier))
+            else {
+                return (None, 0);
+            };
+            tier = tier.min(other.tier);
+            limit = limit.min(other.limit_bytes);
+        }
+        if limit >= FULL_T1_BYTES {
+            (Some(tier), 0)
+        } else {
+            (None, (limit / MIB) as u32 + 1)
+        }
     }
 
     /// Whether too little time is left for another run.
@@ -314,20 +334,8 @@ impl EscalationState {
             });
         }
 
-        let next_tier = report
-            .worker_tier
-            .next()
-            .filter(|_| self.policy.max_escalations > 0);
-        // Tiers matter only while a larger one could still help.
-        let one_tier = !runaway && self.policy.max_escalations > 0;
-        let agree = |same_tier: bool| {
-            let same = |r: &&Reporter| {
-                r.believed && r.runaway == runaway && (!same_tier || r.tier == report.worker_tier)
-            };
-            report.trusted || (!central && self.reporters.iter().filter(same).count() >= 2)
-        };
-        let confirmed = agree(one_tier);
         let mut escalated = false;
+        let mut min_offer_mb = 0;
         let cause = if !believed {
             if report.trusted && self.trusted_only {
                 Some(TerminalCause::Unverifiable)
@@ -336,32 +344,43 @@ impl EscalationState {
                 self.trusted_only |= central && self.unconfirmed >= MAX_UNCONFIRMED;
                 None
             }
-        } else if runaway {
-            // The limits are the same on every tier, so a larger machine does not help.
+        } else if runaway || self.policy.max_escalations == 0 {
+            // Runaway limits and glue jobs are independent of the tier.
+            let confirmed = report.trusted
+                || (!central
+                    && self
+                        .reporters
+                        .iter()
+                        .filter(|r| r.believed && r.runaway == runaway)
+                        .nth(1)
+                        .is_some());
             self.trusted_only |= central;
-            confirmed.then_some(TerminalCause::Runaway)
-        } else if let Some(next) = next_tier {
-            if next > self.preferred_tier {
-                self.preferred_tier = next;
-                self.escalations = self.escalations.saturating_add(1);
-                escalated = true;
-            }
-            let too_small = if report.trusted {
-                Some(report.worker_tier)
-            } else {
-                self.confirmed_tier()
-            };
-            if let Some(tier) = too_small.and_then(MemoryTier::next) {
-                self.min_tier = self.min_tier.max(tier);
-            }
-            None
-        } else {
-            self.trusted_only |= central;
-            confirmed.then_some(if report.worker_tier.next().is_none() {
+            confirmed.then_some(if runaway {
+                TerminalCause::Runaway
+            } else if report.worker_tier.next().is_none() {
                 TerminalCause::TopTier
             } else {
                 TerminalCause::EscalationNotAllowed
             })
+        } else {
+            let (confirmed, floor) = self.confirmed_memory(report);
+            min_offer_mb = floor;
+            if let Some(next) = report.worker_tier.next() {
+                if next > self.preferred_tier {
+                    self.preferred_tier = next;
+                    self.escalations = self.escalations.saturating_add(1);
+                    escalated = true;
+                }
+                if let Some(tier) = confirmed.and_then(MemoryTier::next) {
+                    self.min_tier = self.min_tier.max(tier);
+                }
+                None
+            } else {
+                // D33: a partial offer cannot confirm exhaustion of T4.
+                self.trusted_only |= central && report.limit_bytes >= FULL_T1_BYTES;
+                (confirmed == Some(MemoryTier::T4_128G) && (report.trusted || !central))
+                    .then_some(TerminalCause::TopTier)
+            }
         };
         if let Some(cause) = cause {
             return Decision::Finish(self.terminal(cause, report.attempt));
@@ -374,6 +393,7 @@ impl EscalationState {
         Decision::Retry {
             attempt: report.attempt,
             min_tier: self.min_tier,
+            min_offer_mb,
             preferred_tier: self.preferred_tier,
             trusted_only: self.trusted_only,
             escalated,
@@ -471,6 +491,14 @@ mod tests {
         EscalationState::new(EscalationPolicy::leaf(0), tier, 0)
     }
 
+    fn t1_oom(member: &str, cap_mb: u32) -> ResourceReport<'_> {
+        ResourceReport {
+            limit_bytes: u64::from(cap_mb) * MIB,
+            peak_bytes: u64::from(cap_mb) * MIB,
+            ..oom(member, T1, false)
+        }
+    }
+
     fn retry(
         min_tier: MemoryTier,
         preferred_tier: MemoryTier,
@@ -480,6 +508,7 @@ mod tests {
         Decision::Retry {
             attempt: 2,
             min_tier,
+            min_offer_mb: 0,
             preferred_tier,
             trusted_only,
             escalated,
@@ -616,6 +645,181 @@ mod tests {
         };
         let decision = s.observe(&mut b, &bad, false, 0);
         assert_eq!(decision, retry(T2, T3, false, false));
+    }
+
+    #[test]
+    fn t1_needs_two_full_leases_to_rule_out_the_whole_tier() {
+        for (first, second) in [
+            (3_072, 4_096),
+            (4_096, 3_072),
+            (4_096, 4_096),
+            (7_167, 8_188),
+        ] {
+            let (mut s, mut b) = (leaf(T1), ReportBudget::new());
+            let mut a = t1_oom("a", first);
+            a.peak_bytes = u64::MAX; // The reported peak never sets the floor.
+            assert_eq!(s.observe(&mut b, &a, true, 0), retry(T1, T2, false, true));
+            let decision = s.observe(&mut b, &t1_oom("b", second), true, 0);
+            assert_eq!(
+                decision,
+                Decision::Retry {
+                    attempt: 2,
+                    min_tier: T1,
+                    min_offer_mb: first.min(second) + 1,
+                    preferred_tier: T2,
+                    trusted_only: false,
+                    escalated: false,
+                }
+            );
+        }
+
+        let (mut s, mut b) = (leaf(T1), ReportBudget::new());
+        s.observe(&mut b, &t1_oom("a", 4_096), false, 0);
+        s.observe(&mut b, &t1_oom("b", 7_168), false, 0);
+        assert_eq!(s.min_tier(), T1);
+        let full = s.observe(&mut b, &t1_oom("c", 8_188), false, 0);
+        assert_eq!(full, retry(T2, T2, false, false));
+        assert_eq!(s.escalations(), 1);
+        assert_eq!(
+            s.observe(&mut b, &t1_oom("d", 4_096), false, 0),
+            Decision::Stale
+        );
+    }
+
+    #[test]
+    fn small_leases_on_any_tier_only_confirm_an_offer_floor() {
+        for small in MemoryTier::ALL {
+            for other in MemoryTier::ALL {
+                for reverse in [false, true] {
+                    let (mut s, mut b) = (leaf(T1), ReportBudget::new());
+                    let mut reports = [
+                        ResourceReport {
+                            worker_tier: small,
+                            ..t1_oom("small", 4_096)
+                        },
+                        oom("other", other, false),
+                    ];
+                    if reverse {
+                        reports.reverse();
+                    }
+                    let first = s.observe(&mut b, &reports[0], false, 0);
+                    assert!(matches!(
+                        first,
+                        Decision::Retry {
+                            min_offer_mb: 0,
+                            ..
+                        }
+                    ));
+                    let mut restored = EscalationState::from_json(&s.to_json()).unwrap();
+                    let second = restored.observe(&mut b, &reports[1], false, 1);
+                    assert!(
+                        matches!(
+                            second,
+                            Decision::Retry {
+                                min_tier: T1,
+                                min_offer_mb: 4_097,
+                                attempt: 2,
+                                ..
+                            }
+                        ),
+                        "{reports:?}: {second:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_lease_must_itself_support_the_change() {
+        for tier in [T1, T2, T3] {
+            let (mut s, mut b) = (leaf(T1), ReportBudget::new());
+            s.observe(&mut b, &oom("a", tier, false), false, 0);
+            s.observe(&mut b, &oom("b", T4, false), false, 1);
+            // The store cannot apply the old pair's tier jump to a smaller lease.
+            let small = s.observe(&mut b, &t1_oom("c", 4_096), false, 2);
+            assert!(matches!(
+                small,
+                Decision::Retry {
+                    min_tier: T1,
+                    min_offer_mb: 4_097,
+                    ..
+                }
+            ));
+            let full = s.observe(&mut b, &oom("d", T1, false), false, 3);
+            assert_eq!(full, retry(T2, tier.next().unwrap(), false, false));
+        }
+    }
+
+    #[test]
+    fn a_small_top_tier_report_does_not_end_a_job() {
+        let small = |member, trusted| ResourceReport {
+            worker_tier: T4,
+            trusted,
+            ..t1_oom(member, 4_096)
+        };
+        let (mut s, mut b) = (leaf(T4), ReportBudget::new());
+        for r in [small("a", false), small("b", false), small("center", true)] {
+            let d = s.observe(&mut b, &r, false, 0);
+            assert!(matches!(d, Decision::Retry { min_tier: T4, .. }));
+        }
+        let first = s.observe(&mut b, &oom("c", T4, false), false, 1);
+        assert!(matches!(first, Decision::Retry { .. }));
+        let second = s.observe(&mut b, &oom("d", T4, false), false, 2);
+        assert_eq!(cause(second), Some(TerminalCause::TopTier));
+    }
+
+    #[test]
+    fn a_small_t1_center_lease_raises_only_the_floor() {
+        let (mut s, mut b) = (leaf(T1), ReportBudget::new());
+        s.restrict_to_trusted();
+        let center = |mb| ResourceReport {
+            trusted: true,
+            ..t1_oom("center", mb)
+        };
+        assert_eq!(
+            s.observe(&mut b, &center(4_096), true, 0),
+            Decision::Retry {
+                attempt: 2,
+                min_tier: T1,
+                min_offer_mb: 4_097,
+                preferred_tier: T2,
+                trusted_only: true,
+                escalated: true,
+            }
+        );
+        assert_eq!(
+            s.observe(&mut b, &center(7_168), true, 0),
+            retry(T2, T2, true, false)
+        );
+        assert!(s.excluded_members().is_empty());
+    }
+
+    #[test]
+    fn only_independent_believed_memory_reports_can_raise_the_t1_floor() {
+        let (mut s, mut b) = (leaf(T1), ReportBudget::new());
+        for _ in 0..REPORT_QUOTA {
+            assert!(b.spend("spent", 0));
+        }
+        let mut bad = t1_oom("bad", 4_096);
+        bad.peak_bytes = 0;
+        let mut runaway = t1_oom("runaway", 4_096);
+        runaway.evidence = ResourceEvidence::FileSizeCap {
+            written_bytes: 2 * GIB,
+        };
+        for r in [bad, runaway, t1_oom("spent", 4_096)] {
+            assert_eq!(s.observe(&mut b, &r, false, 0), retry(T1, T1, false, false));
+        }
+        let a = t1_oom("a", 4_096);
+        assert_eq!(s.observe(&mut b, &a, false, 0), retry(T1, T2, false, true));
+        let twin = ResourceReport {
+            worker_id: "twin",
+            member_id: "A",
+            ..a
+        };
+        assert_eq!(
+            s.observe(&mut b, &twin, false, 0),
+            retry(T1, T2, false, false)
+        );
     }
 
     #[test]

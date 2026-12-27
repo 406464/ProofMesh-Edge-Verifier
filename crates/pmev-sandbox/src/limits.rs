@@ -11,6 +11,25 @@ use crate::outcome::{KillReason, SandboxError};
 pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
 
+/// Lean's Linux RSS counter includes clean, file-backed Mathlib mappings even
+/// when the page cache belongs to the parent cgroup. Using the job's charge
+/// limit as the RSS cutoff can abort a simple `import Mathlib` before any
+/// theorem runs. Large files on Lean 4.36 mapped about 7 GiB of clean files
+/// in the home-node tests. Allow up to 8 GiB for mappings, with a 16 GiB
+/// ceiling on the adjusted RSS check. Leave other platforms, small probes
+/// and larger budgets unchanged.
+///
+/// Only use this for Lean's `-M` **inside** the enforced OS sandbox. Never use
+/// it to request, reserve or advertise memory. The job and aggregate cgroups,
+/// swap controls and pressure watchdog keep their original, tighter limits.
+pub fn lean_rss_limit_mb(sandbox_mb: u64) -> u64 {
+    if cfg!(target_os = "linux") && (2_048..16_384).contains(&sandbox_mb) {
+        (sandbox_mb + 8_192).min(16_384)
+    } else {
+        sandbox_mb
+    }
+}
+
 /// Below this ceiling a run cannot do useful work, so it is refused.
 pub const MIN_MEMORY_BYTES: u64 = 64 * MIB;
 const MAX_ARGS: usize = 1024;
@@ -352,6 +371,35 @@ mod tests {
         assert_eq!(host(u64::MAX, u64::MAX).sandbox_cap(), u64::MAX / 2);
         // A bogus sample must not raise the ceiling.
         assert_eq!(host(100, u64::MAX).sandbox_cap(), 50);
+    }
+
+    #[test]
+    fn lean_rss_allowance_does_not_change_the_hard_budget() {
+        for mib in [256, 1_024, 2_047, 16_384, 32_768, u64::MAX] {
+            assert_eq!(lean_rss_limit_mb(mib), mib);
+        }
+        for (mib, rss) in [
+            (2_048, 10_240),
+            (2_764, 10_956),
+            (3_071, 11_263),
+            (3_072, 11_264),
+            (4_096, 12_288),
+            (8_192, 16_384),
+            (16_383, 16_384),
+        ] {
+            assert_eq!(
+                lean_rss_limit_mb(mib),
+                if cfg!(target_os = "linux") { rss } else { mib }
+            );
+        }
+        for bytes in [2 * GIB, 2_764 * MIB, 4 * GIB] {
+            let limits = Limits::new(bytes, Duration::from_secs(30));
+            assert_eq!(
+                limits.effective_memory(host(8 * GIB, 8 * GIB)).unwrap(),
+                bytes
+            );
+            assert_eq!(limits.swap_bytes, 0);
+        }
     }
 
     #[test]

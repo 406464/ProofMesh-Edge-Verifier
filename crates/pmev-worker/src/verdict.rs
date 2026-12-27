@@ -168,7 +168,10 @@ fn out_of_memory(report: &ExecReport, want: u64, trigger: OomTrigger) -> Verdict
     if report.memory_limit_bytes < want {
         return Verdict::resource("the host could not provide the requested memory");
     }
-    let peak = to_mb(report.peak_memory_bytes).max(1);
+    let peak = to_mb(report.peak_memory_bytes);
+    if peak == 0 {
+        return Verdict::resource("the sandbox did not record a reportable memory peak");
+    }
     let at_ms = u64::try_from(report.wall_time.as_millis()).unwrap_or(u64::MAX);
     Verdict::Fault(
         EdgeResult::OomExceededTier(OomReport {
@@ -185,18 +188,56 @@ fn out_of_memory(report: &ExecReport, want: u64, trigger: OomTrigger) -> Verdict
     )
 }
 
-/// Lean 自己的 `-M` 检查和 C++ 分配失败都会以异常终止进程。
-fn aborted_for_memory(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        line.contains("uncaught exception of type lean::memory_exception")
-            || line.contains("uncaught exception of type std::bad_alloc")
-            || line.contains("instance of 'std::bad_alloc'")
+const LEAN_MEMORY_EXHAUSTED: &str = "Lean reported memory exhaustion";
+
+/// 只认诊断本身，不能把语法错误里引用的字符串或多行文本当成另一条诊断。
+fn lean_limit(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    let text = text.strip_prefix("(kernel) ").unwrap_or(text);
+    if matches!(
+        text,
+        "excessive memory consumption detected" | "lean::memory_exception" | "std::bad_alloc"
+    ) || text.starts_with("excessive memory consumption detected at '")
+    {
+        return Some(LEAN_MEMORY_EXHAUSTED);
+    }
+    // 心跳是 -DmaxHeartbeats 的计算预算，与沙箱的墙钟超时分开。
+    let first = text
+        .strip_prefix("(deterministic) timeout")?
+        .lines()
+        .next()?;
+    first
+        .contains("maximum number of heartbeats")
+        .then_some("Lean reached the heartbeat limit")
+}
+
+/// libc++abi 和 libstdc++ 的异常终止消息只从 stderr 识别。
+fn stderr_limit(stderr: &str) -> Option<&'static str> {
+    stderr.lines().find_map(|line| {
+        let line = line.trim();
+        let exception = line
+            .strip_prefix("libc++abi: terminating due to ")
+            .or_else(|| line.strip_prefix("libc++abi: terminating with "))
+            .or_else(|| line.strip_prefix("terminate called after throwing an "))
+            .unwrap_or(line);
+        let kind = exception
+            .split_once(": ")
+            .map_or(exception, |(kind, _)| kind);
+        if matches!(
+            kind,
+            "uncaught exception of type lean::memory_exception"
+                | "uncaught exception of type std::bad_alloc"
+                | "instance of 'lean::memory_exception'"
+                | "instance of 'std::bad_alloc'"
+        ) {
+            return Some(LEAN_MEMORY_EXHAUSTED);
+        }
+        lean_limit(line.strip_prefix("what():").unwrap_or(line))
     })
 }
 
 /// 与证明内容无关的结局。返回 `None` 时应继续看编译器消息。
 pub fn stopped_by_limits(report: &ExecReport, memory_bytes: u64) -> Option<Verdict> {
-    let stderr = String::from_utf8_lossy(&report.stderr.bytes);
     Some(match report.termination {
         Termination::Killed(KillReason::MemoryLimit) => {
             out_of_memory(report, memory_bytes, OomTrigger::MemoryMax)
@@ -220,11 +261,12 @@ pub fn stopped_by_limits(report: &ExecReport, memory_bytes: u64) -> Option<Verdi
             Verdict::resource("compiler output exceeded the limit")
         }
         Termination::Exited(0) => return None,
-        _ if aborted_for_memory(&stderr) => {
-            out_of_memory(report, memory_bytes, OomTrigger::MemoryMax)
-        }
         _ if report.resource_limited() => Verdict::resource("a sandbox limit was reached"),
-        _ => return None,
+        // Lean 的 -M 统计 RSS，含映射文件。它和分配失败都不能证明沙箱触顶。
+        _ => {
+            let stderr = String::from_utf8_lossy(&report.stderr.bytes);
+            return stderr_limit(&stderr).map(Verdict::resource);
+        }
     })
 }
 
@@ -233,6 +275,13 @@ pub fn classify(report: &ExecReport, want: &Expectation<'_>, redact: &Redactor) 
         return verdict;
     }
     let messages = parse_messages(&report.stdout.bytes);
+    if let Some(detail) = messages
+        .iter()
+        .filter(|message| message.is_error())
+        .find_map(|message| lean_limit(&message.data))
+    {
+        return Verdict::resource(detail);
+    }
     if messages.iter().any(Message::is_import_failure) {
         return Verdict::environment(&redact.clean(&render(&messages)));
     }
@@ -583,8 +632,12 @@ mod tests {
             (MemoryLimit, OomTrigger::MemoryMax),
             (MemoryPressure, OomTrigger::PsiThrash),
         ] {
-            let oom = oom(judge(&killed(reason)));
+            let mut run = killed(reason);
+            let oom = oom(judge(&run));
             assert_eq!((oom.trigger, oom.peak_rss_mb), (trigger, 900));
+            // 缺失的峰值不能补成 1 MiB 上报。
+            run.peak_memory_bytes = 0;
+            assert_eq!(fault(judge(&run)), FailureClass::ResourceLimit);
         }
         for (reason, class) in [
             (MemoryGrowth, FailureClass::ResourceLimit),
@@ -607,15 +660,81 @@ mod tests {
         assert_eq!(fault(judge(&full)), FailureClass::ResourceLimit);
     }
 
+    // 取自 Lean 4.36.0 `-M 300` 的真实 stderr。
+    const LIBCXX_ABORT: &str = "libc++abi: terminating due to uncaught exception of type lean::memory_exception: excessive memory consumption detected at 'interpreter' (potential solution: increase memory consumption threshold)";
+    const LIBSTDCXX_ABORT: &str =
+        "terminate called after throwing an instance of 'lean::memory_exception'";
+    const LEAN_MEMORY_ERROR: &str = "excessive memory consumption detected at 'whnf'";
+    const HEARTBEAT_LIMIT: &str =
+        "(deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached";
+
     #[test]
-    fn lean_memory_aborts_escalate_but_quoted_text_does_not() {
-        // 取自 Lean 4.36.0 `-M 300` 的真实 stderr。
-        let abort = "libc++abi: terminating due to uncaught exception of type lean::memory_exception: excessive memory consumption detected at 'interpreter' (potential solution: increase memory consumption threshold)";
-        let mut run = report(Termination::Exited(-1_073_740_791), &[]);
-        run.stderr.bytes = abort.into();
-        oom(judge(&run));
-        let quoted = report(Termination::Exited(1), &[message("error", abort)]);
-        assert!(matches!(judge(&quoted), Verdict::Rejected(_)));
+    fn memory_aborts_do_not_prove_a_sandbox_oom_or_a_wrong_proof() {
+        for (termination, stderr) in [
+            (Termination::Exited(-1_073_740_791), LIBCXX_ABORT),
+            (Termination::Exited(1), LIBSTDCXX_ABORT),
+            (Termination::Signaled(6), LIBSTDCXX_ABORT),
+            (
+                Termination::Exited(1),
+                "terminate called after throwing an instance of 'std::bad_alloc'",
+            ),
+            (Termination::Exited(1), LEAN_MEMORY_ERROR),
+        ] {
+            let mut run = report(termination, &[message("error", "type mismatch")]);
+            run.stderr.bytes = stderr.into();
+            for peak in [0, WANT] {
+                run.peak_memory_bytes = peak;
+                assert_eq!(fault(judge(&run)), FailureClass::ResourceLimit);
+            }
+        }
+    }
+
+    #[test]
+    fn lean_limits_take_precedence_over_other_json_errors() {
+        for data in [
+            LEAN_MEMORY_ERROR,
+            "(kernel) excessive memory consumption detected",
+            "excessive memory consumption detected at 'interpreter' (potential solution: increase memory consumption threshold)",
+            HEARTBEAT_LIMIT,
+        ] {
+            let lines = [message("error", "type mismatch"), message("error", data)];
+            let run = report(Termination::Exited(1), &lines);
+            assert_eq!(fault(judge(&run)), FailureClass::ResourceLimit);
+            assert_eq!(fault(judge_with(&run, true)), FailureClass::ResourceLimit);
+        }
+    }
+
+    #[test]
+    fn heartbeat_budget_is_separate_from_the_sandbox_timeout() {
+        let mut run = report(Termination::Exited(1), &[message("error", "type mismatch")]);
+        run.stderr.bytes = HEARTBEAT_LIMIT.into();
+        assert_eq!(fault(judge(&run)), FailureClass::ResourceLimit);
+        run.termination = Termination::Killed(KillReason::WallTimeout);
+        assert_eq!(fault(judge(&run)), FailureClass::Timeout);
+    }
+
+    #[test]
+    fn quoted_limits_do_not_hide_syntax_errors() {
+        for data in [
+            LIBCXX_ABORT,
+            LIBSTDCXX_ABORT,
+            "unexpected token 'end'",
+            "unexpected token \"excessive memory consumption detected at 'whnf'\"",
+            "type mismatch\nexcessive memory consumption detected at 'whnf'",
+            "unexpected token '(deterministic) timeout at `whnf`, maximum number of heartbeats'",
+            "(deterministic) timeout\nexpected 'maximum number of heartbeats'",
+            "unknown identifier 'timeout'",
+        ] {
+            let lines = [
+                message("information", LEAN_MEMORY_ERROR),
+                message("warning", LEAN_MEMORY_ERROR),
+                message("warning", HEARTBEAT_LIMIT),
+                message("error", data),
+            ];
+            let mut run = report(Termination::Exited(1), &lines);
+            run.stderr.bytes = format!("quoted: {LIBSTDCXX_ABORT}").into_bytes();
+            assert!(matches!(judge(&run), Verdict::Rejected(_)), "{data}");
+        }
     }
 
     #[test]

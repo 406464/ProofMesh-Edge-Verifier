@@ -38,7 +38,7 @@ impl std::error::Error for Kpz2Error {}
 
 impl From<Kpz2Error> for io::Error {
     fn from(err: Kpz2Error) -> Self {
-        io::Error::new(io::ErrorKind::InvalidData, err.0)
+        io::Error::new(io::ErrorKind::InvalidData, err)
     }
 }
 
@@ -81,7 +81,9 @@ fn read_var_u64(buf: &[u8], pos: &mut usize) -> Result<u64, Kpz2Error> {
 fn take_slice<'a>(buf: &'a [u8], pos: &mut usize, len: u64) -> Result<&'a [u8], Kpz2Error> {
     let len = usize::try_from(len).map_err(|_| Kpz2Error("length overflow"))?;
     let end = pos.checked_add(len).ok_or(Kpz2Error("slice overflow"))?;
-    let slice = buf.get(*pos..end).ok_or(Kpz2Error("unexpected EOF in slice"))?;
+    let slice = buf
+        .get(*pos..end)
+        .ok_or(Kpz2Error("unexpected EOF in slice"))?;
     *pos = end;
     Ok(slice)
 }
@@ -92,195 +94,8 @@ fn delta_u64(cur: u64, child: u64) -> Result<u64, Kpz2Error> {
         .ok_or(Kpz2Error("non-topological forward reference"))
 }
 
-/// Encodes a complete `KPRF\x01` `.kproof` blob into blocked streaming `KPZ2\x02` format
-/// (prior to outer `zstd -3` stream compression).
-pub fn encode_kpz2_stream(raw: &[u8]) -> Result<Vec<u8>, Kpz2Error> {
-    if raw.len() < 5 || &raw[..5] != KPRF_MAGIC {
-        return Err(Kpz2Error("not a KPRF\\x01 certificate"));
-    }
-    let mut pos = 5usize;
-    let mut out = Vec::with_capacity(raw.len());
-    out.extend_from_slice(KPZ2_MAGIC);
-
-    // Section 1: Name DAG table -> 5 columnar streams
-    let n_names = read_var_u64(raw, &mut pos)?;
-    if n_names == 0 {
-        return Err(Kpz2Error("empty name table"));
-    }
-    let mut nst: [Vec<u8>; NAME_STREAMS] = std::array::from_fn(|_| Vec::new());
-    for i in 1..n_names {
-        let &tag = raw.get(pos).ok_or(Kpz2Error("truncated name tag"))?;
-        pos += 1;
-        let parent = read_var_u64(raw, &mut pos)?;
-        nst[0].push(tag);
-        put_var_u64(&mut nst[1], delta_u64(i, parent)?);
-        match tag {
-            1 => {
-                let slen = read_var_u64(raw, &mut pos)?;
-                let sb = take_slice(raw, &mut pos, slen)?;
-                put_var_u64(&mut nst[2], slen);
-                nst[3].extend_from_slice(sb);
-            }
-            2 => {
-                let num = read_var_u64(raw, &mut pos)?;
-                put_var_u64(&mut nst[4], num);
-            }
-            _ => return Err(Kpz2Error("unknown name tag")),
-        }
-    }
-    let mut name_body = Vec::new();
-    put_var_u64(&mut name_body, n_names);
-    for s in &nst {
-        put_var_u64(&mut name_body, s.len() as u64);
-    }
-    for s in &nst {
-        name_body.extend_from_slice(s);
-    }
-    if name_body.len() > MAX_SECTION_BYTES {
-        return Err(Kpz2Error("name section exceeds block cap"));
-    }
-    put_var_u64(&mut out, name_body.len() as u64);
-    out.extend_from_slice(&name_body);
-
-    // Section 2: Level DAG table (copied verbatim, ~0.3% of size)
-    let levels_start = pos;
-    let n_levels = read_var_u64(raw, &mut pos)?;
-    if n_levels == 0 {
-        return Err(Kpz2Error("empty level table"));
-    }
-    for _ in 1..n_levels {
-        let &tag = raw.get(pos).ok_or(Kpz2Error("truncated level tag"))?;
-        pos += 1;
-        match tag {
-            1 | 4 => {
-                let _ = read_var_u64(raw, &mut pos)?;
-            }
-            2 | 3 => {
-                let _ = read_var_u64(raw, &mut pos)?;
-                let _ = read_var_u64(raw, &mut pos)?;
-            }
-            _ => return Err(Kpz2Error("unknown level tag")),
-        }
-    }
-    let levels_raw = &raw[levels_start..pos];
-    if levels_raw.len() > MAX_SECTION_BYTES {
-        return Err(Kpz2Error("levels section exceeds block cap"));
-    }
-    put_var_u64(&mut out, levels_raw.len() as u64);
-    out.extend_from_slice(levels_raw);
-
-    // Section 3: Expr DAG table in bounded columnar blocks of DEFAULT_BLOCK_EXPRS
-    let n_exprs = read_var_u64(raw, &mut pos)?;
-    put_var_u64(&mut out, n_exprs);
-    put_var_u64(&mut out, DEFAULT_BLOCK_EXPRS);
-
-    let mut est: [Vec<u8>; EXPR_STREAMS] = std::array::from_fn(|_| Vec::new());
-    let mut blk = Vec::new();
-    let mut base_id = 0u64;
-    while base_id < n_exprs {
-        for s in &mut est {
-            s.clear();
-        }
-        let count = DEFAULT_BLOCK_EXPRS.min(n_exprs - base_id);
-        for off in 0..count {
-            let i = base_id + off;
-            let &tag = raw.get(pos).ok_or(Kpz2Error("truncated expr tag"))?;
-            pos += 1;
-            est[0].push(tag);
-            match tag {
-                0 => put_var_u64(&mut est[9], read_var_u64(raw, &mut pos)?),
-                1 => put_var_u64(&mut est[10], read_var_u64(raw, &mut pos)?),
-                2 => {
-                    let nm = read_var_u64(raw, &mut pos)?;
-                    let ll = read_var_u64(raw, &mut pos)?;
-                    put_var_u64(&mut est[7], nm);
-                    put_var_u64(&mut est[8], ll);
-                    for _ in 0..ll {
-                        put_var_u64(&mut est[8], read_var_u64(raw, &mut pos)?);
-                    }
-                }
-                3 => {
-                    let f = read_var_u64(raw, &mut pos)?;
-                    let a = read_var_u64(raw, &mut pos)?;
-                    put_var_u64(&mut est[1], delta_u64(i, f)?);
-                    put_var_u64(&mut est[2], delta_u64(i, a)?);
-                }
-                4 | 5 => {
-                    let nm = read_var_u64(raw, &mut pos)?;
-                    let ty = read_var_u64(raw, &mut pos)?;
-                    let bd = read_var_u64(raw, &mut pos)?;
-                    let &bi = raw.get(pos).ok_or(Kpz2Error("truncated binder info"))?;
-                    pos += 1;
-                    put_var_u64(&mut est[3], nm);
-                    put_var_u64(&mut est[4], delta_u64(i, ty)?);
-                    put_var_u64(&mut est[5], delta_u64(i, bd)?);
-                    est[6].push(bi);
-                }
-                6 => {
-                    let nm = read_var_u64(raw, &mut pos)?;
-                    let ty = read_var_u64(raw, &mut pos)?;
-                    let vl = read_var_u64(raw, &mut pos)?;
-                    let bd = read_var_u64(raw, &mut pos)?;
-                    let &nd = raw.get(pos).ok_or(Kpz2Error("truncated let nondep"))?;
-                    pos += 1;
-                    put_var_u64(&mut est[3], nm);
-                    put_var_u64(&mut est[4], delta_u64(i, ty)?);
-                    put_var_u64(&mut est[11], delta_u64(i, vl)?);
-                    put_var_u64(&mut est[5], delta_u64(i, bd)?);
-                    est[6].push(nd);
-                }
-                7 => {
-                    let n0 = pos;
-                    loop {
-                        let &b = raw.get(pos).ok_or(Kpz2Error("truncated nat literal"))?;
-                        pos += 1;
-                        if (b & 0x80) == 0 {
-                            break;
-                        }
-                    }
-                    est[11].extend_from_slice(&raw[n0..pos]);
-                }
-                8 => {
-                    let slen = read_var_u64(raw, &mut pos)?;
-                    let sb = take_slice(raw, &mut pos, slen)?;
-                    put_var_u64(&mut est[11], slen);
-                    est[11].extend_from_slice(sb);
-                }
-                9 => {
-                    let tn = read_var_u64(raw, &mut pos)?;
-                    let idx = read_var_u64(raw, &mut pos)?;
-                    let st = read_var_u64(raw, &mut pos)?;
-                    put_var_u64(&mut est[3], tn);
-                    put_var_u64(&mut est[11], idx);
-                    put_var_u64(&mut est[11], delta_u64(i, st)?);
-                }
-                _ => return Err(Kpz2Error("unknown expr tag")),
-            }
-        }
-        blk.clear();
-        for s in &est {
-            put_var_u64(&mut blk, s.len() as u64);
-        }
-        for s in &est {
-            blk.extend_from_slice(s);
-        }
-        if blk.len() > MAX_SECTION_BYTES {
-            return Err(Kpz2Error("expr block exceeds cap"));
-        }
-        put_var_u64(&mut out, blk.len() as u64);
-        out.extend_from_slice(&blk);
-        base_id += count;
-    }
-
-    // Section 4: Module + Decl tail (copied verbatim)
-    let tail_raw = &raw[pos..];
-    if tail_raw.len() > MAX_SECTION_BYTES {
-        return Err(Kpz2Error("decls tail exceeds block cap"));
-    }
-    put_var_u64(&mut out, tail_raw.len() as u64);
-    out.extend_from_slice(tail_raw);
-    Ok(out)
-}
+mod encode;
+pub use encode::{encode_kpz2_io, encode_kpz2_stream};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -338,7 +153,10 @@ impl<W: Write> Kpz2StreamDecoder<W> {
         if self.stage != Stage::Done || !self.buf.is_empty() {
             return Err((
                 self.inner,
-                io::Error::new(io::ErrorKind::InvalidData, "truncated or trailing KPZ2 stream"),
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated or trailing KPZ2 stream",
+                ),
             ));
         }
         Ok(self.inner)
@@ -699,6 +517,54 @@ mod tests {
     }
 
     #[test]
+    fn stream_matches_v020_wire_bytes_with_fragmented_reads() {
+        // Both name tags, every level and expression tag, a nat exceeding
+        // u64, and a verbatim declaration tail. The reference was emitted
+        // by the original slice encoder in bc9861b.
+        let mut raw = KPRF_MAGIC.to_vec();
+        raw.extend([
+            3, 1, 0, 1, b'A', 2, 1, 129, 1, 5, 1, 0, 2, 0, 1, 3, 1, 2, 4, 1, 10, 0, 0, 1, 1, 2, 2,
+            2, 0, 1, 3, 2, 1, 4, 1, 1, 3, 0, 5, 2, 1, 3, 1, 6, 1, 1, 2, 4, 0, 7, 128, 128, 128,
+            128, 128, 128, 128, 128, 128, 128, 3, 8, 3, b'x', b'y', b'z', 9, 1, 0, 5, 4, 5, 6, 7,
+        ]);
+        let wire = [
+            75, 80, 90, 50, 2, 14, 3, 2, 2, 1, 1, 2, 1, 2, 1, 1, 1, 65, 129, 1, 11, 5, 1, 0, 2, 0,
+            1, 3, 1, 2, 4, 1, 10, 128, 128, 4, 61, 10, 1, 1, 4, 3, 3, 3, 1, 3, 1, 1, 18, 0, 1, 2,
+            3, 4, 5, 6, 7, 8, 9, 1, 2, 1, 2, 1, 1, 3, 4, 5, 1, 2, 2, 0, 1, 0, 2, 2, 0, 1, 0, 1, 4,
+            128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 3, 3, 120, 121, 122, 0, 4, 4, 4, 5,
+            6, 7,
+        ];
+        for size in [1, 2, 3, 9, 10, 11, 32, 256] {
+            let mut actual = Vec::new();
+            encode_kpz2_io(io::BufReader::with_capacity(size, &raw[..]), &mut actual).unwrap();
+            assert_eq!(actual, wire);
+        }
+        let mut decoded = Kpz2StreamDecoder::new(Vec::new());
+        decoded.write_all(&wire).unwrap();
+        assert_eq!(decoded.finish().unwrap(), raw);
+    }
+
+    #[test]
+    fn streaming_encoder_bounds_lengths_and_propagates_writer_failure() {
+        let mut prefix = KPRF_MAGIC.to_vec();
+        prefix.extend([1, 1, 1, 8]); // one string literal
+        put_var_u64(&mut prefix, u64::MAX);
+        assert_eq!(
+            encode_kpz2_io(&prefix[..], io::sink()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut short = synthetic_kproof(100);
+        short.truncate(short.len() - 2);
+        assert!(encode_kpz2_io(&short[..], io::sink()).is_err());
+        let raw = synthetic_kproof(DEFAULT_BLOCK_EXPRS + 1);
+        let mut small = [0; 100];
+        assert_eq!(
+            encode_kpz2_io(&raw[..], &mut small[..]).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
     fn multi_block_roundtrip_is_bit_exact() {
         let raw = synthetic_kproof(DEFAULT_BLOCK_EXPRS + 123);
         let encoded = encode_kpz2_stream(&raw).unwrap();
@@ -744,7 +610,7 @@ mod tests {
             raw.resize(raw.len() + str_len, b'A');
             put_var_u64(&mut raw, 1); // levels
             put_var_u64(&mut raw, 0); // exprs
-            // Also attach a legal exact `target_section_len` Decls tail to exercise streaming passthrough.
+                                      // Also attach a legal exact `target_section_len` Decls tail to exercise streaming passthrough.
             let tail_start = raw.len();
             raw.resize(tail_start + target_section_len, 0x5Au8);
 

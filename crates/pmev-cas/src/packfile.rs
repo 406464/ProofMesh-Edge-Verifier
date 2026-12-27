@@ -454,6 +454,10 @@ impl TrustStore {
         if let Some((_, field)) = checks.into_iter().find(|(ok, _)| !ok) {
             return Err(PackError::Mismatch(field));
         }
+        // 整包安装或只取清单时没有额外的模块名约束。解码阶段已检查模块名与唯一性。
+        if expected.modules.is_empty() {
+            return Ok(manifest);
+        }
         let names: HashSet<&str> = manifest.modules.iter().map(|m| m.name.as_str()).collect();
         match expected.modules.iter().find(|name| !names.contains(*name)) {
             Some(name) => Err(PackError::MissingModule((*name).to_owned())),
@@ -463,6 +467,8 @@ impl TrustStore {
 
     /// 先验签名，再解析正文，最后按模块命名空间检查密钥用途。
     pub(crate) fn open_manifest(&self, signed: &[u8]) -> Result<VerifiedManifest, PackError> {
+        #[cfg(test)]
+        testing::MANIFEST_CHECKS.with(|calls| calls.set(calls.get() + 1));
         let (signatures, body) = open_envelope(TOC_MAGIC, signed, MAX_TOC_LEN)?;
         let message = [TOC_DOMAIN, body].concat();
         let root = &self.root;
@@ -1110,6 +1116,10 @@ impl Unpacker {
 pub(crate) mod testing {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    thread_local! {
+        pub(crate) static MANIFEST_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     pub fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])

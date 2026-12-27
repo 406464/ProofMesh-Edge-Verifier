@@ -533,6 +533,65 @@ fn verified_packs_reach_the_library_directory() {
 }
 
 #[test]
+fn cached_base_rechecks_requested_modules_and_signed_manifest() {
+    let pack = publish(make_pack(&[("Dep.A", &olean(1))], 1));
+    let root = Hash::from_hex(&pack.bao_root).unwrap();
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(test_trust()));
+    let mut job = importing("Dep.A", &pack);
+    job.dependency_plan.base_packs = vec![pack];
+    let acquire = || engine.prepare(&job, &control()).unwrap().base_view.unwrap();
+    let first = acquire();
+    assert!(Arc::ptr_eq(&first, &acquire()));
+
+    let mut absent = job.clone();
+    absent.dependency_plan.precompiled_modules[0].module = "Dep.Missing".into();
+    assert_eq!(
+        engine.prepare(&absent, &control()).err(),
+        Some(DeclineReason::DependencyUnavailable)
+    );
+
+    let store = engine.store().unwrap();
+    let signed = store.cached_manifest(&root).unwrap();
+    store.cache_manifest(&root, b"damaged").unwrap();
+    let repaired = acquire();
+    assert!(!Arc::ptr_eq(&first, &repaired));
+    assert_eq!(store.cached_manifest(&root).unwrap(), signed);
+    assert!(Arc::ptr_eq(&repaired, &acquire()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_base_rebuilds_on_unlisted_file_or_replaced_link() {
+    let data = olean(1);
+    let pack = publish(make_pack(&[("Dep.A", &data)], 1));
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(test_trust()));
+    let mut job = draft("import Dep.A");
+    job.dependency_plan.base_packs = vec![pack];
+    let acquire = || engine.prepare(&job, &control()).unwrap().base_view.unwrap();
+    let first = acquire();
+    let unlisted = "Dep/Other.olean";
+    fs::write(first.workspace.lib_dir().join(unlisted), &data).unwrap();
+    let clean = acquire();
+    assert!(!Arc::ptr_eq(&first, &clean));
+    assert!(!clean.workspace.lib_dir().join(unlisted).exists());
+
+    // Same name, length and number of entries, but no longer the pinned object.
+    let target = "Dep/A.olean";
+    let path = clean.workspace.lib_dir().join(target);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, olean(2)).unwrap();
+    let repaired = acquire();
+    assert!(!Arc::ptr_eq(&clean, &repaired));
+    assert_eq!(
+        fs::read(repaired.workspace.lib_dir().join(target)).unwrap(),
+        data
+    );
+    assert!(Arc::ptr_eq(&repaired, &acquire()));
+}
+
+#[test]
 fn missing_or_altered_packs_are_environment_problems_not_verdicts() {
     let data = olean(1);
     let modules: [(&str, &[u8]); 1] = [("Dep.A", &data)];
@@ -739,9 +798,21 @@ fn only_the_protocol_limit_makes_a_certificate_too_large() {
     let EdgeResult::KproofUploaded(report) = &*submission.result else {
         panic!("{:?}", submission.result);
     };
-    assert!(report.is_chunked());
-    let digest = hex::encode(Sha256::digest(&submission.attachments[0].1));
-    assert_eq!(digest, report.kproof_sha256);
+    assert!(report.is_chunked() && submission.attachments.is_empty());
+    assert_eq!(report.encoding, BlobEncoding::Identity);
+    let mut file = submission.chunk_file.unwrap();
+    assert_eq!(file.metadata().unwrap().len(), report.encoded_size_bytes);
+    std::io::Seek::rewind(&mut file).unwrap();
+    let mut digest = Sha256::new();
+    let mut block = vec![0; 128 * 1024];
+    loop {
+        let n = file.read(&mut block).unwrap();
+        if n == 0 {
+            break;
+        }
+        digest.update(&block[..n]);
+    }
+    assert_eq!(hex::encode(digest.finalize()), report.kproof_sha256);
     // 超过协议上限的连读都不读。
     let submission = writes(b"KPRF\x01", Some(MAX_KPROOF_BYTES + 1));
     let (class, detail) = fault(&submission.result);
@@ -1533,7 +1604,9 @@ fn canonical_header_enforces_zero_tolerance_and_pch_key_binds_all_d_options() {
         })
     );
     assert_eq!(
-        extract_canonical_header(b"import Init\r\nimport Std\r\n\r\ntheorem t : True := trivial\r\n"),
+        extract_canonical_header(
+            b"import Init\r\nimport Std\r\n\r\ntheorem t : True := trivial\r\n"
+        ),
         Some(CanonicalHeader {
             kind: HeaderKind::Classic,
             text: "import Init\nimport Std\n".to_owned(),
@@ -1650,9 +1723,14 @@ fn canonical_header_enforces_zero_tolerance_and_pch_key_binds_all_d_options() {
     assert_ne!(k1, k_hb, "maxHeartbeats must participate in PCH cache key");
     assert_ne!(k1, k_async, "Elab.async must participate in PCH cache key");
     assert_ne!(k1, k_auto, "autoImplicit must participate in PCH cache key");
-    assert_ne!(k1, k_pack, "base pack bao_root must participate in PCH cache key");
+    assert_ne!(
+        k1, k_pack,
+        "base pack bao_root must participate in PCH cache key"
+    );
 
-    assert!(is_light_submission(b"import Mathlib\ntheorem t : True := trivial\n"));
+    assert!(is_light_submission(
+        b"import Mathlib\ntheorem t : True := trivial\n"
+    ));
     let heavy = (0..6)
         .map(|i| format!("theorem t{i} : True := trivial\n"))
         .collect::<String>();
@@ -1678,7 +1756,11 @@ fn pch_cache_warms_header_only_reuses_snapshot_and_poisons_on_crash() {
                 // Invariant #4: header-only build must NEVER receive user proof body.
                 assert_eq!(spec.stdin, b"import Lean\n");
                 fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"FAKE_OLEAN_V3_SNAP").unwrap();
-                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/toolchain/Lean.olean\n").unwrap();
+                fs::write(
+                    spec.scratch.join(DEPS_OUTPUT_NAME),
+                    b"/toolchain/Lean.olean\n",
+                )
+                .unwrap();
                 let mut r = report(Termination::Exited(0), "");
                 r.outputs = vec![
                     PathBuf::from(SNAP_OUTPUT_NAME),
@@ -1764,7 +1846,10 @@ fn pch_cache_warms_header_only_reuses_snapshot_and_poisons_on_crash() {
 
     // Job 5 (leading comment): zero-tolerance gate skips PCH completely.
     let commented = draft("-- leading comment\nimport Lean\ntheorem t : True := trivial\n");
-    assert!(matches!(run(&engine, &commented), EdgeResult::DraftPassed(_)));
+    assert!(matches!(
+        run(&engine, &commented),
+        EdgeResult::DraftPassed(_)
+    ));
     let runs = bench.runs();
     assert_eq!(runs.len(), 7);
     assert!(!runs[6]
@@ -1846,7 +1931,10 @@ fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
     let runs = bench.runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].stdin, b"module import Lean\n");
-    assert_eq!(runs[1].stdin, b"module import Lean\ntheorem t : True := trivial\n");
+    assert_eq!(
+        runs[1].stdin,
+        b"module import Lean\ntheorem t : True := trivial\n"
+    );
     assert!(runs[1]
         .args
         .iter()
@@ -1863,7 +1951,8 @@ fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
     );
 
     // 3. Native `module\npublic import Lean\n` builds and reuses its own isolated Module PCH.
-    let m1 = draft("module\npublic import Lean\npublic section\ntheorem t : True := trivial\nend\n");
+    let m1 =
+        draft("module\npublic import Lean\npublic section\ntheorem t : True := trivial\nend\n");
     assert!(matches!(run(&engine, &m1), EdgeResult::DraftPassed(_)));
     let runs = bench.runs();
     assert_eq!(runs[2].stdin, b"import Lean\n");
@@ -1898,7 +1987,9 @@ fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
     // 6. `all_dependencies_are_module` rejects empty slice (zero vacuous truth!) and enforces D7
     //    `.olean` <-> `.olean.private` pairing.
     let store = LocalStore::open(bench.dir.path().join("cas-mod-check"), GIB).unwrap();
-    let f_ol_plain = store.put_bytes(blake3::hash(b"ol-plain"), b"ol-plain").unwrap();
+    let f_ol_plain = store
+        .put_bytes(blake3::hash(b"ol-plain"), b"ol-plain")
+        .unwrap();
     let f_ol_mod = store.put_bytes(blake3::hash(b"ol-mod"), b"ol-mod").unwrap();
     let f_pr_mod = store.put_bytes(blake3::hash(b"pr-mod"), b"pr-mod").unwrap();
     assert!(!all_dependencies_are_module(&[]));
@@ -2027,7 +2118,10 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
     let mod_olean = make_olean_v2(1, true);
     let classic_olean = make_olean_v2(2, false);
     let pack = publish(make_pack(
-        &[("Goldbach.Base", &mod_olean), ("Legacy.Base", &classic_olean)],
+        &[
+            ("Goldbach.Base", &mod_olean),
+            ("Legacy.Base", &classic_olean),
+        ],
         1,
     ));
 
@@ -2040,8 +2134,11 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
                 .any(|a| a.to_string_lossy().starts_with("--incr-header-save="))
             {
                 fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"BASE_VIEW_SNAP").unwrap();
-                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/base/Goldbach/Base.olean\n")
-                    .unwrap();
+                fs::write(
+                    spec.scratch.join(DEPS_OUTPUT_NAME),
+                    b"/base/Goldbach/Base.olean\n",
+                )
+                .unwrap();
                 let mut r = report(Termination::Exited(0), "");
                 r.outputs = vec![
                     PathBuf::from(SNAP_OUTPUT_NAME),
@@ -2097,7 +2194,11 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
     let j2 = with_base("import Goldbach.Base\ntheorem t2 : 1 + 1 = 2 := rfl\n");
     assert!(matches!(run(&engine, &j2), EdgeResult::DraftPassed(_)));
     let runs = bench.runs();
-    assert_eq!(runs.len(), 3, "second job must hit warm Module PCH in 1 run");
+    assert_eq!(
+        runs.len(),
+        3,
+        "second job must hit warm Module PCH in 1 run"
+    );
     assert!(runs[2]
         .args
         .iter()

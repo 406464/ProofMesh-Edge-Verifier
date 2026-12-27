@@ -3,7 +3,7 @@
 //! 导出程序的源码在 `tools/kproof-export`。这里的产物不可信，证明是否成立由中心判断。
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,9 @@ use pmev_sandbox::outcome::SandboxError;
 use sha2::{Digest, Sha256};
 
 use crate::host::{base_environment, SandboxRunner};
-use crate::lean_engine::{simplified, Certificate, ExportOutcome, ExportRequest, KproofExporter};
+use crate::lean_engine::{
+    open_regular_file, simplified, Certificate, ExportOutcome, ExportRequest, KproofExporter,
+};
 use crate::loop_runner::JobControl;
 
 const CERTIFICATE: &str = "certificate.kproof";
@@ -40,8 +42,9 @@ impl ExportTool {
             .parent()
             .ok_or("export program has no directory")?
             .to_owned();
-        let content = fs::read(&program).map_err(|error| format!("export program: {error}"))?;
-        if !hex::encode(Sha256::digest(content)).eq_ignore_ascii_case(sha256) {
+        let digest =
+            program_digest(&program).map_err(|error| format!("export program: {error}"))?;
+        if !digest.eq_ignore_ascii_case(sha256) {
             return Err("export program does not match the configured SHA-256".into());
         }
         Ok(Self {
@@ -53,6 +56,22 @@ impl ExportTool {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+// Statically linked exporters can exceed 100 MiB. Hash the entire file without
+// keeping its contents resident during worker startup.
+fn program_digest(path: &Path) -> io::Result<String> {
+    let (mut file, _) = open_regular_file(path)?;
+    let mut digest = Sha256::new();
+    let mut block = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut block) {
+            Ok(0) => return Ok(hex::encode(digest.finalize())),
+            Ok(n) => digest.update(&block[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -151,8 +170,10 @@ impl KproofExporter for ExportTool {
 
 /// 把沙箱留下的文件搬到 `to`，并清空临时目录供下一次运行使用。
 fn hand_over(from: &Path, to: &Path) -> io::Result<()> {
+    let (mut source, _) = open_regular_file(from)?;
     let mut target = fs::File::create_new(to)?;
-    io::copy(&mut fs::File::open(from)?, &mut target)?;
+    io::copy(&mut source, &mut target)?;
+    drop(source);
     fs::remove_file(from)
 }
 

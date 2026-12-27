@@ -411,18 +411,26 @@ fn both_programs_get_exactly_what_they_need() {
     };
     let args: Vec<_> = lean.args.iter().map(|arg| arg.to_str().unwrap()).collect();
     let mut expected = LEAN_OPTIONS.to_vec();
-    expected.extend(["-M", "4096", "-j", "1", "--stdin", "--json", "-o", OLEAN]);
+    let rss = if cfg!(target_os = "linux") {
+        "12288"
+    } else {
+        "4096"
+    };
+    expected.extend(["-M", rss, "-j", "1", "--stdin", "--json", "-o", OLEAN]);
     assert_eq!(args, expected);
     assert_eq!(lean.stdin, b"source text");
     let install = &bench.compiler.installs["env-a"];
     assert_eq!(lean.read_only, install.compile_reads);
     assert_eq!(lean.env[&OsString::from("LEAN_PATH")], install.lean_path);
     assert_eq!(lean_limits.memory_bytes, 4096 * MIB);
+    assert_eq!(lean_limits.swap_bytes, 0);
     assert_eq!(lean_limits.wall_time, Duration::from_secs(120));
 
     assert_eq!(export.args[0], SUBMISSION_MODULE);
     assert_eq!(export.args[2], KPROOF);
     assert_eq!(export.env[&OsString::from("LEAN_ABORT_ON_PANIC")], "1");
+    assert_eq!(export_limits.memory_bytes, 4096 * MIB);
+    assert_eq!(export_limits.swap_bytes, 0);
     assert_eq!(export_limits.wall_time, Duration::from_secs(60));
     // The exporter sees neither the scratch of the compiler nor the library.
     assert_ne!(export.scratch, lean.scratch);
@@ -453,17 +461,52 @@ fn results_are_reused_only_for_the_same_input() {
 
 #[test]
 fn the_key_covers_the_installation_and_the_options() {
-    let bench = bench(|_| {});
+    let mut bench = bench(|_| {});
     let install = &bench.compiler.installs["env-a"];
     let key = bench.compiler.key(install, "env-a", "s");
     bench.toy.write("extra/Lib/A.olean", "changed");
     let changed = bench.toy.install();
     assert_ne!(key, bench.compiler.key(&changed, "env-a", "s"));
     assert_ne!(key, bench.compiler.key(install, "env-as", ""));
-    let mut bench = bench;
-    bench.compiler.limits.memory_bytes /= 2;
+    bench.compiler.limits.threads = 2;
     let install = &bench.compiler.installs["env-a"];
     assert_ne!(key, bench.compiler.key(install, "env-a", "s"));
+}
+
+#[test]
+fn a_smaller_sandbox_cannot_reuse_a_statement_at_the_same_lean_rss_limit() {
+    let mut bench = bench(|limits| limits.memory_bytes = 12_288 * MIB);
+    let install = Arc::clone(&bench.compiler.installs["env-a"]);
+    let header_key = bench.compiler.header_key(&install, "env-a", "import Std\n");
+    let source = "import Std\ndef a := 1\n";
+    bench.compile("env-a", source).unwrap();
+    bench.compiler.limits.memory_bytes = 8_192 * MIB;
+    assert_ne!(
+        header_key,
+        bench.compiler.header_key(&install, "env-a", "import Std\n")
+    );
+    bench.compile("env-a", source).unwrap();
+    bench.compile("env-a", source).unwrap();
+
+    let runs = bench.fake.runs.lock().unwrap();
+    let [(first, high), (_, high_export), (second, low), (_, low_export)] = &runs[..] else {
+        panic!("expected four runs, got {}", runs.len());
+    };
+    assert_eq!(high.memory_bytes, 12_288 * MIB);
+    assert_eq!(high_export.memory_bytes, high.memory_bytes);
+    assert_eq!(low.memory_bytes, 8_192 * MIB);
+    assert_eq!(low_export.memory_bytes, low.memory_bytes);
+    let option = LEAN_OPTIONS.len();
+    assert_eq!(first.args[option], "-M");
+    assert_eq!(second.args[option], "-M");
+    if cfg!(target_os = "linux") {
+        // Both budgets reach the RSS ceiling. Only the sandbox budget distinguishes the keys.
+        assert_eq!(first.args[option + 1], "16384");
+        assert_eq!(first.args, second.args);
+    } else {
+        assert_eq!(first.args[option + 1], "12288");
+        assert_eq!(second.args[option + 1], "8192");
+    }
 }
 
 #[test]
@@ -635,8 +678,10 @@ fn extract_import_header_accepts_only_clean_contiguous_headers() {
         Some("import Std\n")
     );
     assert_eq!(
-        extract_import_header("import Std.Data.HashMap\nimport Std.Sat.AIG\nnamespace ProofMesh.Shared\n")
-            .as_deref(),
+        extract_import_header(
+            "import Std.Data.HashMap\nimport Std.Sat.AIG\nnamespace ProofMesh.Shared\n"
+        )
+        .as_deref(),
         Some("import Std.Data.HashMap\nimport Std.Sat.AIG\n")
     );
     // Exact order matters: reversed imports produce a distinct header block (never sorted!).
@@ -646,8 +691,10 @@ fn extract_import_header_accepts_only_clean_contiguous_headers() {
     );
     // Commented-out `import` inside body must NOT trigger false rejection.
     assert_eq!(
-        extract_import_header("import Std\n-- import Mathlib\n/- import Init -/\ndef s := \"import X\"\n")
-            .as_deref(),
+        extract_import_header(
+            "import Std\n-- import Mathlib\n/- import Init -/\ndef s := \"import X\"\n"
+        )
+        .as_deref(),
         Some("import Std\n")
     );
 
@@ -688,15 +735,23 @@ fn extract_import_header_accepts_only_clean_contiguous_headers() {
 fn header_key_covers_install_env_options_and_import_order() {
     let mut bench = bench(|_| {});
     let install = Arc::clone(&bench.compiler.installs["env-a"]);
-    let k1 = bench.compiler.header_key(&install, "env-a", "import A\nimport B\n");
-    let k_rev = bench.compiler.header_key(&install, "env-a", "import B\nimport A\n");
-    let k_env = bench.compiler.header_key(&install, "env-b", "import A\nimport B\n");
+    let k1 = bench
+        .compiler
+        .header_key(&install, "env-a", "import A\nimport B\n");
+    let k_rev = bench
+        .compiler
+        .header_key(&install, "env-a", "import B\nimport A\n");
+    let k_env = bench
+        .compiler
+        .header_key(&install, "env-b", "import A\nimport B\n");
     assert_ne!(k1, k_rev);
     assert_ne!(k1, k_env);
 
     // Changing any compiler limit reflected in `lean_args()` changes `header_key`.
     bench.compiler.limits.threads += 1;
-    let k_thr = bench.compiler.header_key(&install, "env-a", "import A\nimport B\n");
+    let k_thr = bench
+        .compiler
+        .header_key(&install, "env-a", "import A\nimport B\n");
     assert_ne!(k1, k_thr);
 
     // Changing any verified toolchain/library file changes `install.identity` -> `header_key`.
@@ -704,7 +759,9 @@ fn header_key_covers_install_env_options_and_import_order() {
     let changed = bench.toy.install();
     assert_ne!(
         k_thr,
-        bench.compiler.header_key(&changed, "env-a", "import A\nimport B\n")
+        bench
+            .compiler
+            .header_key(&changed, "env-a", "import A\nimport B\n")
     );
 }
 
@@ -743,9 +800,15 @@ fn header_snapshot_cache_single_flight_bounded_seen_and_deferred_unlink() {
     assert!(matches!(cache.lookup_or_claim(k2), LookupAction::Skip));
     assert!(matches!(cache.lookup_or_claim(k2), LookupAction::Build));
     cache.finish_build(k2, Some(make_handle("h2")));
-    assert!(h1_snap.is_file() && h1_deps.is_file(), "evicted snap unlinked while reader active!");
+    assert!(
+        h1_snap.is_file() && h1_deps.is_file(),
+        "evicted snap unlinked while reader active!"
+    );
     drop(reader_clone);
-    assert!(!h1_snap.exists() && !h1_deps.exists(), "evicted snap not unlinked after last Arc drop");
+    assert!(
+        !h1_snap.exists() && !h1_deps.exists(),
+        "evicted snap not unlinked after last Arc drop"
+    );
 
     // 3. `seen_hits` stays strictly bounded at `MAX_HEADER_SEEN_KEYS` even under unique header flood.
     for i in 0..(MAX_HEADER_SEEN_KEYS + 250) {
@@ -781,6 +844,12 @@ fn header_snapshot_bakes_lean_options_validates_outputs_and_recovers_from_crash(
         let runs = bench.fake.runs.lock().unwrap();
         let snap_build = &runs[2].0;
         let incr_compile = &runs[3].0;
+        for (spec, limits) in &runs[2..=3] {
+            assert!(spec.args.starts_with(&runs[0].0.args));
+            assert_eq!(spec.args.len(), runs[0].0.args.len() + 1);
+            assert_eq!(limits.memory_bytes, 4096 * MIB);
+            assert_eq!(limits.swap_bytes, 0);
+        }
         assert_eq!(snap_build.stdin, b"import Std\n");
         for opt in LEAN_OPTIONS {
             assert!(
@@ -788,7 +857,10 @@ fn header_snapshot_bakes_lean_options_validates_outputs_and_recovers_from_crash(
                 "snapshot build MUST bake in {opt} to match --incr-load options"
             );
         }
-        assert!(snap_build.args.iter().any(|a| a == "--incr-header-save=header.snap"));
+        assert!(snap_build
+            .args
+            .iter()
+            .any(|a| a == "--incr-header-save=header.snap"));
         assert!(incr_compile
             .args
             .iter()
@@ -797,12 +869,17 @@ fn header_snapshot_bakes_lean_options_validates_outputs_and_recovers_from_crash(
 
     // 3rd compile: simulate corrupted `.snap` causing SIGSEGV (Signaled(11)) during `--incr-load`.
     // CenterCompiler MUST invalidate the snapshot and transparently retry once cold!
-    bench.fake.then(|_, _| Ok(report(Termination::Signaled(11), Vec::new())));
+    bench
+        .fake
+        .then(|_, _| Ok(report(Termination::Signaled(11), Vec::new())));
     bench.compile("env-a", "import Std\ndef c := 3\n").unwrap();
     {
         let runs = bench.fake.runs.lock().unwrap();
         let failed_incr = &runs[5].0;
         let cold_retry = &runs[6].0;
+        assert_eq!(cold_retry.args, runs[0].0.args);
+        assert_eq!(runs[6].1.memory_bytes, 4096 * MIB);
+        assert_eq!(runs[6].1.swap_bytes, 0);
         assert!(failed_incr
             .args
             .iter()
@@ -820,7 +897,10 @@ fn header_snapshot_bakes_lean_options_validates_outputs_and_recovers_from_crash(
     bench.compile("env-a", "import Init\ndef x := 1\n").unwrap();
     bench.fake.then(|spec, _| {
         fs::write(spec.scratch.join(HEADER_SNAP), b"snap").unwrap();
-        Ok(report(Termination::Exited(0), vec![OLEAN.into(), HEADER_SNAP.into()]))
+        Ok(report(
+            Termination::Exited(0),
+            vec![OLEAN.into(), HEADER_SNAP.into()],
+        ))
     });
     bench.compile("env-a", "import Init\ndef y := 2\n").unwrap();
     assert!(bench

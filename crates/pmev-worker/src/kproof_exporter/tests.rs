@@ -247,6 +247,20 @@ fn a_tool_is_bound_to_its_digest_and_lean_version() {
     ));
 }
 
+#[test]
+fn exporter_digest_covers_the_final_short_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("exporter");
+    let mut bytes = vec![42; 2 * 64 * 1024 + 17];
+    let digest = hex::encode_upper(Sha256::digest(&bytes));
+    fs::write(&program, &bytes).unwrap();
+    ExportTool::locate(&program, &digest, "4.36.0").unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&program, &bytes).unwrap();
+    assert!(ExportTool::locate(&program, &digest, "4.36.0").is_err());
+    assert!(program_digest(dir.path()).is_err());
+}
+
 // ---------------------------------------------------------------- 真机
 
 /// 编译之后改坏 olean，再交给导出程序。

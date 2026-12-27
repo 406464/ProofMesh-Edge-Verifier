@@ -1885,6 +1885,7 @@ async fn only_configured_members_count_as_the_center() {
         detail: "out of memory".into(),
         next: ResourceDecision::Retry {
             min_tier: MemoryTier::T1_16G,
+            min_offer_mb: 0,
             preferred_tier: MemoryTier::T1_16G,
             trusted_only: true,
         },
@@ -2074,7 +2075,10 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..4 {
         let lease = donor.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         syb_leases.push(lease.lease_id);
     }
     assert_eq!(donor.claim_for(1, "lean4:l1").await.0, 204);
@@ -2088,13 +2092,19 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
         rig.enqueue(&format!("warm-{n}"));
         let lease = donor.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
     // Drain the 1 remaining queued job `syb-4` first so the queue is empty and clean.
     let extra = donor.begin().await;
     let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-    assert_eq!(donor.submit(&extra, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+    assert_eq!(
+        donor.submit(&extra, pass, &[(PART_KPROOF, &plain)]).await.0,
+        200
+    );
     settle_passed(&rig, &extra.lease_id);
 
     for n in 0..17 {
@@ -2104,7 +2114,10 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..16 {
         let lease = donor.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         burst_leases.push(lease.lease_id);
     }
     assert_eq!(rig.store.pending_certificates("member-1"), Ok(16));
@@ -2113,7 +2126,12 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
 
     // Quadrant 3: First-offense circuit-breaker — rejecting 1 forged cert immediately drops
     // the donor's cap back from 16 to 4 (even after draining pending certs down to 4).
-    let bad = rig.store.find_lease(&burst_leases[0]).unwrap().unwrap().lease;
+    let bad = rig
+        .store
+        .find_lease(&burst_leases[0])
+        .unwrap()
+        .unwrap()
+        .lease;
     rig.store
         .reject_evidence(&bad.lease_ref(), &donor.worker_id, "forged", now_ms())
         .unwrap();
@@ -2135,18 +2153,31 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..2 {
         let lease = cooldown.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            cooldown
+                .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+                .await
+                .0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
     for n in 0..8 {
         rig.enqueue(&format!("cd-ok-{n}"));
         let lease = cooldown.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            cooldown
+                .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+                .await
+                .0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
     assert_eq!(
-        rig.store.has_verified_accepted_certificates("member-2", 0, 10),
+        rig.store
+            .has_verified_accepted_certificates("member-2", 0, 10),
         Ok(true)
     );
     // Inject 1 wall-clock-elapsed unconfirmed timeout (timeout_secs = 1 -> >= 900 ms elapsed).
@@ -2156,7 +2187,12 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     };
     rig.enqueue_as(lean_payload("cd-to", "lean4:l1", GOOD), to_sched);
     let to_lease = cooldown.begin().await;
-    let to_real = rig.store.find_lease(&to_lease.lease_id).unwrap().unwrap().lease;
+    let to_real = rig
+        .store
+        .find_lease(&to_lease.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
     rig.store
         .submit(
             pmev_store::Submission {
@@ -2172,7 +2208,10 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
         )
         .unwrap();
     assert_eq!(
-        rig.store.member_fault_status("member-2", 0, 5).unwrap().unconfirmed_timeouts,
+        rig.store
+            .member_fault_status("member-2", 0, 5)
+            .unwrap()
+            .unconfirmed_timeouts,
         1
     );
     // Cooldown member may upload up to base cap 4, and MUST pause on the 5th.
@@ -2182,7 +2221,13 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..4 {
         let lease = cooldown.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            cooldown
+                .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+                .await
+                .0,
+            200
+        );
     }
     assert_eq!(rig.store.pending_certificates("member-2"), Ok(4));
     assert_eq!(
@@ -2566,7 +2611,10 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
         rig.enqueue(&format!("gh-warm-{n}"));
         let lease = gray.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
 
@@ -2587,7 +2635,10 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
     for _ in 0..4 {
         let lease = gray.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         pend_ids.push(lease.lease_id);
     }
     assert_eq!(rig.store.pending_certificates("member-1"), Ok(4));

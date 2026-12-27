@@ -20,11 +20,13 @@ use pmev_cas::packfile::{
 use pmev_cas::r2_fetcher::{FetchError, FetchErrorKind, HttpFetcher};
 use pmev_cas::Hash;
 use pmev_contract::edge_v2::*;
+#[cfg(test)]
 use pmev_contract::kproof_meta::{KPROOF_MAGIC, MAX_KPROOF_BYTES};
 use pmev_contract::pm_v1::{FailureClass, DRAFT_CAPABILITY};
 use pmev_sandbox::limits::{ExecSpec, Limits, MIB};
 use pmev_sandbox::outcome::{ExecReport, SandboxError, Termination};
 use pmev_sandbox::workspace_asm::{CrossVolume, JobWorkspace, WorkspaceEntry};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::config::{ConfigError, PackTrustRoot};
@@ -39,6 +41,13 @@ use crate::pch_cache::{
     LEAN_IMPORT_WORKERS_ENV, SNAP_OUTPUT_NAME,
 };
 use crate::verdict::{classify, rejected, stopped_by_limits, Expectation, Redactor, Verdict};
+
+mod base_gate;
+#[cfg(target_os = "linux")]
+mod base_integrity;
+mod upload;
+pub(crate) use upload::open_regular_file;
+use upload::upload;
 
 /// 正式档能力，只有接入导出器后才声明。
 const FORMAL_CAPABILITIES: [&str; 2] = ["lean4:l1", "lean4:l1-glue"];
@@ -277,6 +286,7 @@ pub struct LeanEngine {
     /// `BLAKE3(trust_root_version || toolchain || sorted(pack_id, bao_root, size))`.
     /// Eliminates rebuilding ~58,618 hard links + 138 Ed25519 verifies on every job.
     base_views: Mutex<HashMap<Hash, Arc<CachedBaseView>>>,
+    base_gate: base_gate::BaseGate,
     /// Monotonic LRU access counter for base-view eviction.
     base_view_tick: AtomicU64,
     /// Center-advertised `kproof_z2` support flag shared with `EdgeClient`.
@@ -293,16 +303,71 @@ struct CachedBaseView {
     key: Hash,
     workspace: JobWorkspace,
     _files: Vec<ResolvedFile>,
+    manifests: Vec<(Hash, Hash)>,
+    modules: HashMap<String, BTreeSet<String>>,
+    #[cfg(target_os = "linux")]
+    snapshot: base_integrity::Snapshot,
     file_hashes: HashMap<String, Hash>,
     trust_version: u64,
     last_used: AtomicU64,
 }
 
+impl CachedBaseView {
+    fn intact(&self, store: &LocalStore, control: &JobControl) -> Result<bool, FetchFailure> {
+        for (root, expected) in &self.manifests {
+            if control.cancelled() {
+                return Err(FetchError::Cancelled.into());
+            }
+            if !store
+                .cached_manifest(root)
+                .is_some_and(|signed| blake3::hash(&signed) == *expected)
+            {
+                return Ok(false);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match self
+                .snapshot
+                .intact(&self.workspace, &self._files, store, control)
+            {
+                Ok(valid) => Ok(valid),
+                Err(_) if control.cancelled() => Err(FetchError::Cancelled.into()),
+                Err(_) => Ok(false),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(fs::symlink_metadata(self.workspace.lib_dir()).is_ok_and(|m| m.is_dir()))
+        }
+    }
+}
+
 /// 已解码、待编译的依赖。
 struct SourceBuild {
     module: String,
-    source: Vec<u8>,
+    encoded_hash: Hash,
     expected: Hash,
+}
+
+impl SourceBuild {
+    fn prepare(module: &SourceModule) -> Option<Self> {
+        // start 之前必须逐份解码并校验长度和 UTF-8，包括可能命中缓存的依赖。
+        LeanEngine::decode_source(&module.source_zst_b64)?;
+        Some(Self {
+            module: module.module.clone(),
+            encoded_hash: blake3::hash(module.source_zst_b64.as_bytes()),
+            expected: Hash::from_hex(&module.expected_public_olean_blake3).ok()?,
+        })
+    }
+
+    fn source(&self, encoded: &str) -> Option<Vec<u8>> {
+        // prepare 和 execute 分两次借用任务，只接受预检过的那份输入。
+        if blake3::hash(encoded.as_bytes()) != self.encoded_hash {
+            return None;
+        }
+        LeanEngine::decode_source(encoded)
+    }
 }
 
 /// 字段按声明顺序丢弃：先删每任务覆盖工作区，再放开覆盖 CAS 对象，最后释放共享基座引用。
@@ -344,6 +409,7 @@ impl LeanEngine {
             draft_auto_module: false,
             builds: Mutex::default(),
             base_views: Mutex::default(),
+            base_gate: base_gate::BaseGate::default(),
             base_view_tick: AtomicU64::new(1),
             kpz2_negotiated: Arc::new(AtomicBool::new(false)),
             prefer_identity_upload: false,
@@ -545,13 +611,13 @@ impl LeanEngine {
         pack: &PackRef,
         toolchain: &str,
         trust: &TrustStore,
-    ) -> Result<Vec<pmev_cas::r2_fetcher::InstalledModule>, FetchError> {
-        match fetcher.install_whole_pack(pack, toolchain, trust, &self.store) {
+    ) -> Result<(Vec<pmev_cas::r2_fetcher::InstalledModule>, Hash), FetchError> {
+        match fetcher.install_whole_pack_with_digest(pack, toolchain, trust, &self.store) {
             Err(FetchError::Store(StoreError::CapacityExceeded { .. }))
                 if self.evict_idle_base_views() =>
             {
                 let _ = self.store.shrink_to(0);
-                fetcher.install_whole_pack(pack, toolchain, trust, &self.store)
+                fetcher.install_whole_pack_with_digest(pack, toolchain, trust, &self.store)
             }
             other => other,
         }
@@ -581,35 +647,59 @@ impl LeanEngine {
             self.purge_stale_base_views(trust_version);
 
             let key = Self::base_view_key(trust_version, toolchain, base_packs);
-            {
-                let guard = self
+            let access = self.base_gate.acquire(key, control, || {
+                let view = self
+                    .base_views
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&key)
+                    .cloned();
+                let Some(view) = view else { return Ok(None) };
+                if view.trust_version == trust_version && view.intact(&self.store, control)? {
+                    return Ok(Some(view));
+                }
+                let mut views = self
                     .base_views
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if let Some(view) = guard.get(&key) {
-                    let lib = view.workspace.lib_dir();
-                    if view.trust_version == trust_version
-                        && fs::symlink_metadata(&lib)
-                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                    {
-                        let tick = self.base_view_tick.fetch_add(1, Ordering::Relaxed);
-                        view.last_used.store(tick, Ordering::Relaxed);
-                        return Ok(Some(Arc::clone(view)));
-                    }
+                if views.get(&key).is_some_and(|item| Arc::ptr_eq(item, &view)) {
+                    // The local Arc keeps directory teardown outside this lock.
+                    views.remove(&key);
                 }
+                Ok(None)
+            })?;
+            if self.trust_root_version() != Some(trust_version) {
+                continue;
             }
+            let _building = match access {
+                base_gate::Access::Hit(view) => {
+                    let tick = self.base_view_tick.fetch_add(1, Ordering::Relaxed);
+                    view.last_used.store(tick, Ordering::Relaxed);
+                    return Ok(Some(view));
+                }
+                base_gate::Access::Build(permit) => permit,
+            };
 
             // Cold build: single-pass `install_whole_pack` (1x verify instead of 3x).
             let base_fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
             let mut files: Vec<ResolvedFile> = Vec::new();
+            let mut manifests = Vec::with_capacity(base_packs.len());
+            let mut modules = HashMap::with_capacity(base_packs.len());
             for pack in base_packs {
                 let fetcher = match self.p2p.source_for(pack) {
                     Some(source) => base_fetcher.with_source(source),
                     None => base_fetcher.clone(),
                 };
-                for module in self.install_whole_pack_with_reclaim(&fetcher, pack, toolchain, &trust)? {
+                let (installed, digest) =
+                    self.install_whole_pack_with_reclaim(&fetcher, pack, toolchain, &trust)?;
+                let root = Hash::from_hex(&pack.bao_root).map_err(|_| FetchFailure::Conflict)?;
+                manifests.push((root, digest));
+                let mut names = BTreeSet::new();
+                for module in installed {
+                    names.insert(module.name);
                     files.extend(module.files);
                 }
+                modules.insert(pack.pack_id.clone(), names);
                 if self.p2p.is_enabled() {
                     if let Some(latest) = self.trust_store_snapshot() {
                         self.p2p.refresh_shared(latest);
@@ -648,9 +738,19 @@ impl LeanEngine {
             let short = &key.to_hex()[..16];
             let generation = NEXT_BASE_VIEW_GEN.fetch_add(1, Ordering::Relaxed);
             let view_name = format!("{BASE_VIEW_PREFIX}{short}-{generation}");
-            let workspace = self
+            let mut workspace = self
                 .assemble(&view_name, &unique)
                 .map_err(|_| FetchFailure::Conflict)?;
+            workspace.seal_library();
+            if control.cancelled() {
+                return Err(FetchError::Cancelled.into());
+            }
+            #[cfg(target_os = "linux")]
+            let snapshot = base_integrity::Snapshot::capture(&workspace, &unique)
+                .map_err(|_| FetchFailure::Conflict)?;
+            if control.cancelled() {
+                return Err(FetchError::Cancelled.into());
+            }
 
             // Final O1 trust-root check immediately before publishing to cache.
             let commit_version = self
@@ -669,6 +769,10 @@ impl LeanEngine {
                 key,
                 workspace,
                 _files: unique,
+                manifests,
+                modules,
+                #[cfg(target_os = "linux")]
+                snapshot,
                 file_hashes,
                 trust_version,
                 last_used: AtomicU64::new(tick),
@@ -689,51 +793,32 @@ impl LeanEngine {
                         true
                     }
                 });
-                // If another thread already populated a live view for `key`, reuse it and
-                // drop our duplicate workspace cleanly outside the lock.
-                if let Some(existing) = guard.get(&key) {
-                    let lib = existing.workspace.lib_dir();
-                    if existing.trust_version == trust_version
-                        && fs::symlink_metadata(&lib)
-                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                    {
-                        existing.last_used.store(tick, Ordering::Relaxed);
-                        dropped.push(candidate);
-                        Arc::clone(existing)
-                    } else {
-                        if let Some(stale) = guard.remove(&key) {
-                            dropped.push(stale);
-                        }
-                        guard.insert(key, Arc::clone(&candidate));
-                        candidate
+                // The per-key permit excludes a competing builder. Eviction
+                // removes the cache reference only. Active jobs own their views.
+                while guard.len() >= MAX_CACHED_BASE_VIEWS {
+                    let victim = guard
+                        .iter()
+                        .min_by_key(|(_, v)| {
+                            (
+                                Arc::strong_count(v) > 1,
+                                v.last_used.load(Ordering::Relaxed),
+                            )
+                        })
+                        .map(|(k, _)| *k);
+                    let Some(victim) = victim else { break };
+                    if let Some(old) = guard.remove(&victim) {
+                        dropped.push(old);
                     }
-                } else {
-                    // LRU idle-first single-entry eviction (BUG 9-BV-1 & 9-BV-3):
-                    // strictly prefer evicting idle views (`strong_count == 1`) first.
-                    while guard.len() >= MAX_CACHED_BASE_VIEWS {
-                        let victim_key = guard
-                            .iter()
-                            .min_by_key(|(_, v)| {
-                                (
-                                    Arc::strong_count(v) > 1,
-                                    v.last_used.load(Ordering::Relaxed),
-                                )
-                            })
-                            .map(|(k, _)| *k);
-                        match victim_key {
-                            Some(vk) => {
-                                if let Some(v) = guard.remove(&vk) {
-                                    dropped.push(v);
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    guard.insert(key, Arc::clone(&candidate));
-                    candidate
                 }
+                if let Some(old) = guard.insert(key, Arc::clone(&candidate)) {
+                    dropped.push(old);
+                }
+                candidate
             };
             drop(dropped);
+            if self.trust_root_version() != Some(trust_version) {
+                continue;
+            }
             return Ok(Some(chosen));
         }
         Err(FetchFailure::Conflict)
@@ -779,6 +864,19 @@ impl LeanEngine {
             entry.1.insert(&module.module);
         }
         let base_view = self.acquire_base_view(&unique_base_packs, toolchain, control)?;
+        // An explicit request for a module from a full base still needs
+        // membership in that pack, including on a warm cache hit.
+        if let Some(base) = &base_view {
+            for module in &plan.precompiled_modules {
+                if base
+                    .modules
+                    .get(&module.pack.pack_id)
+                    .is_some_and(|names| !names.contains(&module.module))
+                {
+                    return Err(FetchFailure::Conflict);
+                }
+            }
+        }
         if extra_wanted.is_empty() {
             return Ok((base_view, Vec::new()));
         }
@@ -880,7 +978,7 @@ impl LeanEngine {
     ) -> Vec<OsString> {
         let mut args = vec![
             "-M".to_owned(),
-            spec.memory_cap_mb.to_string(),
+            pmev_sandbox::limits::lean_rss_limit_mb(u64::from(spec.memory_cap_mb)).to_string(),
             "-j".to_owned(),
             threads.to_string(),
             format!("-DmaxHeartbeats={}", spec.max_heartbeats),
@@ -922,6 +1020,7 @@ impl LeanEngine {
     fn build_dependency(
         &self,
         build: &SourceBuild,
+        encoded: &str,
         run: &Run<'_>,
         workspace: &JobWorkspace,
         base_view: Option<&CachedBaseView>,
@@ -947,9 +1046,14 @@ impl LeanEngine {
         if let Some(files) = self.remembered(&key, &relative) {
             return Ok(files);
         }
-        let path = workspace
-            .write_source(&format!("{relative}.lean"), &build.source)
-            .map_err(|error| run.sandbox_fault(&error))?;
+        let path = {
+            let source = build
+                .source(encoded)
+                .ok_or_else(|| environment("cannot decode the prepared dependency"))?;
+            workspace
+                .write_source(&format!("{relative}.lean"), &source)
+                .map_err(|error| run.sandbox_fault(&error))?
+        };
         let extra_args: Vec<OsString> = vec![
             "-R".into(),
             workspace.src_dir().into(),
@@ -985,24 +1089,39 @@ impl LeanEngine {
                 continue;
             }
             let output = workspace.scratch_dir().join(name);
-            let bytes = read_output(&output, u64::from(run.spec.fsize_cap_mb) * MIB)
+            let (mut input, len) = open_regular_file(&output)
                 .map_err(|_| environment("cannot read a compiled dependency"))?;
-            // 下一次运行要求暂存目录为空。
-            fs::remove_file(&output)
-                .map_err(|_| environment("cannot clean up a compiled dependency"))?;
-            let hash = blake3::hash(&bytes);
+            if len > u64::from(run.spec.fsize_cap_mb) * MIB {
+                return Err(environment("cannot read a compiled dependency"));
+            }
+            let mut hasher = blake3::Hasher::new();
+            hasher
+                .update_reader((&mut input).take(len.saturating_add(1)))
+                .map_err(|_| environment("cannot read a compiled dependency"))?;
+            if hasher.count() != len {
+                return Err(environment("a compiled dependency changed length"));
+            }
+            let hash = hasher.finalize();
             if kind == FileKind::Olean && hash != build.expected {
                 return Err(environment(
                     "a compiled dependency differs from the expected module",
                 ));
             }
-            let put = match self.store.put_bytes(hash, &bytes) {
+            let mut store_file = || -> Result<_, StoreError> {
+                std::io::Seek::rewind(&mut input)?;
+                self.store.get_or_put_reader(hash, len, &mut input)
+            };
+            let put = match store_file() {
                 Err(StoreError::CapacityExceeded { .. }) if self.evict_idle_base_views() => {
                     let _ = self.store.shrink_to(0);
-                    self.store.put_bytes(hash, &bytes)
+                    store_file()
                 }
                 other => other,
             };
+            drop(input);
+            // 下一次运行要求暂存目录为空。
+            fs::remove_file(&output)
+                .map_err(|_| environment("cannot clean up a compiled dependency"))?;
             let file = put.map_err(|error| {
                 let class = match error {
                     StoreError::CapacityExceeded { .. } => FailureClass::ResourceLimit,
@@ -1381,8 +1500,15 @@ impl LeanEngine {
             self.lean_args_for_target(run.spec)
         };
         args.extend(extra_args.iter().cloned());
-        let (report, stdin) =
-            self.run_lean(run, workspace, base_lib, args, stdin, outputs.clone(), with_sources)?;
+        let (report, stdin) = self.run_lean(
+            run,
+            workspace,
+            base_lib,
+            args,
+            stdin,
+            outputs.clone(),
+            with_sources,
+        )?;
         if self.can_retry_serial(run, &report) {
             let mut serial = if preserve_olean_hash {
                 log!(
@@ -1398,8 +1524,15 @@ impl LeanEngine {
                 self.serial_lean_args(run.spec)
             };
             serial.extend(extra_args.iter().cloned());
-            let (retry, _) =
-                self.run_lean(run, workspace, base_lib, serial, stdin, outputs, with_sources)?;
+            let (retry, _) = self.run_lean(
+                run,
+                workspace,
+                base_lib,
+                serial,
+                stdin,
+                outputs,
+                with_sources,
+            )?;
             return Ok(retry);
         }
         Ok(report)
@@ -1433,12 +1566,23 @@ impl LeanEngine {
             redact,
         };
 
+        let modules = &job.dependency_plan.compile_from_source_modules;
+        if modules.len() != prepared.builds.len() {
+            return Err(infra_fault(
+                FailureClass::Environment,
+                "dependency count changed after preparation",
+            ));
+        }
         if !prepared.builds.is_empty() {
             control.set_phase(ExecutionPhase::CompilingLocalDeps);
         }
-        for build in std::mem::take(&mut prepared.builds) {
+        for (build, module) in std::mem::take(&mut prepared.builds)
+            .into_iter()
+            .zip(modules)
+        {
             let files = self.build_dependency(
                 &build,
+                &module.source_zst_b64,
                 &run,
                 &prepared.workspace,
                 prepared.base_view.as_deref(),
@@ -1709,11 +1853,7 @@ pub(crate) fn extract_canonical_header(source: &[u8]) -> Option<CanonicalHeader>
 }
 
 fn is_valid_module_ident(rest: &str) -> bool {
-    if rest.is_empty()
-        || rest == "all"
-        || rest.contains("--")
-        || rest.contains("/-")
-    {
+    if rest.is_empty() || rest == "all" || rest.contains("--") || rest.contains("/-") {
         return false;
     }
     rest.split('.').all(|seg| {
@@ -2110,26 +2250,18 @@ impl JobEngine for LeanEngine {
             log!("{lease}: quorum receipts are not supported");
             return Err(DeclineReason::UnsupportedEnvironment);
         }
-        let decode = |encoded: &str| {
-            Self::decode_source(encoded).ok_or_else(|| {
-                log!("{lease}: a source in the assignment cannot be decoded");
-                DeclineReason::UnsupportedEnvironment
-            })
+        let invalid_source = || {
+            log!("{lease}: a source in the assignment cannot be decoded");
+            DeclineReason::UnsupportedEnvironment
         };
-        let source = decode(&job.target_payload.assembled_lean_source_zst_b64)?;
+        let source = Self::decode_source(&job.target_payload.assembled_lean_source_zst_b64)
+            .ok_or_else(invalid_source)?;
         let builds = job
             .dependency_plan
             .compile_from_source_modules
             .iter()
-            .map(|module| {
-                Ok(SourceBuild {
-                    module: module.module.clone(),
-                    source: decode(&module.source_zst_b64)?,
-                    expected: Hash::from_hex(&module.expected_public_olean_blake3)
-                        .map_err(|_| DeclineReason::UnsupportedEnvironment)?,
-                })
-            })
-            .collect::<Result<Vec<_>, DeclineReason>>()?;
+            .map(|module| SourceBuild::prepare(module).ok_or_else(invalid_source))
+            .collect::<Result<Vec<_>, _>>()?;
         let (base_view, files) = self
             .fetch_overlay(&job.dependency_plan, &spec.toolchain, control)
             .map_err(|failure| {
@@ -2218,85 +2350,6 @@ fn entries(files: &[ResolvedFile]) -> Vec<WorkspaceEntry> {
         .collect()
 }
 
-/// 读取凭证并按协商能力自适应编码（回环跳过压缩；WAN >=32 KiB 优先 KPZ2-Stream；老中心自动降级 zstd-3）。
-fn upload(
-    path: &Path,
-    use_kpz2: bool,
-    prefer_identity: bool,
-) -> Result<Submission, Submission> {
-    let environment = |detail: &str| infra_fault(FailureClass::Environment, detail);
-    let size = fs::symlink_metadata(path)
-        .map_err(|_| environment("cannot read the certificate"))?
-        .len();
-    if size > MAX_KPROOF_BYTES {
-        return Err(infra_fault(
-            FailureClass::ResourceLimit,
-            &format!("the certificate has {size} bytes, more than the center accepts"),
-        ));
-    }
-    let certificate = read_output(path, MAX_KPROOF_BYTES)
-        .map_err(|_| environment("cannot read the certificate"))?;
-    if !certificate.starts_with(KPROOF_MAGIC) {
-        return Err(environment(
-            "the exporter wrote something else than a certificate",
-        ));
-    }
-    let kproof_sha256 = hex::encode(Sha256::digest(&certificate));
-    let kproof_size_bytes = certificate.len() as u64;
-    let (encoding, body) = if prefer_identity {
-        (BlobEncoding::Identity, certificate)
-    } else if use_kpz2 && kproof_size_bytes >= KPROOF_Z2_MIN_BYTES {
-        // Level 1 is Pareto-optimal for KPZ2 columnar delta streams (-26.5% encode CPU
-        // and higher compression ratio vs level 3; breakeven vs zstd-3 rises to 23.6 Gbps).
-        let kpz2_packed = pmev_contract::kpz2::encode_kpz2_stream(&certificate)
-            .ok()
-            .and_then(|inner| zstd::bulk::compress(&inner, 1).ok())
-            .filter(|packed| packed.len() < certificate.len());
-        match kpz2_packed {
-            Some(packed) => (BlobEncoding::KproofZ2, packed),
-            None => match zstd::bulk::compress(&certificate, 3)
-                .ok()
-                .filter(|packed| packed.len() < certificate.len())
-            {
-                Some(packed) => (BlobEncoding::Zstd, packed),
-                None => (BlobEncoding::Identity, certificate),
-            },
-        }
-    } else {
-        match zstd::bulk::compress(&certificate, 3)
-            .ok()
-            .filter(|packed| packed.len() < certificate.len())
-        {
-            Some(packed) => (BlobEncoding::Zstd, packed),
-            None => (BlobEncoding::Identity, certificate),
-        }
-    };
-    let report = KproofReport {
-        kproof_sha256,
-        kproof_size_bytes,
-        encoding,
-        encoded_size_bytes: body.len() as u64,
-    };
-    Ok(Submission {
-        result: Box::new(EdgeResult::KproofUploaded(report)),
-        attachments: vec![(PART_KPROOF, body)],
-    })
-}
-
-fn read_output(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::other("output is not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other("output is too large"));
-    }
-    Ok(bytes)
-}
-
 /// 换成一个空目录。
 fn fresh_dir(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
@@ -2307,7 +2360,14 @@ fn fresh_dir(path: &Path) -> io::Result<()> {
 }
 
 /// 只删本程序命名的目录。`remove_dir_all` 不跟随链接，CAS 原件不受影响。
-fn remove_stale_jobs(root: &Path) -> io::Result<usize> {
+pub(crate) fn remove_stale_jobs(root: &Path) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+        Ok(meta) if !meta.is_dir() => return Err(io::Error::other("invalid jobs root")),
+        Ok(_) => {}
+    }
     let mut removed = 0;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -2325,3 +2385,60 @@ fn remove_stale_jobs(root: &Path) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod source_build_tests {
+    use super::*;
+
+    fn pack(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(zstd::bulk::compress(bytes, 1).unwrap())
+    }
+
+    #[test]
+    fn source_builds_reopen_only_the_prechecked_input() {
+        let source = vec![b' '; MAX_EDGE_SOURCE_BYTES];
+        let encoded = pack(&source);
+        let expected = blake3::hash(b"olean");
+        let mut module = SourceModule {
+            module: String::new(),
+            source_zst_b64: encoded.clone(),
+            expected_public_olean_blake3: expected.to_hex().to_string(),
+        };
+        // 64 MiB 解压内容。整个待编译队列只持有名称和两个摘要。
+        let builds: Vec<_> = (0..8)
+            .map(|i| {
+                module.module = format!("Dep.M{i}");
+                SourceBuild::prepare(&module).unwrap()
+            })
+            .collect();
+        let changed = pack(b"def changed := 1");
+        for (i, build) in builds.iter().enumerate() {
+            let SourceBuild {
+                module,
+                encoded_hash,
+                expected: hash,
+            } = build;
+            assert_eq!(module, &format!("Dep.M{i}"));
+            assert_eq!(*encoded_hash, blake3::hash(encoded.as_bytes()));
+            assert_eq!(*hash, expected);
+            assert!(build.source(&changed).is_none());
+            assert_eq!(build.source(&encoded).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn source_builds_reject_invalid_inputs_during_preparation() {
+        let mut module = SourceModule {
+            module: "Dep.A".into(),
+            source_zst_b64: pack(b"def a := 1"),
+            expected_public_olean_blake3: "invalid".into(),
+        };
+        assert!(SourceBuild::prepare(&module).is_none());
+        module.expected_public_olean_blake3 = blake3::hash(b"olean").to_hex().to_string();
+        let oversized = pack(&vec![b' '; MAX_EDGE_SOURCE_BYTES + 1]);
+        for input in ["***".into(), "AAAA".into(), pack(&[0xff]), oversized] {
+            module.source_zst_b64 = input;
+            assert!(SourceBuild::prepare(&module).is_none());
+        }
+    }
+}

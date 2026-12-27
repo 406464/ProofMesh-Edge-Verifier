@@ -86,6 +86,22 @@ fn profile() -> NodeProfile {
     }
 }
 
+#[test]
+fn eight_gib_profile_uses_tier_one_and_retains_half_the_machine() {
+    let mut node = profile();
+    node.total_ram_mb = 8_192;
+    node.sandbox_cap_ram_mb = 4_096;
+    assert!(node.validate().is_ok());
+    node.sandbox_cap_ram_mb += 1;
+    assert!(node.validate().is_err());
+    node.sandbox_cap_ram_mb = 3_072;
+    node.memory_tier = MemoryTier::T2_32G;
+    assert!(node.validate().is_err());
+    node.memory_tier = MemoryTier::T1_16G;
+    node.total_ram_mb = 7_167;
+    assert!(node.validate().is_err());
+}
+
 fn heartbeat() -> HeartbeatRequest {
     HeartbeatRequest {
         protocol_version: 2,

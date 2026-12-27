@@ -102,6 +102,21 @@ impl<'a> GuardInput<'a> {
             allow_sorry: payload.allow_sorry,
         }
     }
+
+    /// Actual header imports for placement hints. Invalid or ambiguous headers
+    /// yield no hint. The full [`guard`] still runs before assignment.
+    pub fn checked_imports(&self) -> Option<Vec<String>> {
+        let header = check_import_header(self.source, self.allowed_imports, self.target_module);
+        if !header.errors.0.is_empty() {
+            return None;
+        }
+        let masked = header.masked?;
+        // Only a source with masked comments needs the second lexer's opinion.
+        if masked != self.source && mask_comments_like_lean(self.source)? != masked {
+            return None;
+        }
+        Some(header.imports)
+    }
 }
 
 /// A source that passed the text rules, with the checks to compile next to it.

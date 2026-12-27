@@ -25,7 +25,7 @@ use pmev_contract::cache_digest::{
 };
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::{sanitize_detail, FailureClass};
-use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
+use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier, HOME_LEAF_ESTIMATE_MB};
 use pmev_sandbox::limits::{reserve_memory_cap, HostMemory, MIB};
 
 use crate::client::{system_now_ms, Assigned, Backoff, CallError, EdgeClient, EncodedSubmission};
@@ -166,11 +166,13 @@ impl JobControl {
 
 // ---------------------------------------------------------------- 执行引擎接口
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Submission {
     pub result: Box<EdgeResult>,
-    /// `result` 所声明的 multipart 附件，按声明顺序。
+    /// 直传的 multipart 附件，按声明顺序。
     pub attachments: Vec<(&'static str, Vec<u8>)>,
+    /// 分块凭证只持有匿名文件，工作区清理后仍可按块重发。
+    pub chunk_file: Option<fs::File>,
 }
 
 impl From<EdgeResult> for Submission {
@@ -178,6 +180,7 @@ impl From<EdgeResult> for Submission {
         Self {
             result: Box::new(result),
             attachments: Vec::new(),
+            chunk_file: None,
         }
     }
 }
@@ -195,7 +198,7 @@ const CERTIFICATE_TOO_LARGE: &str = "the center refused the certificate as too l
 /// 要分块发送的凭证。
 struct ChunkedUpload {
     report: KproofReport,
-    body: Vec<u8>,
+    body: fs::File,
     /// 每一块送达后仍被要求重发的次数。
     strikes: Vec<u8>,
     /// 声称收齐、提交时又说缺块的次数。
@@ -203,6 +206,7 @@ struct ChunkedUpload {
 }
 
 /// 分块上传没有完成的原因。
+#[derive(Debug)]
 enum NotSent {
     /// 租约已失效或任务被取消，结果作废。
     LeaseOver,
@@ -220,20 +224,42 @@ impl ChunkedUpload {
         if !report.is_chunked() {
             return None;
         }
-        let report = report.clone();
-        let (_, body) = submission.attachments.pop()?;
+        let Some(body) = submission.chunk_file.take().filter(|file| {
+            report.chunk_count() <= MAX_KPROOF_CHUNKS
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.len() == report.encoded_size_bytes)
+        }) else {
+            *submission = infra_fault(FailureClass::Environment, "invalid certificate file");
+            return None;
+        };
         Some(Self {
-            strikes: vec![0; body.len().div_ceil(KPROOF_CHUNK_BYTES as usize)],
+            strikes: vec![0; report.chunk_count() as usize],
             rounds: 0,
-            report,
+            report: report.clone(),
             body,
         })
     }
 
-    fn chunk(&self, index: u32) -> Option<&[u8]> {
+    /// 中心可在提交时再次索要任意块，不能依赖上次读取的位置。
+    fn read_chunk(&mut self, index: u32, buffer: &mut Vec<u8>) -> Result<(), NotSent> {
+        let unreadable = || {
+            NotSent::Fault(
+                FailureClass::Environment,
+                "cannot read a certificate chunk".into(),
+            )
+        };
+        let len = self.report.chunk_len(index).ok_or_else(unreadable)? as usize;
+        if len > buffer.capacity() {
+            buffer.try_reserve_exact(len - buffer.len()).map_err(|_| {
+                NotSent::Fault(FailureClass::ResourceLimit, "chunk buffer is full".into())
+            })?;
+        }
+        buffer.resize(len, 0);
         self.body
-            .chunks(KPROOF_CHUNK_BYTES as usize)
-            .nth(index as usize)
+            .seek(SeekFrom::Start(u64::from(index) * KPROOF_CHUNK_BYTES))
+            .and_then(|_| self.body.read_exact(buffer))
+            .map_err(|_| unreadable())
     }
 
     fn strike(&mut self, index: u32) -> Result<(), NotSent> {
@@ -331,6 +357,13 @@ impl Default for Settings {
 }
 
 const TICK: Duration = Duration::from_millis(50);
+/// `ExecutionSpec` 允许的最小沙箱。
+const MIN_ASSIGNMENT_MB: u32 = 256;
+const PREFERRED_SLOT_MB: u32 = 4 * 1024;
+/// 部分额度可能接不到队首的大任务，尽早用整额再试。
+const SPLIT_CLAIM_WAIT_SECS: u8 = 2;
+/// 连续用部分额度接单后，留一次整额报价给等待中的大任务。
+const MAX_PARTIAL_CLAIMS: u8 = 16;
 
 pub struct Runner<'a, E> {
     client: Arc<EdgeClient>,
@@ -350,7 +383,8 @@ pub struct Runner<'a, E> {
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
-    claiming: Mutex<()>,
+    /// 许可内记录所有槽位共用的连续部分额度接单数。
+    claiming: Mutex<u8>,
     running: Mutex<Running>,
 }
 
@@ -358,6 +392,21 @@ pub struct Runner<'a, E> {
 struct Running {
     jobs: u16,
     memory_mb: u32,
+}
+
+#[derive(Default)]
+struct ClaimOffer {
+    cap_mb: u32,
+    free_ram_mb: u32,
+    /// 包括另一槽位尚在执行时，拆分节点用剩余预算发出的报价。
+    split: bool,
+}
+
+/// 持有换版守卫，直到执行或退单结束。预留失败也必须退还已领的租约。
+struct Pending<'a> {
+    assigned: Assigned,
+    slot: Option<Slot<'a>>,
+    _guard: Option<TaskGuard>,
 }
 
 /// 任务占用的槽位和内存额度，丢弃时归还。
@@ -406,7 +455,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             draining: AtomicBool::new(false),
             trust_root_outdated: AtomicBool::new(false),
             leave_by: OnceLock::new(),
-            claiming: Mutex::new(()),
+            claiming: Mutex::new(0),
             running: Mutex::default(),
         }
     }
@@ -600,26 +649,66 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             .map_or(0, |memory| to_mb(memory.available_bytes))
     }
 
+    /// 运行中 cgroup 可能缩容。注册时的档位失效后，不再按旧档位领单或开工。
+    fn memory_for_jobs(&self) -> Option<HostMemory> {
+        let host = self.host.memory()?;
+        let tier = MemoryTier::from_total_ram_mb(to_mb(host.total_bytes))?;
+        (tier >= self.profile.memory_tier).then_some(host)
+    }
+
+    fn reservation_limit_mb(&self) -> u32 {
+        self.profile
+            .sandbox_cap_ram_mb
+            .min(self.settings.max_memory_mb.unwrap_or(u32::MAX))
+    }
+
     /// 领单时上报的空闲内存。中心按它定任务的内存上限，而 [`Self::reserve`] 会在领到后按当时的
     /// 空闲内存复核；长轮询期间空闲内存常会少一些，所以先留出余量，否则领到的任务都得拒掉。
-    fn claimable_memory_mb(&self) -> u32 {
-        let Some(host) = self.host.memory() else {
-            return 0;
+    fn claim_offer(&self, whole: bool) -> ClaimOffer {
+        let Some(host) = self.memory_for_jobs() else {
+            return ClaimOffer::default();
         };
-        let reserved = lock(&self.running).memory_mb;
+        let running = lock(&self.running);
         let total = to_mb(host.total_bytes);
         // 商不超过原值，转换不会失败。
         let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
-        let limit = (total / 2).min(self.settings.max_memory_mb.unwrap_or(u32::MAX));
         // 对累计预留总和应用 min(空闲的 60%, 总内存 50%, max_memory_mb)（O3）。
-        let room = home_sandbox_cap_mb(total, steady)
-            .min(limit)
-            .saturating_sub(reserved);
-        if self.profile.memory_tier == MemoryTier::T4_128G {
-            // 中心对这一档直接用上报值作上限，不再乘 60%。
-            return room;
+        let budget = home_sandbox_cap_mb(total, steady).min(self.reservation_limit_mb());
+        let room = budget.saturating_sub(running.memory_mb);
+        if self.settings.slots > 1 && running.jobs > 0 && room < HOME_LEAF_ESTIMATE_MB {
+            // 其余槽位暂时让出，避免持有领单权等待一次不能接普通任务的长轮询。
+            return ClaimOffer::default();
         }
-        u32::try_from(u64::from(room) * 100 / 60).unwrap_or(u32::MAX)
+        let remaining = self.settings.slots.saturating_sub(running.jobs);
+        let parts = u32::from(remaining).min(room / HOME_LEAF_ESTIMATE_MB);
+        let tier_cap = self.profile.memory_tier.sandbox_ram_mb();
+        let full_cap = room.min(tier_cap);
+        // Only T1 distinguishes a partial lease from a whole-tier OOM. Do not
+        // split larger tiers into small offers that could exhaust their tier.
+        let can_split = self.profile.memory_tier == MemoryTier::T1_16G
+            && self.settings.slots > 1
+            && budget >= 2 * HOME_LEAF_ESTIMATE_MB;
+        let cap_mb = if can_split && parts >= 2 && !whole {
+            // 优先给当前任务 4 GiB，同时为其余可用槽保留普通任务所需的额度。
+            (room / parts)
+                .max(PREFERRED_SLOT_MB)
+                .min(room - (parts - 1) * HOME_LEAF_ESTIMATE_MB)
+                .min(full_cap)
+        } else {
+            full_cap
+        };
+        let free_ram_mb = if self.profile.memory_tier == MemoryTier::T4_128G {
+            // 中心对这一档直接用上报值作上限，不再乘 60%。
+            cap_mb
+        } else {
+            // 中心向下取整，反推时须向上取整。4096 MiB 需上报 6827。
+            u32::try_from((u64::from(cap_mb) * 100).div_ceil(60)).unwrap_or(u32::MAX)
+        };
+        ClaimOffer {
+            cap_mb,
+            free_ram_mb,
+            split: can_split && cap_mb < budget.min(tier_cap),
+        }
     }
 
     fn free_slots(&self) -> u16 {
@@ -645,6 +734,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             "draining": reply.drain,
             "running_jobs": lock(&self.running).jobs,
             "slots": self.settings.slots,
+            "total_ram_mb": self.profile.total_ram_mb,
+            "sandbox_cap_ram_mb": self.profile.sandbox_cap_ram_mb,
+            "cpu_logical_cores": self.profile.cpu_logical_cores,
+            "memory_tier": self.profile.memory_tier,
             "capabilities": self.engine.capabilities(),
             "p2p_enabled": p2p.iroh_node_id.is_some(),
             "p2p_upload_limit_kbps": p2p.upload_limit_kbps,
@@ -676,10 +769,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     fn slot_loop(&self) {
         let mut backoff = self.backoff();
-        while let Some((assigned, guard)) = self.next_assignment(&mut backoff) {
-            let kept = self.run_job(assigned);
-            drop(guard);
-            if kept {
+        while let Some(pending) = self.next_assignment(&mut backoff) {
+            if self.run_job(pending) {
                 backoff.reset();
             } else {
                 // 拒单后立刻再领，多半还是同一个做不了的任务。
@@ -689,13 +780,27 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     }
 
     /// 只允许一个槽位长轮询。取到许可后再检查停机、宿主机和可用资源。
-    /// 领到任务即交给下一槽位，换版守卫则由当前槽位持有到任务结束。
-    fn next_assignment(&self, backoff: &mut Backoff) -> Option<(Assigned, Option<TaskGuard>)> {
-        let _permit = lock(&self.claiming);
+    /// 领到任务后先预留内存，再交给下一槽位。取依赖、执行和退单都在领单锁之外。
+    fn next_assignment(&self, backoff: &mut Backoff) -> Option<Pending<'_>> {
+        let mut partial_claims = lock(&self.claiming);
+        let mut whole = false;
         while !self.stopping() {
+            // 暂停补位，等已有槽位归还预留。这里只持有领单许可，执行和清理不需要它。
+            if *partial_claims >= MAX_PARTIAL_CLAIMS {
+                if lock(&self.running).jobs > 0 {
+                    self.pause(TICK);
+                    continue;
+                }
+                whole = true;
+            }
             let capabilities = self.engine.capabilities();
             if capabilities.is_empty() || !self.may_claim() {
                 self.pause(self.settings.hold_poll);
+                continue;
+            }
+            let offer = self.claim_offer(whole);
+            if offer.cap_mb < MIN_ASSIGNMENT_MB {
+                self.pause(self.settings.hold_poll.min(Duration::from_millis(200)));
                 continue;
             }
             // 换版与任务互斥：先占住守卫再领单。
@@ -712,7 +817,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     continue;
                 }
             };
-            let wait_secs = if self.settings.claim_wait_secs >= 10 {
+            let wait_secs = if offer.split {
+                self.settings.claim_wait_secs.min(SPLIT_CLAIM_WAIT_SECS)
+            } else if self.settings.claim_wait_secs >= 10 {
                 // Phase-desync jitter `[w-4, w]` breaks 200-worker 25.0s lockstep waves
                 // hitting `BlockingGate(8)` with 0ms blind gap between long polls.
                 let span = 5u64;
@@ -729,18 +836,33 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 worker_id: self.client.worker_id().to_owned(),
                 wait_secs,
                 memory_tier: self.profile.memory_tier,
-                free_ram_mb: self.claimable_memory_mb(),
+                free_ram_mb: offer.free_ram_mb,
                 capabilities,
                 toolchains: self.engine.toolchains(),
             };
             let began = Instant::now();
             let (claimed, guard) = self.claim(request, guard)?;
+            // 整额领单或空答均已给过大任务机会，网络错误则保留下一次整额重试。
+            if !offer.split && claimed.is_ok() {
+                *partial_claims = 0;
+            }
             match claimed {
-                Ok(Some(assigned)) => return Some((assigned, guard)),
+                Ok(Some(assigned)) => {
+                    let slot = self.reserve(assigned.assignment.execution_spec.memory_cap_mb);
+                    if offer.split && slot.is_some() {
+                        *partial_claims += 1;
+                    }
+                    return Some(Pending {
+                        assigned,
+                        slot,
+                        _guard: guard,
+                    });
+                }
                 Ok(None) => {
                     drop(guard);
+                    whole = offer.split && lock(&self.running).jobs == 0;
                     backoff.reset();
-                    self.pause(self.empty_claim_delay(began.elapsed()));
+                    self.pause(self.empty_claim_delay(wait_secs, began.elapsed()));
                 }
                 Err(error) => {
                     drop(guard);
@@ -754,8 +876,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     }
 
     /// 正常到期立即续领。连一半都没等到的空答只做一次基础退避，避免拖长后续重试。
-    fn empty_claim_delay(&self, elapsed: Duration) -> Duration {
-        let wait = Duration::from_secs(self.settings.claim_wait_secs.into());
+    fn empty_claim_delay(&self, wait_secs: u8, elapsed: Duration) -> Duration {
+        let wait = Duration::from_secs(wait_secs.into());
         if elapsed < wait / 2 {
             self.backoff().next()
         } else {
@@ -800,10 +922,12 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     ///
     /// 对累计预留总和同时应用空闲内存 60% 与总内存 50% 上限（审查发现 O3）。
     fn reserve(&self, memory_mb: u32) -> Option<Slot<'_>> {
-        let host = self.host.memory()?;
+        let host = self.memory_for_jobs()?;
         let mut running = lock(&self.running);
         let after = running.memory_mb.checked_add(memory_mb)?;
-        if self.settings.max_memory_mb.is_some_and(|max| after > max) {
+        if after > self.reservation_limit_mb()
+            || memory_mb > self.profile.memory_tier.sandbox_ram_mb()
+        {
             return None;
         }
         let requested = u64::from(memory_mb).checked_mul(MIB)?;
@@ -823,7 +947,12 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     // ------------------------------------------------------------ 任务
 
     /// 返回 `false` 表示拒了单或没能开工。
-    fn run_job(&self, assigned: Assigned) -> bool {
+    fn run_job(&self, pending: Pending<'_>) -> bool {
+        let Pending {
+            assigned,
+            slot,
+            _guard,
+        } = pending;
         let Assigned {
             assignment,
             deadline,
@@ -840,6 +969,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             self.give_back(&lease, &control, DeclineReason::ShuttingDown);
             return false;
         }
+        let Some(_slot) = slot else {
+            self.give_back(&lease, &control, DeclineReason::InsufficientMemory);
+            return false;
+        };
         thread::scope(|scope| {
             let _done = Done(&control.done);
             scope.spawn(|| self.watch(&control));
@@ -850,8 +983,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     fn drive(&self, job: &ClaimAssignment, lease: &LeaseRef, control: &JobControl) -> bool {
         let began = Instant::now();
-        let prepared = self.prepare(job, control);
-        let (prepared, _slot) = match prepared {
+        let prepared = match self.prepare(job, control) {
             Ok(ready) => ready,
             Err(reason) => {
                 self.give_back(lease, control, reason);
@@ -892,7 +1024,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         &self,
         job: &ClaimAssignment,
         control: &JobControl,
-    ) -> Result<(E::Prepared, Slot<'_>), DeclineReason> {
+    ) -> Result<E::Prepared, DeclineReason> {
         if self.trust_root_outdated.load(Ordering::SeqCst) {
             return Err(DeclineReason::DependencyUnavailable);
         }
@@ -903,9 +1035,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         {
             return Err(DeclineReason::UnsupportedEnvironment);
         }
-        let slot = self
-            .reserve(job.execution_spec.memory_cap_mb)
-            .ok_or(DeclineReason::InsufficientMemory)?;
+        if job.execution_spec.zram_cap_mb > self.profile.zram_cap_mb {
+            return Err(DeclineReason::InsufficientMemory);
+        }
         let prepared = catch_unwind(AssertUnwindSafe(|| self.engine.prepare(job, control)))
             .unwrap_or(Err(DeclineReason::DependencyUnavailable))?;
         // 下载可能花了很久，开工前再看一眼主人是否回来了。
@@ -915,7 +1047,16 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         if control.cancelled() {
             return Err(DeclineReason::HostBusy);
         }
-        Ok((prepared, slot))
+        // 准备期间 cgroup 硬上限可能缩小。只复查档位和总内存，热缓存引起的
+        // 可用内存波动由沙箱启动时按实时数值收紧，不因此退掉已准备好的任务。
+        let host = self
+            .memory_for_jobs()
+            .ok_or(DeclineReason::InsufficientMemory)?;
+        let reserved = u64::from(lock(&self.running).memory_mb) * MIB;
+        if reserved > host.total_bytes / 2 {
+            return Err(DeclineReason::InsufficientMemory);
+        }
+        Ok(prepared)
     }
 
     fn host_hold_before_start(&self) -> bool {
@@ -1134,6 +1275,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         // Fresh upload (rounds == 0): start optimistically with chunk 0 to eliminate
         // one full cross-network probe RTT + SQLite write lock; probe only on resume.
         let mut next = (upload.rounds == 0).then_some(0);
+        let mut buffer = Vec::new();
         loop {
             if lease_over() {
                 return Err(NotSent::LeaseOver);
@@ -1143,7 +1285,12 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     "the worker shut down before the certificate was uploaded".into(),
                 ));
             }
-            let chunk = next.and_then(|index| Some((index, upload.chunk(index)?)));
+            let chunk = if let Some(index) = next {
+                upload.read_chunk(index, &mut buffer)?;
+                Some((index, buffer.as_slice()))
+            } else {
+                None
+            };
             let wait = match self
                 .client
                 .kproof_chunk(lease, &upload.report, chunk, &halt)

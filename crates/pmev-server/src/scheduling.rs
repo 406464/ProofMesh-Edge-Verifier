@@ -986,11 +986,13 @@ impl Scheduler {
         let next = match decision {
             Decision::Retry {
                 min_tier,
+                min_offer_mb,
                 preferred_tier,
                 trusted_only,
                 ..
             } => ResourceDecision::Retry {
                 min_tier,
+                min_offer_mb,
                 preferred_tier,
                 trusted_only,
             },
@@ -1001,6 +1003,7 @@ impl Scheduler {
             // The job has moved up while this node was running it.
             Decision::Stale => ResourceDecision::Retry {
                 min_tier,
+                min_offer_mb: 0,
                 preferred_tier,
                 trusted_only,
             },
