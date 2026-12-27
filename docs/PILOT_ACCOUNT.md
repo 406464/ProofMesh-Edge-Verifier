@@ -2,15 +2,22 @@
 
 正式验证需要 PM 账号和一枚带 `trusted_verifier` 的有效个人访问令牌。只体验草稿可用 `draft_verifier`。算力权限与出题、拆题、解题权限分开管理。
 
+**先核对站点。** 本版节点的 `server_url` 和中心的 `PM_VERIFY_HOST_URL` 都是 `https://proofmesh.goldbach.tech`。登录、角色管理和签发个人令牌都应在同一站点完成。其他部署的账号、授权结果和令牌不能据此推定通用。
+
 ## 成员与管理员各做什么
 
-1. 新成员用自己的 GitHub 账号登录 [PM 个人中心](https://proofmesh.atan2.cc/account)，把成员名告知管理员。
-2. 管理员打开 [GitHub 团队](https://proofmesh.atan2.cc/admin?tab=github)，找到这名成员。保留已有的非验证角色，将验证角色选为 `trusted_verifier`，点「保存角色」。无须授予 `admin`。
-3. 成员重新登录或刷新权限，打开 [个人访问令牌](https://proofmesh.atan2.cc/account/tokens)，单独签发一枚短期令牌，只选 `trusted_verifier`，备注写清机器名。明文只在签发时显示，直接在目标节点登记。
+1. 新成员用自己的 GitHub 账号登录 [PM 个人中心](https://proofmesh.goldbach.tech/account)，把成员名告知管理员。
+2. 管理员打开 [GitHub 团队](https://proofmesh.goldbach.tech/admin?tab=github)，找到这名成员。如果该成员已有 `admin` 或 `trusted_verifier`，可跳过改角色这一步。其余成员保留已有的非验证角色，将验证角色选为 `trusted_verifier`，点「保存角色」。无须授予 `admin`。
+3. 成员重新登录或刷新权限，打开 [个人访问令牌](https://proofmesh.goldbach.tech/account/tokens)，单独签发一枚短期令牌，只选 `trusted_verifier`，备注写清机器名。明文只在签发时显示，直接在目标节点登记。
 
-如果已经有一枚有效的草稿验证令牌，管理员也可以在 [成员令牌](https://proofmesh.atan2.cc/admin?tab=access) 核对成员名、备注和令牌提示，点「设为可信算力」。这个动作会调整对应的验证权限。纯解题令牌不能直接提升为算力令牌。已有服务可保留原凭据，等中心的身份缓存刷新后检查。
+如果已经有一枚有效的草稿验证令牌，管理员也可以在 [成员令牌](https://proofmesh.goldbach.tech/admin?tab=access) 核对成员名、备注和令牌提示，点「设为可信算力」。这个动作会调整对应的验证权限。纯解题令牌不能直接提升为算力令牌。已有服务可保留原凭据，等中心的身份缓存刷新后检查。
 
 同一账号再签一枚令牌可以给另一台机器用。判定两个独立成员时中心按成员 ID 去重。家庭节点无需加入 `PM_VERIFY_EDGE_CENTRAL_MEMBERS`，也无需 R2 密钥或回执密钥。
+
+## 授权失败时先分清两种情况
+
+- GitHub 网页警告 `redirect_uri` 与应用不匹配时，停止当前流程，从上面的个人中心重新发起。若仍提示相同错误，由应用维护者比对该站的 OAuth 应用及 `https://proofmesh.goldbach.tech/auth/github/callback`。无需更改成员角色。报障只提供入口域名和时间，不转发完整授权 URL、设备码或令牌。
+- 设备登录轮询先返回 `authorization_pending`，随后出现 `403 no requested role granted`，说明本次申请没有角色获准。核对发起设备登录的服务地址、GitHub 确认页账号和该站成员权限。确认后重新发起并使用新设备码。已有其他站点的身份不能代替本次核对。
 
 ## 新节点安装
 
@@ -42,6 +49,8 @@ SUMS
   python3 - "$root" "$cfg/config.json" <<'PY'
 import json, pathlib, sys
 config = json.loads(pathlib.Path("worker-config.example.json").read_text())
+if config.get("server_url") != "https://proofmesh.goldbach.tech":
+    raise SystemExit("试点服务地址不匹配，请先核对发布版本")
 config["toolchains"]["leanprover/lean4:v4.36.0"] = sys.argv[1]
 with open(sys.argv[2], "x", encoding="utf8") as output:
     json.dump(config, output, indent=2)

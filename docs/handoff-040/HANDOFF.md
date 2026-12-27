@@ -6,7 +6,7 @@
 
 | 路径 | 从哪里到哪里 | 谁来决定结果 |
 | --- | --- | --- |
-| 主站现网 | PM Host 4.3.1 经原有 `PM_VERIFY_URL` 投递 | 沿用原验证器和现行回执校验。未做 M7 切换 |
+| 主站现网 | 试点账号所在的 PM Host 4.5.1 经原有 `PM_VERIFY_URL` 投递 | 沿用原验证器和现行回执校验。未做 M7 切换 |
 | 试点控制面 | 受保护网络内的提交端向中心发 `POST /v1/enqueue-lean`，经 `/v1/status` 轮询 | 受信提交端验证请求绑定、结果和 HMAC。通用 `/v1/enqueue` 仍须兼容 |
 | 社区节点 | worker 使用个人授权，通过本站 HTTPS 代理走允许的 `/edge/v2/` 路径 | 中心校验成员、环境、版本、资源、租约和提交者排除条件 |
 | 依赖数据 | 常驻使用原公开签名包。隔离私有包由中心给出限定对象和时效的 GET | 节点在映射前核签、校验 Bao 分块并检查本地布局 |
@@ -52,11 +52,13 @@ python3 deploy/scripts/edge_health.py --stats stats.json --metrics metrics.prom 
 
 **先确定成员目标。** 解题者只需要相应的站内权限。只验草稿可用 `draft_verifier`。为正式作业提供计算需要独立的、获授权的 `trusted_verifier` 成员。管理员权限和中心节点身份都不随之授予。本次未改任何真实账号。
 
+节点与中心认证都指向 `proofmesh.goldbach.tech`。在同一站点开通和签发令牌。GitHub 提示 `redirect_uri` 不匹配时停止授权并核对站点。设备轮询返回 403 时查实际账号与角色，修正后用新设备码。详见[授权排障](../PILOT_ACCOUNT.md)。
+
 ### 管理员和成员各走一步
 
-1. 本人经 GitHub 登录 [PM 个人中心](https://proofmesh.atan2.cc/account)，将成员名和设备类型交给管理员。无需发令牌、配置或截图。
-2. 管理员在 [GitHub 团队](https://proofmesh.atan2.cc/admin?tab=github) 找到该成员。保留非验证角色，选 `trusted_verifier`，保存角色并记录授权范围。已有合格的有效草稿验证令牌时，可在 [成员令牌](https://proofmesh.atan2.cc/admin?tab=access) 核对成员和备注后选「设为可信算力」。复查角色和已有令牌的影响。纯解题令牌不走此捷径。
-3. 成员刷新权限，在 [个人访问令牌](https://proofmesh.atan2.cc/account/tokens) 新建仅含所需角色、带机器备注及短期限的专用令牌。只在本人节点的隐藏输入提示中粘贴一次。
+1. 本人经 GitHub 登录 [PM 个人中心](https://proofmesh.goldbach.tech/account)，将成员名和设备类型交给管理员。无需发令牌、配置或截图。
+2. 管理员在 [GitHub 团队](https://proofmesh.goldbach.tech/admin?tab=github) 找到该成员。已有 `admin` 或 `trusted_verifier` 可跳过改角色。否则保留非验证角色，选 `trusted_verifier`，保存角色并记录授权范围。已有合格的有效草稿验证令牌时，可在 [成员令牌](https://proofmesh.goldbach.tech/admin?tab=access) 核对成员和备注后选「设为可信算力」。复查角色和已有令牌的影响。纯解题令牌不走此捷径。
+3. 成员刷新权限，在 [个人访问令牌](https://proofmesh.goldbach.tech/account/tokens) 新建仅含所需角色、带机器备注及短期限的专用令牌。只在本人节点的隐藏输入提示中粘贴一次。
 
 ### 全新节点操作
 
