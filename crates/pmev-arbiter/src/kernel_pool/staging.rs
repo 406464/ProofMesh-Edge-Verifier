@@ -178,7 +178,9 @@ impl Staging {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let mut file = options.open(&path)?;
         // From here on the handle removes the file, also when writing fails.
@@ -217,7 +219,9 @@ impl StagedProof {
 
     /// Hashes the file as it is on disk now.
     pub(crate) fn is_unchanged(&self) -> bool {
-        hash_file(&self.path, MAX_KPROOF_BYTES).is_ok_and(|hash| hash == self.sha256)
+        open_regular(&self.path).is_ok_and(|file| {
+            hash_reader(file, MAX_KPROOF_BYTES).is_ok_and(|hash| hash == self.sha256)
+        })
     }
 }
 
@@ -229,7 +233,10 @@ impl Drop for StagedProof {
 
 /// Lower-case SHA-256 of at most `max` bytes; a longer file is an error.
 pub(crate) fn hash_file(path: &Path, max: u64) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    hash_reader(File::open(path)?, max)
+}
+
+fn hash_reader(mut file: File, max: u64) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
     let mut total = 0u64;

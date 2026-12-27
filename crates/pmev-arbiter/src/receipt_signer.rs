@@ -353,7 +353,9 @@ fn create_temp(path: &Path) -> Result<(PathBuf, File), SignerError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),

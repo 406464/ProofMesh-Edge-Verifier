@@ -7,9 +7,12 @@
 //! plus an optional independent secondary kernel (such as `sieve`) when configured
 //! (docs/DECISIONS.md D16 to D18, D46).
 
+mod verified_locks;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +35,8 @@ use crate::kernel_pool::{
 };
 use crate::official_replay::{ReplayAccepted, ReplayFailure, ReplayPool};
 use crate::receipt_signer::{receipt_worker_id, ReceiptSigner, SignerError};
-use crate::statement_lock::{Frozen, LockError};
+use crate::statement_lock::LockError;
+use verified_locks::{Candidate, VerifiedLocks};
 
 /// Samples are up to 256 MiB each and come from strangers.
 const MAX_SAVED_SAMPLES: usize = 32;
@@ -48,7 +52,7 @@ struct LockedInput {
     source_sha256: String,
     kernel: KProof,
     roots: Vec<String>,
-    foreign_inductives: Vec<String>,
+    foreign_inductives: Arc<[String]>,
 }
 
 /// Compiles frozen statements at the center. The result is trusted, so implementations read it
@@ -68,10 +72,11 @@ pub trait StatementCompiler: Send + Sync {
 trait StatementGate: Send + Sync {
     fn lock(
         &self,
-        environment_id: &str,
+        payload: &LeanPayload,
         frozen: &FrozenStatement,
         proof: &KProof,
-    ) -> Result<LockedInput, LockError>;
+        cache: &VerifiedLocks,
+    ) -> Result<Candidate, LockError>;
 }
 
 /// Blocks while the center compiles the frozen statements.
@@ -80,10 +85,11 @@ struct CompiledStatements(Arc<dyn StatementCompiler>);
 impl StatementGate for CompiledStatements {
     fn lock(
         &self,
-        environment_id: &str,
+        payload: &LeanPayload,
         frozen: &FrozenStatement,
         proof: &KProof,
-    ) -> Result<LockedInput, LockError> {
+        cache: &VerifiedLocks,
+    ) -> Result<Candidate, LockError> {
         // Anti-flood preflight (<0.5 ms) BEFORE invoking CenterCompiler (4–28 s of Lean):
         // reject malformed DAGs, axiom/unsafe/sorryAx injections, and wrong-theorem replays
         // (e.g., 466 B `1 = 1` flood payloads) with zero Lean compiler burn. Every check
@@ -91,17 +97,9 @@ impl StatementGate for CompiledStatements {
         preflight_check_proof(proof.bytes(), &frozen.targets)?;
         let central = self
             .0
-            .compile(environment_id, SUBMISSION_MODULE, frozen)
+            .compile(&payload.request.environment_id, SUBMISSION_MODULE, frozen)
             .map_err(LockError::Unconfirmed)?;
-        let locked = Frozen::from_kproof(central.bytes(), &frozen.targets)?.lock(proof.bytes())?;
-        let kernel = KProof::from_bytes(locked.kernel_bytes)
-            .map_err(|err| LockError::Unconfirmed(format!("the locked proof: {err}")))?;
-        Ok(LockedInput {
-            source_sha256: hex::encode(locked.source_sha256),
-            kernel,
-            roots: locked.roots,
-            foreign_inductives: locked.foreign_inductives,
-        })
+        cache.prepare(payload, frozen, proof, &central)
     }
 }
 
@@ -315,7 +313,8 @@ pub struct Disagreement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PassedEvidence {
     kernel_sha256: String,
-    foreign_inductives: Vec<String>,
+    // The review, signing retry and cached lock share the same audit data.
+    foreign_inductives: Arc<[String]>,
 }
 
 impl PassedEvidence {
@@ -370,6 +369,7 @@ enum Verdict {
 pub struct Review {
     request: Request,
     worker_id: String,
+    kproof_sha256: String,
     verdict: Verdict,
     confirmed: bool,
 }
@@ -403,6 +403,7 @@ impl Review {
         Self {
             request: job.payload.request.clone(),
             worker_id: job.worker_id.clone(),
+            kproof_sha256: job.kproof_sha256.clone(),
             verdict: Verdict::Refused(refusal),
             confirmed: false,
         }
@@ -415,6 +416,12 @@ impl Review {
     /// The edge worker whose proof was reviewed.
     pub fn worker_id(&self) -> &str {
         &self.worker_id
+    }
+
+    /// Digest submitted for this review. A pass also binds it to the reopened
+    /// bytes and the statement lock. Guard refusals can precede file access.
+    pub fn kproof_sha256(&self) -> &str {
+        &self.kproof_sha256
     }
 
     pub fn passed(&self) -> bool {
@@ -535,6 +542,7 @@ pub struct FinalReviewer {
     config: ReviewerConfig,
     gate: Box<dyn StatementGate>,
     kernels: Box<dyn Kernels>,
+    verified_locks: VerifiedLocks,
     staging: Arc<Staging>,
     alert: Alert,
     saving: Mutex<()>,
@@ -595,6 +603,7 @@ impl FinalReviewer {
         Self {
             config,
             gate,
+            verified_locks: VerifiedLocks::new(kernels.has_secondary()),
             kernels,
             staging,
             alert,
@@ -608,6 +617,7 @@ impl FinalReviewer {
             Ok(evidence) => Review {
                 request: job.payload.request.clone(),
                 worker_id: job.worker_id.clone(),
+                kproof_sha256: job.kproof_sha256.clone(),
                 verdict: Verdict::Passed(evidence),
                 confirmed: false,
             },
@@ -643,13 +653,14 @@ impl FinalReviewer {
             };
             Refusal::environment(basis, &err.to_string())
         })?;
-        let locked = self
+        let candidate = self
             .gate
-            .lock(&payload.request.environment_id, frozen, &proof)
+            .lock(payload, frozen, &proof, &self.verified_locks)
             .map_err(|err| match err {
                 LockError::Refused(why) => Refusal::environment(Basis::Statement, &why),
                 LockError::Unconfirmed(why) => infrastructure(&why),
             })?;
+        let locked = &candidate.input;
         if locked.source_sha256 != proof.sha256()
             || !covers(&locked.roots, &guarded.target_constants)
         {
@@ -662,7 +673,10 @@ impl FinalReviewer {
             .staging
             .stage(&locked.kernel)
             .map_err(|err| infrastructure(&format!("cannot stage the proof: {err}")))?;
-        self.ask_kernels(job, &guarded, &locked, &staged)
+        // Even a reused lock goes through fresh staging and every configured kernel.
+        let accepted = self.ask_kernels(job, &guarded, locked, &staged)?;
+        self.verified_locks.remember(candidate, &accepted);
+        Ok(accepted)
     }
 
     fn ask_kernels(
@@ -689,29 +703,28 @@ impl FinalReviewer {
                 KernelFailureKind::ProofRejected | KernelFailureKind::NotAllowed
             )
         };
-        let (sieve, official) =
-            if self.kernels.has_secondary()
-                && locked.kernel.bytes().len() <= PARALLEL_DUAL_KERNEL_MAX_BYTES
-            {
-                let (sieve, official) = std::thread::scope(|scope| {
-                    let official_task =
-                        scope.spawn(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
-                    let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
-                    let official = official_task.join().unwrap_or_else(|_| {
-                        Err(ReplayFailure::NotChecked(KernelFailure::new(
-                            KernelFailureKind::NotChecked,
-                            "official replay worker thread panicked",
-                        )))
-                    });
-                    (sieve, official)
+        let (sieve, official) = if self.kernels.has_secondary()
+            && locked.kernel.bytes().len() <= PARALLEL_DUAL_KERNEL_MAX_BYTES
+        {
+            let (sieve, official) = std::thread::scope(|scope| {
+                let official_task =
+                    scope.spawn(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
+                let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
+                let official = official_task.join().unwrap_or_else(|_| {
+                    Err(ReplayFailure::NotChecked(KernelFailure::new(
+                        KernelFailureKind::NotChecked,
+                        "official replay worker thread panicked",
+                    )))
                 });
-                (sieve, Some(official))
-            } else {
-                (
-                    self.kernels.check(staged, &locked.roots, &guarded.imports),
-                    None,
-                )
-            };
+                (sieve, official)
+            });
+            (sieve, Some(official))
+        } else {
+            (
+                self.kernels.check(staged, &locked.roots, &guarded.imports),
+                None,
+            )
+        };
         let Some(sieve) = sieve else {
             // Official-only mode (D46): no secondary kernel configured; guard, center statement
             // compilation, statement lock, and official Lean 4.36.0 replay decide.
@@ -793,8 +806,11 @@ impl FinalReviewer {
             .config
             .samples
             .join(format!("{}.kproof", proof.sha256()));
-        if fs::symlink_metadata(&path).is_ok() {
-            return Ok(path);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            return meta
+                .is_file()
+                .then_some(path)
+                .ok_or_else(|| "the sample is not a regular file".into());
         }
         let kept = fs::read_dir(&self.config.samples)
             .map_err(|err| err.to_string())?
@@ -810,17 +826,41 @@ impl FinalReviewer {
             "sieve": report.sieve,
             "official": report.official,
         });
-        fs::write(path.with_extension("json"), note.to_string()).map_err(|err| err.to_string())?;
-        // The final name only ever holds the complete file.
+        // Never follow or truncate an existing sample or its metadata. The
+        // final name only ever holds the complete file.
+        let note_path = path.with_extension("json");
         let partial = path.with_extension("partial");
-        fs::write(&partial, proof.bytes())
-            .and_then(|()| fs::rename(&partial, &path))
+        create_sample(&partial, proof.bytes()).map_err(|err| err.to_string())?;
+        create_sample(&note_path, note.to_string().as_bytes())
+            .and_then(|()| {
+                fs::rename(&partial, &path).inspect_err(|_| {
+                    let _ = fs::remove_file(&note_path);
+                })
+            })
             .map_err(|err| {
                 let _ = fs::remove_file(&partial);
                 err.to_string()
             })?;
         Ok(path)
     }
+}
+
+fn create_sample(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let result = file.write_all(contents);
+    drop(file);
+    result.inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
 }
 
 /// Runs reviews on its own threads, so that no server thread waits for a kernel (D5).

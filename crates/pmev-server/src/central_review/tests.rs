@@ -550,6 +550,65 @@ fn a_certificate_waits_for_the_kernels_and_then_passes() {
 }
 
 #[test]
+fn a_late_pass_never_writes_a_receipt_for_a_released_lease() {
+    let mut center = Center::new();
+    center.attach();
+    center.wait_ready();
+    center.enqueue("job");
+    assert!(center.deliver("a", "job", PROOF));
+    center.review.pass().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while lock(&center.review.inbox.results).is_empty() {
+        assert!(Instant::now() < deadline, "review did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut first = lock(&center.review.state).reviewing.remove("job").unwrap();
+    let late = lock(&center.review.inbox.results).pop().unwrap();
+    assert!(late.passed());
+    let record = |work: &Work, review: Review| {
+        center
+            .review
+            .record(&mut lock(&center.review.state), work, review)
+    };
+    // An equal request ID alone must not route evidence to a different job
+    // or certificate, even while the original lease is still current.
+    first.request.work_version += 1;
+    assert!(matches!(
+        record(&first, late.clone()),
+        Err(StoreError::StaleLease(_))
+    ));
+    first.request.work_version -= 1;
+    first.kproof_sha256 = digest(STATEMENTS);
+    assert!(matches!(
+        record(&first, late.clone()),
+        Err(StoreError::StaleLease(_))
+    ));
+    first.kproof_sha256 = digest(PROOF);
+    let reference = first.lease.lease_ref();
+    center
+        .store
+        .reject_evidence(&reference, "worker-a", "already replaced", now_ms())
+        .unwrap();
+    // A pending result can be delayed before its first recording or retried
+    // after a different member already finished this request.
+    assert!(matches!(
+        record(&first, late.clone()),
+        Err(StoreError::StaleLease(_))
+    ));
+    assert!(!center.dir.path().join("lanes/L1/signed_receipts").exists());
+    assert!(center.deliver("b", "job", PROOF));
+    center.until("the current lease passes", |c| c.state("job") == COMPLETED);
+    let current = center.receipt("job");
+    assert_eq!(current.worker_id, "worker-b");
+    assert_ne!(current.lease_id, first.lease.lease_id);
+    let signer = &center.review.lanes["L1"].signer;
+    let signed = signer.load(&current).unwrap().unwrap();
+    assert_eq!(record(&first, late), Err(StoreError::AlreadySettled));
+    assert_eq!(signer.load(&current).unwrap(), Some(signed));
+    assert_eq!((center.sieve.checks(), center.official.checks()), (2, 2));
+}
+
+#[test]
 fn a_rejection_needs_proofs_of_two_members() {
     let mut center = Center::new();
     center.sieve.refuse();
