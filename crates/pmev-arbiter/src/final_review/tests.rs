@@ -640,12 +640,7 @@ fn preflight_rejects_wrong_theorem_before_invoking_statement_compiler() {
     }
 
     impl StatementCompiler for CountingCompiler {
-        fn compile(
-            &self,
-            _: &str,
-            _: &str,
-            _: &FrozenStatement,
-        ) -> Result<KProof, String> {
+        fn compile(&self, _: &str, _: &str, _: &FrozenStatement) -> Result<KProof, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(KProof::from_bytes(STATEMENTS.to_vec()).unwrap())
         }
@@ -1061,8 +1056,14 @@ fn parallel_dual_kernel_overlaps_and_never_swallows_disagreements_either_directi
     // 2. Both disagreement directions MUST wait for both kernels, record Basis::Disagreement,
     //    fire the alert callback, and save the sample (zero short-circuiting!).
     for (sieve, replay) in [
-        (sieve_accepts(), official_refuses(KernelFailureKind::ProofRejected)),
-        (sieve_fails(KernelFailureKind::ProofRejected), official_accepts()),
+        (
+            sieve_accepts(),
+            official_refuses(KernelFailureKind::ProofRejected),
+        ),
+        (
+            sieve_fails(KernelFailureKind::ProofRejected),
+            official_accepts(),
+        ),
     ] {
         let c = Center::new();
         let rev = c.scripted(Gate::Open, sieve, replay);

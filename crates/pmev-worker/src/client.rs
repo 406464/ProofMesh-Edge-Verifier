@@ -581,7 +581,9 @@ impl EdgeClient {
             thread::Builder::new()
                 .name("upload-overflow".into())
                 .spawn(op)
-                .map_err(|error| CallError::transient(format!("upload thread: {}", error.kind())))?;
+                .map_err(|error| {
+                    CallError::transient(format!("upload thread: {}", error.kind()))
+                })?;
         }
         loop {
             match answered.recv_timeout(ABORT_POLL) {
@@ -718,12 +720,10 @@ impl EdgeClient {
         let bytes = if is_zstd {
             match read {
                 Ok(_) if raw.is_empty() => Ok(Vec::new()),
-                Ok(_) if raw.len() as u64 > wire_limit => {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "compressed reply too large",
-                    ))
-                }
+                Ok(_) if raw.len() as u64 > wire_limit => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "compressed reply too large",
+                )),
                 Ok(_) => match zstd::stream::read::Decoder::new(&raw[..]) {
                     Ok(mut dec) => {
                         if let Err(err) = dec.window_log_max(24) {
@@ -743,8 +743,9 @@ impl EdgeClient {
             read.map(|_| raw)
         };
         if matches!(status, 200 | 204) {
-            let bytes = bytes
-                .map_err(|error| CallError::transient(format!("reading reply: {}", error.kind())))?;
+            let bytes = bytes.map_err(|error| {
+                CallError::transient(format!("reading reply: {}", error.kind()))
+            })?;
             if bytes.len() as u64 > limit {
                 return Err(CallError::Protocol("reply is too large".into()));
             }

@@ -147,8 +147,8 @@ pub async fn start(
     let store = Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
     let metrics = Arc::new(Metrics::default());
     let wake = Arc::new(Notify::new());
-    let settle = (config.edge.is_some() && config.callback.is_some())
-        .then(|| Arc::new(Notify::new()));
+    let settle =
+        (config.edge.is_some() && config.callback.is_some()).then(|| Arc::new(Notify::new()));
     let status_waiters = StatusWaiters::new();
     let gates = StoreGates::default();
     let background = BlockingGate::new(2, Duration::from_secs(5));

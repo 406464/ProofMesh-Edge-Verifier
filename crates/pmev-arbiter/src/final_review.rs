@@ -689,29 +689,28 @@ impl FinalReviewer {
                 KernelFailureKind::ProofRejected | KernelFailureKind::NotAllowed
             )
         };
-        let (sieve, official) =
-            if self.kernels.has_secondary()
-                && locked.kernel.bytes().len() <= PARALLEL_DUAL_KERNEL_MAX_BYTES
-            {
-                let (sieve, official) = std::thread::scope(|scope| {
-                    let official_task =
-                        scope.spawn(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
-                    let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
-                    let official = official_task.join().unwrap_or_else(|_| {
-                        Err(ReplayFailure::NotChecked(KernelFailure::new(
-                            KernelFailureKind::NotChecked,
-                            "official replay worker thread panicked",
-                        )))
-                    });
-                    (sieve, official)
+        let (sieve, official) = if self.kernels.has_secondary()
+            && locked.kernel.bytes().len() <= PARALLEL_DUAL_KERNEL_MAX_BYTES
+        {
+            let (sieve, official) = std::thread::scope(|scope| {
+                let official_task =
+                    scope.spawn(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
+                let sieve = self.kernels.check(staged, &locked.roots, &guarded.imports);
+                let official = official_task.join().unwrap_or_else(|_| {
+                    Err(ReplayFailure::NotChecked(KernelFailure::new(
+                        KernelFailureKind::NotChecked,
+                        "official replay worker thread panicked",
+                    )))
                 });
-                (sieve, Some(official))
-            } else {
-                (
-                    self.kernels.check(staged, &locked.roots, &guarded.imports),
-                    None,
-                )
-            };
+                (sieve, official)
+            });
+            (sieve, Some(official))
+        } else {
+            (
+                self.kernels.check(staged, &locked.roots, &guarded.imports),
+                None,
+            )
+        };
         let Some(sieve) = sieve else {
             // Official-only mode (D46): no secondary kernel configured; guard, center statement
             // compilation, statement lock, and official Lean 4.36.0 replay decide.

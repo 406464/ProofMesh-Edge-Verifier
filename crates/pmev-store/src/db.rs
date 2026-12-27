@@ -670,35 +670,33 @@ impl Checkpointer {
         let worker_signal = Arc::clone(&signal);
         let thread = std::thread::Builder::new()
             .name("pmev-store-ckpt".into())
-            .spawn(move || {
-                loop {
-                    {
-                        let mut shut = worker_signal
-                            .shutdown
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        while !*shut && !worker_signal.dirty.load(Ordering::Acquire) {
-                            shut = worker_signal
-                                .wake
-                                .wait(shut)
-                                .unwrap_or_else(PoisonError::into_inner);
-                        }
-                        if *shut {
-                            break;
-                        }
-                        let (shut, _) = worker_signal
+            .spawn(move || loop {
+                {
+                    let mut shut = worker_signal
+                        .shutdown
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    while !*shut && !worker_signal.dirty.load(Ordering::Acquire) {
+                        shut = worker_signal
                             .wake
-                            .wait_timeout_while(shut, CHECKPOINT_MIN_INTERVAL, |s| !*s)
+                            .wait(shut)
                             .unwrap_or_else(PoisonError::into_inner);
-                        if *shut {
-                            break;
-                        }
-                        worker_signal.dirty.store(false, Ordering::Release);
                     }
-                    let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-                    if wal_len >= CHECKPOINT_TRIGGER_BYTES {
-                        let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+                    if *shut {
+                        break;
                     }
+                    let (shut, _) = worker_signal
+                        .wake
+                        .wait_timeout_while(shut, CHECKPOINT_MIN_INTERVAL, |s| !*s)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if *shut {
+                        break;
+                    }
+                    worker_signal.dirty.store(false, Ordering::Release);
+                }
+                let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+                if wal_len >= CHECKPOINT_TRIGGER_BYTES {
+                    let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
                 }
             })?;
         Ok(Self {

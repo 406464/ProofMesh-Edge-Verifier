@@ -331,7 +331,10 @@ pub fn extract_d_options(args: &[OsString]) -> Vec<String> {
 /// 遇非法 `--trust` 值或缺失参数时按 fail-closed 返回 `Err`，由调用方安全回退冷编（绝不静默忽略）。
 pub fn extract_setup_and_trust(args: &[OsString]) -> io::Result<(Option<Hash>, Option<u32>)> {
     let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
-    let parse_trust = |raw: &str| raw.parse::<u32>().map_err(|_| invalid("invalid --trust value"));
+    let parse_trust = |raw: &str| {
+        raw.parse::<u32>()
+            .map_err(|_| invalid("invalid --trust value"))
+    };
     let mut setup_hash = None;
     let mut trust_flag = None;
     let mut i = 0;
@@ -754,7 +757,9 @@ impl PchCache {
                 let victim = state
                     .entries
                     .iter()
-                    .min_by_key(|(_, entry)| (Arc::strong_count(&entry.handle) > 1, entry.last_used))
+                    .min_by_key(|(_, entry)| {
+                        (Arc::strong_count(&entry.handle) > 1, entry.last_used)
+                    })
                     .map(|(k, _)| *k);
                 match victim {
                     Some(vk) => {
@@ -1187,7 +1192,8 @@ mod tests {
 
         // 正常用户证明报错（Exited(1) + JSON error）绝不毒化健康快照。
         report.termination = Termination::Exited(1);
-        report.stdout.bytes = br#"{"severity":"error","data":"type mismatch","pos":{"line":2,"column":0}}"#.to_vec();
+        report.stdout.bytes =
+            br#"{"severity":"error","data":"type mismatch","pos":{"line":2,"column":0}}"#.to_vec();
         assert!(!should_poison_pch_and_retry(&report, GIB));
 
         // 回归护栏：Lean 高频正常证明报错（`failed to synthesize ...` / `failed to rewrite` /

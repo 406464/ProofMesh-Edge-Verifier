@@ -10,9 +10,9 @@
 
 use crate::config::LaneConfig;
 use crate::edge_api::settle::{is_dag, lane_keys, LaneKeys};
-use crate::internal_api::StatusWaiters;
 use crate::edge_api::{certificate_dir, Center, FinalReview};
 use crate::http_util::{stopped, ApiError, BlockingGate};
+use crate::internal_api::StatusWaiters;
 use crate::metrics::Metrics;
 use crate::now_ms;
 use pmev_arbiter::final_review::{
@@ -350,7 +350,8 @@ impl CentralReview {
                     continue;
                 }
                 let member_id = self.resolve_member(&mut member_cache, &item)?;
-                let suspect = self.is_suspect_member(&mut suspect_cache, &member_id, review_now_ms)?;
+                let suspect =
+                    self.is_suspect_member(&mut suspect_cache, &member_id, review_now_ms)?;
                 let queues = eligible
                     .entry(id.clone())
                     .or_default()

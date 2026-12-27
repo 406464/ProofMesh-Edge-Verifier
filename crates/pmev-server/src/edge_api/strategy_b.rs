@@ -1046,8 +1046,7 @@ mod tests {
     use pmev_contract::cache_digest::BaselineFilter;
     use pmev_contract::edge_v2::{
         BaselineDigest, CacheReport, ClaimAssignment, EdgeMessage, HeartbeatRequest, NatType,
-        NodeProfile,
-        P2pStatus, EDGE_PROTOCOL_VERSION,
+        NodeProfile, P2pStatus, EDGE_PROTOCOL_VERSION,
     };
     use pmev_contract::pm_v1::{LeanPayload, Request, SCHEMA_VERSION};
     use pmev_contract::tier::MemoryTier;

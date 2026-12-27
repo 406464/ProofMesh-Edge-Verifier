@@ -1198,7 +1198,12 @@ fn enqueue_rejected_settles_without_entering_worker_queue() {
         T0 + 2,
     )
     .unwrap();
-    let view = f.store.job_status(LANE, "bad-formal").unwrap().unwrap().view;
+    let view = f
+        .store
+        .job_status(LANE, "bad-formal")
+        .unwrap()
+        .unwrap()
+        .view;
     view.validate().unwrap();
     assert_eq!((view.state, view.attempts), (JobState::Completed, 1));
 
@@ -1340,12 +1345,8 @@ fn verified_accepted_certificates_enforces_exact_threshold_window_and_exclusions
         let id = format!("draft-{i}");
         f.store.enqueue(job(&id, DRAFT), T0 + i).unwrap();
         let l = f.run("a", T0 + i);
-        f.submit(
-            &l,
-            WorkerReport::DraftPassed { detail: None },
-            T0 + i + 100,
-        )
-        .unwrap();
+        f.submit(&l, WorkerReport::DraftPassed { detail: None }, T0 + i + 100)
+            .unwrap();
     }
     f.enqueue("pending-only");
     let lp = f.run("a", T0 + 500);
@@ -1419,8 +1420,18 @@ fn cross_job_unstarted_expiries_trigger_hoarded_without_punishing_single_blip() 
         };
         f.store.claim(named, now).unwrap().expect("named job").lease
     }
-    fn run_named(f: &Fixture, worker: &str, request_id: &str, is_trusted: bool, now: u64) -> JobLease {
-        let base = if is_trusted { trusted(worker) } else { filter(worker) };
+    fn run_named(
+        f: &Fixture,
+        worker: &str,
+        request_id: &str,
+        is_trusted: bool,
+        now: u64,
+    ) -> JobLease {
+        let base = if is_trusted {
+            trusted(worker)
+        } else {
+            filter(worker)
+        };
         let named = ClaimFilter {
             request_id: Some(request_id.into()),
             ..base
