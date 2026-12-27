@@ -36,8 +36,13 @@ impl PrivateR2 {
         if ids.is_empty() && !uploads {
             return err("select PM_VERIFY_R2_PACK_IDS and/or PM_VERIFY_R2_UPLOADS_ENABLED");
         }
-        if uploads && signer.ttl_secs() < 4 {
-            return err("PM_VERIFY_R2_TTL_SECS must allow the worker's two-second expiry margin (minimum 4)");
+        if uploads {
+            signer.validate_staging_key()?;
+            if signer.ttl_secs() < 4 {
+                return err(
+                    "PM_VERIFY_R2_TTL_SECS must allow the worker's two-second expiry margin (minimum 4)",
+                );
+            }
         }
         let count = ids.len();
         let pack_ids = ids.into_iter().collect::<BTreeSet<_>>();

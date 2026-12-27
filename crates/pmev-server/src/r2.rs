@@ -19,6 +19,11 @@ const MAX_KEY_BYTES: usize = 1024;
 const MAX_TTL_SECS: u64 = 3600;
 const MAX_CREDENTIAL_BYTES: usize = 256;
 
+/// One opaque staging object per lease, including retries.
+pub(crate) fn staging_object(tag: &str) -> String {
+    format!("staging/{tag}.bin")
+}
+
 /// Lowercase hex digest of the uploaded bytes. Signed metadata binds the
 /// declaration. The center must still hash and count the actual bytes on GET.
 pub use pmev_contract::edge_v2::KPROOF_UPLOAD_SHA256_HEADER as CERT_SHA256_HEADER;
@@ -149,6 +154,14 @@ impl R2Signer {
 
     pub fn ttl_secs(&self) -> u64 {
         self.ttl.as_secs()
+    }
+
+    /// Check the full key before dispatch, including the 64 hex digits of the tag.
+    pub(crate) fn validate_staging_key(&self) -> Result<(), ConfigError> {
+        if object_key(&self.cert_prefix, &staging_object(&"0".repeat(64))).is_err() {
+            return err("PM_VERIFY_R2_CERT_PREFIX leaves no room for the staging object");
+        }
+        Ok(())
     }
 
     /// The only HTTP origins accepted by the constructor are literal loopback

@@ -228,6 +228,13 @@ impl EdgeConfig {
     /// `None` when `PM_VERIFY_EDGE_BIND` is unset: there is no edge listener then.
     pub(crate) fn load(env: &Env<'_>) -> Result<Option<Self>, ConfigError> {
         let Some(bind) = env.address("PM_VERIFY_EDGE_BIND")? else {
+            if env.flag("PM_VERIFY_R2_UPLOADS_ENABLED")?
+                || !env.list("PM_VERIFY_R2_PACK_IDS")?.is_empty()
+            {
+                return Err(ConfigError::new(
+                    "private R2 delivery requires PM_VERIFY_EDGE_BIND",
+                ));
+            }
             return Ok(None);
         };
         let file = env.required("PM_VERIFY_EDGE_ENVIRONMENTS")?;

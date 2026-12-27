@@ -59,7 +59,7 @@ impl Uploads {
         let tag = self
             .tickets
             .upload_tag(b"pmev-r2-stage-v1\n", 0, identity.as_bytes());
-        format!("staging/{tag}.bin")
+        crate::r2::staging_object(&tag)
     }
 
     /// 64-bit expiry and 192-bit authentication tag. The complete canonical
