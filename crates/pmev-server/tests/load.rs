@@ -102,7 +102,9 @@ async fn status_latency_under_load() {
     }
 
     // Requests start on schedule whether or not earlier ones were answered, so a
-    // stall shows up as latency and not as a lower rate.
+    // stall shows up as latency and not as a lower rate. Keep the full latency
+    // from the scheduled tick as the primary measurement. Also report the
+    // dispatch delay and client round trip separately to diagnose outliers.
     let run = |qps: u64, status: bool| {
         let host = host.clone();
         async move {
@@ -113,43 +115,78 @@ async fn status_latency_under_load() {
                 let due = ticks.tick().await;
                 let host = host.clone();
                 calls.push(tokio::spawn(async move {
+                    let dispatch = due.elapsed();
                     let code = if status {
                         host.status(&format!("req-{}", n as usize % JOBS)).await.0
                     } else {
                         host.enqueue(&payload(&format!("new-{n}"))).await.0
                     };
                     assert_eq!(code, 200);
-                    due.elapsed()
+                    let total = due.elapsed();
+                    (total, dispatch, total.saturating_sub(dispatch))
                 }));
             }
-            let mut times = Vec::new();
+            let mut times = Vec::with_capacity(calls.len());
+            let mut delays = Vec::with_capacity(calls.len());
+            let mut round_trips = Vec::with_capacity(calls.len());
             for call in calls {
-                times.push(call.await.unwrap());
+                let (total, delay, round_trip) = call.await.unwrap();
+                times.push(total);
+                delays.push(delay);
+                round_trips.push(round_trip);
             }
-            times.sort();
-            times
+            (times, delays, round_trips)
         }
     };
     let watch = async {
         let mut least = (usize::MAX, usize::MAX);
+        let mut scans = Vec::new();
         for _ in 0..SECONDS * 10 {
             least.0 = least.0.min(waiting.load(Ordering::Relaxed));
-            least.1 = least.1.min(sockets(pid));
+            // join! drives both load generators on this task. Thousands of
+            // synchronous read_link calls here would stall both clocks.
+            let (count, elapsed) = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                (sockets(pid), started.elapsed())
+            })
+            .await
+            .unwrap();
+            scans.push(elapsed);
+            least.1 = least.1.min(count);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        least
+        (least, scans)
     };
     let started = Instant::now();
-    let (status, enqueue, least) =
+    let (status, enqueue, (least, mut scans)) =
         tokio::join!(run(STATUS_QPS, true), run(ENQUEUE_QPS, false), watch);
     let elapsed = started.elapsed();
-    for (name, times) in [("status", status), ("enqueue", enqueue)] {
+    scans.sort_unstable();
+    println!(
+        "socket scans: {} samples, p50 {:?} p99 {:?}",
+        scans.len(),
+        percentile(&scans, 50),
+        percentile(&scans, 99)
+    );
+    for (name, (mut times, mut delays, mut round_trips)) in
+        [("status", status), ("enqueue", enqueue)]
+    {
+        times.sort_unstable();
+        delays.sort_unstable();
+        round_trips.sort_unstable();
         println!(
             "{name}: {} requests in {elapsed:.1?}, p50 {:?} p99 {:?} max {:?}",
             times.len(),
             percentile(&times, 50),
             percentile(&times, 99),
             times[times.len() - 1]
+        );
+        println!(
+            "{name} timing: dispatch p50 {:?} p99 {:?}, client round trip p50 {:?} p99 {:?}",
+            percentile(&delays, 50),
+            percentile(&delays, 99),
+            percentile(&round_trips, 50),
+            percentile(&round_trips, 99)
         );
     }
     println!(
