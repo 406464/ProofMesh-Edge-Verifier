@@ -30,6 +30,66 @@ fn pack(id: &str) -> PackRef {
     }
 }
 
+#[test]
+fn private_upload_requires_bound_direct_proof_and_redacts_grants() {
+    let mut ticket = KproofUploadTicketRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: edge_worker_id("worker"),
+        lease: lease(),
+        kproof: KproofReport {
+            kproof_sha256: HEX64.into(),
+            kproof_size_bytes: MAX_DIRECT_KPROOF_BYTES,
+            encoded_size_bytes: MAX_DIRECT_KPROOF_BYTES,
+            encoding: BlobEncoding::Identity,
+        },
+        encoded_sha256: HEX64.into(),
+    };
+    assert_eq!(
+        KproofUploadTicketRequest::decode(&ticket.encode().unwrap()).unwrap(),
+        ticket
+    );
+    let mut complete = KproofUploadCompleteRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        submit: SubmitResultRequest {
+            protocol_version: EDGE_PROTOCOL_VERSION,
+            worker_id: ticket.worker_id.clone(),
+            lease: lease(),
+            elapsed_ms: 5,
+            result: EdgeResult::KproofUploaded(ticket.kproof.clone()),
+        },
+        upload_id: "c".repeat(64),
+        encoded_sha256: HEX64.into(),
+    };
+    assert_eq!(
+        KproofUploadCompleteRequest::decode(&complete.encode().unwrap()).unwrap(),
+        complete
+    );
+    complete.submit.protocol_version += 1;
+    assert!(complete.encode().is_err());
+    complete.submit.protocol_version = EDGE_PROTOCOL_VERSION;
+    complete.submit.result = EdgeResult::DraftPassed(DraftPassedReport { diagnostics: None });
+    assert!(complete.encode().is_err());
+    ticket.encoded_sha256 = "a".repeat(64);
+    assert!(ticket.encode().is_err());
+    ticket.kproof.encoding = BlobEncoding::Zstd;
+    assert!(ticket.encode().is_ok());
+    ticket.kproof.encoded_size_bytes += 1;
+    assert!(ticket.encode().is_err());
+    let mut response = KproofUploadTicketResponse {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        upload_id: HEX64.into(),
+        put_url: "https://storage.example/key?X-Amz-Signature=private-token".into(),
+        expires_at_ms: 42,
+    };
+    let mut grant = pack("a");
+    grant.dictionary_url = Some(response.put_url.clone());
+    grant.r2_url = response.put_url.clone();
+    assert!(response.encode().is_ok());
+    assert!(!format!("{grant:?} {response:?}").contains("private-token"));
+    response.put_url = "http://storage.example/unsafe".into();
+    assert!(response.encode().is_err());
+}
+
 fn assignment() -> ClaimAssignment {
     ClaimAssignment {
         protocol_version: 2,
