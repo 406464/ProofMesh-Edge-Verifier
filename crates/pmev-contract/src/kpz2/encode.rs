@@ -32,6 +32,27 @@ fn byte(input: &mut impl BufRead) -> io::Result<u8> {
 #[inline]
 fn var(input: &mut impl BufRead) -> io::Result<u64> {
     let data = input.fill_buf()?;
+    // Most expression IDs fit in the first three LEB128 groups. One bounds
+    // check covers all three. Leave longer values untouched for the full
+    // decoder, including its tenth-byte overflow check.
+    if data.len() >= 3 {
+        let a = u64::from(data[0]);
+        if a < 128 {
+            input.consume(1);
+            return Ok(a);
+        }
+        let b = u64::from(data[1]);
+        let lo = a & 127;
+        if b < 128 {
+            input.consume(2);
+            return Ok(lo | b << 7);
+        }
+        let c = u64::from(data[2]);
+        if c < 128 {
+            input.consume(3);
+            return Ok(lo | (b & 127) << 7 | c << 14);
+        }
+    }
     if data.len() >= 10 {
         let mut used = 0;
         let value = read_var_u64(data, &mut used)?;
@@ -39,6 +60,38 @@ fn var(input: &mut impl BufRead) -> io::Result<u64> {
         return Ok(value);
     }
     copy_var(input, None)
+}
+
+#[cfg(test)]
+#[test]
+fn varints_stop_at_the_first_final_byte_across_refills() {
+    use std::io::BufReader;
+    let mut encoded = Vec::new();
+    let mut expected = vec![0, 1, u64::MAX];
+    for bits in (7..=63).step_by(7) {
+        expected.extend([(1u64 << bits) - 1, 1u64 << bits]);
+    }
+    for &value in &expected {
+        put_var_u64(&mut encoded, value);
+    }
+    encoded.extend_from_slice(&[0x80, 0, 0x81, 0x80, 0, 42]);
+    expected.extend([0, 1, 42]);
+    for cap in [1, 2, 3, 4, 9, 10, 11, 128] {
+        let mut input = BufReader::with_capacity(cap, encoded.as_slice());
+        for &value in &expected {
+            assert_eq!(var(&mut input).unwrap(), value);
+        }
+        assert!(var(&mut input).is_err());
+        for last in [2, 127, 128, 255] {
+            let mut overflow = [0x80; 10];
+            overflow[9] = last;
+            let mut input = BufReader::with_capacity(cap, overflow.as_slice());
+            assert_eq!(
+                var(&mut input).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 }
 
 /// Preserve the original bytes for the levels section, including any

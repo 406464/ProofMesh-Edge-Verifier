@@ -683,8 +683,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let parts = u32::from(remaining).min(room / HOME_LEAF_ESTIMATE_MB);
         let tier_cap = self.profile.memory_tier.sandbox_ram_mb();
         let full_cap = room.min(tier_cap);
-        // Only T1 distinguishes a partial lease from a whole-tier OOM. Do not
-        // split larger tiers into small offers that could exhaust their tier.
+        // Keep automatic slot splitting on home nodes. Larger tiers keep their
+        // full offer for heavy work, even when more than one slot is configured.
         let can_split = self.profile.memory_tier == MemoryTier::T1_16G
             && self.settings.slots > 1
             && budget >= 2 * HOME_LEAF_ESTIMATE_MB;
