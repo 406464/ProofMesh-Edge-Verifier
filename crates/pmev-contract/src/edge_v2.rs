@@ -59,6 +59,10 @@ pub const PATH_KPROOF_UPLOAD_COMPLETE: &str = "/edge/v2/kproof-upload-complete";
 pub const HEADER_KPROOF_UPLOAD: &str = "x-pmev-kproof-upload";
 pub const KPROOF_UPLOAD_R2_PUT_V1: &str = "r2-put-v1";
 pub const KPROOF_UPLOAD_SHA256_HEADER: &str = "x-amz-meta-sha256";
+/// Claim transport capability, independent of upload support. Old workers do
+/// not know how to keep private pack URLs and cached roots out of P2P.
+pub const HEADER_PRIVATE_PACKS: &str = "x-pmev-private-packs";
+pub const PRIVATE_PACKS_R2_GET_V1: &str = "r2-get-v1";
 
 /// Zero-breakage HTTP response header advertising accepted `.kproof` blob encodings
 /// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).

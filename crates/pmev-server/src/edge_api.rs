@@ -63,10 +63,10 @@ use pmev_contract::edge_v2::{
     KproofChunkResponse, LeaseRef, OomReport, PackRef, RenewRequest, RenewResponse, StartRequest,
     StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState,
     ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_KPROOF_ENCODING,
-    HEADER_KPROOF_UPLOAD, HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1,
+    HEADER_KPROOF_UPLOAD, HEADER_PRIVATE_PACKS, HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1,
     LEGACY_MAX_PREWARM_PACKS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
     PATH_KPROOF_CHUNK, PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET, PATH_RENEW,
-    PATH_START, PATH_SUBMIT_RESULT, RENEW_INTERVAL_SECS,
+    PATH_START, PATH_SUBMIT_RESULT, PRIVATE_PACKS_R2_GET_V1, RENEW_INTERVAL_SECS,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES, MAX_KPROOF_BYTES};
 use pmev_contract::pm_v1::{
@@ -704,6 +704,7 @@ struct EdgeLane {
     capability: String,
     environment: String,
     drafts: bool,
+    private_packs: bool,
 }
 
 struct Edge {
@@ -824,6 +825,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         .map(|s| Arc::new(s.with_status_waiters(hooks.status_waiters.clone())))
         .map_err(EdgeSetupError::Signer)?;
     let mut served: Vec<EdgeLane> = Vec::new();
+    let private_pack = |pack: &PackRef| {
+        pmev_cas::r2_fetcher::is_presigned_pack(pack)
+            || config.r2.as_ref().is_some_and(|r2| r2.is_private(pack))
+    };
     for lane in lanes {
         if lane.lane.is_build() || !config.environments.contains_key(&lane.environment) {
             // The guard has no rules for module builds, and an unknown environment has
@@ -831,11 +836,20 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             tracing::warn!(lane = %lane.id, "jobs of this lane are not offered to edge nodes");
             continue;
         }
+        // Strategy B can add extension packs after scheduling. Filter the
+        // environment before reserving any lease, including draft/canary work.
+        let environment = &config.environments[&lane.environment];
+        let private_packs = environment
+            .base_packs
+            .iter()
+            .chain(&environment.extension_packs)
+            .any(private_pack);
         served.push(EdgeLane {
             id: lane.id.clone(),
             capability: lane.capability.clone(),
             environment: lane.environment.clone(),
             drafts: lane.lane.is_l1_family(),
+            private_packs,
         });
     }
     // The Host waits for glue jobs, so they go first.
@@ -860,9 +874,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         // Presence on the network is not permission to fetch a private pack.
         // Older environment files may already carry a signed artifact URL,
         // even when this server is not set up to issue its own grants.
-        if pmev_cas::r2_fetcher::is_presigned_pack(pack)
-            || config.r2.as_ref().is_some_and(|r2| r2.is_private(pack))
-        {
+        if private_pack(pack) {
             continue;
         }
         if prewarm.len() < MAX_PREWARM_PACKS && !prewarm.iter().any(|p| p.pack_id == pack.pack_id) {
@@ -1463,10 +1475,12 @@ impl Edge {
         request: &ClaimRequest,
         formal: bool,
         memory_cap_mb: u32,
+        private_packs: bool,
     ) -> Vec<ClaimFilter> {
         let wanted = |name: &str| request.capabilities.contains(name);
         self.lanes
             .iter()
+            .filter(|lane| private_packs || !lane.private_packs)
             .filter(|lane| {
                 let environment = self.config.environments.get(&lane.environment);
                 environment.is_some_and(|e| request.toolchains.contains(&e.toolchain))
@@ -1834,10 +1848,17 @@ async fn claim(
         return Err(EdgeError::busy(5));
     }
     let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
+    // Capability negotiation only. Authentication and lane permissions still
+    // apply even for workers that explicitly opt in.
+    let private_packs = headers
+        .get_all(HEADER_PRIVATE_PACKS)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .eq([PRIVATE_PACKS_R2_GET_V1.as_bytes()]);
     let demand = Arc::new(Demand {
         trusted: central,
         worker_id: caller.identity.worker_id.clone(),
-        filters: edge.filters(&caller, &request, formal, memory_cap_mb),
+        filters: edge.filters(&caller, &request, formal, memory_cap_mb, private_packs),
         memory_cap_mb,
         active_leases: active,
         slots,

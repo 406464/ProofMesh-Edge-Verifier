@@ -265,8 +265,11 @@ async fn post_private(
     path: &str,
     request: &impl EdgeMessage,
 ) -> reqwest::Response {
-    let reply = node
-        .post(path)
+    let mut post = node.post(path);
+    if path == PATH_CLAIM {
+        post = post.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1);
+    }
+    let reply = post
         .header("content-type", "application/json")
         .body(request.encode().unwrap())
         .send()
@@ -365,7 +368,7 @@ async fn complete(node: &Node<'_>, request: &KproofUploadCompleteRequest) -> Ans
 }
 
 #[tokio::test]
-async fn private_packs_are_signed_only_in_claims_and_old_clients_can_submit() {
+async fn private_packs_require_capable_claims_and_still_accept_multipart() {
     let bucket = Bucket::serve().await;
     let (rig, bell) = bucket.rig(900, true).await;
     let node = rig.stranger(1, "trusted_verifier");
@@ -386,6 +389,26 @@ async fn private_packs_are_signed_only_in_claims_and_old_clients_can_submit() {
     })
     .await;
     rig.enqueue("formal");
+    // A pre-0.4 client gets no private URL, even with a trusted identity.
+    // The same work remains available without a start, decline or lease expiry.
+    let (status, body) = node.claim_for(1, "lean4:l1").await;
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+    let claim_body = claim_request(&node.worker_id, 1, "lean4:l1")
+        .encode()
+        .unwrap();
+    let ambiguous = node
+        .post(PATH_CLAIM)
+        .header("content-type", "application/json")
+        .header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1)
+        .header(HEADER_PRIVATE_PACKS, "unknown")
+        .body(claim_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous.status(), StatusCode::NO_CONTENT);
+    assert_eq!(rig.state("formal"), InternalJobState::Queued);
+    assert!(rig.rendered().contains("pmev_r2_pack_grants_total 0\n"));
     let assignment = claim(&node, "lean4:l1", true).await;
     let pack = &assignment.dependency_plan.base_packs[0];
     public_text(&format!("{assignment:?}"));
@@ -410,7 +433,7 @@ async fn private_packs_are_signed_only_in_claims_and_old_clients_can_submit() {
     .await
     .unwrap();
 
-    // Legacy workers ignore the extra HTTP header and send their usual multipart result.
+    // Pack support does not require opting in to direct proof uploads.
     let lease = lease_of(&assignment);
     assert_eq!(node.start(&lease).await.0, 200);
     let bytes = kproof(1024);

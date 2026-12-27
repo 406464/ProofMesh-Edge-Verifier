@@ -674,13 +674,19 @@ impl EdgeClient {
         receive: Duration,
         max_reply: usize,
     ) -> Result<Reply, CallError> {
-        let response = agent
+        let request = agent
             .post(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
             .header(header::CONTENT_TYPE, content_type)
             // 从 `Read` 发送时 ureq 不知道长度，不写明就会改用分块传输编码。
             .header(header::CONTENT_LENGTH, content_len)
-            .header(header::ACCEPT_ENCODING, "zstd, identity")
+            .header(header::ACCEPT_ENCODING, "zstd, identity");
+        let request = if path == PATH_CLAIM {
+            request.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1)
+        } else {
+            request
+        };
+        let response = request
             .config()
             .timeout_send_request(Some(respond))
             .timeout_send_body(Some(respond))
