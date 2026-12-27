@@ -26,6 +26,7 @@ use pmev_contract::{
     edge_v2::{LeaseRef, TrustState},
     pm_v1::{
         is_valid_identifier, DraftResult, FailureClass, InternalJobState, LeanPayload, Outcome,
+        DRAFT_CAPABILITY,
     },
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -122,6 +123,20 @@ pub(crate) fn end_canary(conn: &Connection, job_id: i64, now: i64) -> Result<()>
 }
 
 impl Store {
+    /// Skip an already known mutation before launching the expensive central checker.
+    /// This is a hint only. `insert_canary` still enforces uniqueness in the transaction.
+    pub fn canary_content_in_use(&self, content_sha256: &str) -> Result<bool> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM jobs
+                       WHERE SUBSTR(content_sha256, 1, 16) = SUBSTR(?1, 1, 16)
+                         AND content_sha256 = ?1)",
+                )?
+                .query_row([content_sha256], |r| r.get(0))?)
+        })
+    }
+
     /// Add a confirmed canary. Returns false, storing nothing, if its canary ID or
     /// content digest is in use anywhere, or its request ID in its lane.
     pub fn insert_canary(&self, new: NewCanary, now_ms: u64) -> Result<bool> {
@@ -201,6 +216,19 @@ impl Store {
 
     /// Give a canary to this worker for good. False if it was given away or withdrawn.
     pub fn assign_canary(&self, canary_id: &str, worker_id: &str, now_ms: u64) -> Result<bool> {
+        self.assign_canary_if_fits(canary_id, worker_id, u32::MAX, now_ms)
+    }
+
+    /// Before permanently reserving stock, check the current claim budget and the
+    /// registered worker tier. Concurrent claims must not consume two samples.
+    /// The actual lease still goes through the full ordinary claim filter.
+    pub fn assign_canary_if_fits(
+        &self,
+        canary_id: &str,
+        worker_id: &str,
+        memory_cap_mb: u32,
+        now_ms: u64,
+    ) -> Result<bool> {
         let now = int(now_ms)?;
         let (canary_id, worker_id) = (canary_id.to_owned(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, _| {
@@ -209,9 +237,19 @@ impl Store {
                 .prepare_cached(
                     "UPDATE canaries SET worker_id = ?2, assigned_at_ms = ?3
                      WHERE canary_id = ?1 AND worker_id IS NULL AND EXISTS
-                        (SELECT 1 FROM jobs j WHERE j.job_id = canaries.job_id AND j.state = 'queued')",
+                        (SELECT 1 FROM jobs j JOIN workers w ON w.worker_id = ?2
+                         WHERE j.job_id = canaries.job_id AND j.state = 'queued'
+                           AND j.est_peak_ram_mb <= ?4 AND j.min_memory_tier <= w.memory_tier
+                           AND (j.submitter_member_id IS NULL
+                                OR j.submitter_member_id <> w.member_id COLLATE NOCASE)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM canaries c JOIN jobs active USING (job_id)
+                               WHERE c.worker_id = ?2 AND active.lane_id = j.lane_id
+                                 AND active.capability = j.capability
+                                 AND active.environment_id = j.environment_id
+                                 AND active.state NOT IN ('completed', 'exhausted')))",
                 )?
-                .execute(params![canary_id, worker_id, now])?;
+                .execute(params![canary_id, worker_id, now, memory_cap_mb])?;
             Ok(changed == 1)
         })
     }
@@ -402,7 +440,7 @@ impl Store {
         })
     }
 
-    /// Payloads of real jobs that passed most recently, submitter included, to forge
+    /// Payloads of signed real jobs that passed most recently, submitter included, to forge
     /// canaries from. Unreadable ones are skipped. Center only, in the background: it
     /// may walk through many settled jobs.
     pub fn canary_origins(
@@ -412,6 +450,22 @@ impl Store {
         environment_id: &str,
         limit: u32,
     ) -> Result<Vec<LeanPayload>> {
+        self.canary_origin_batch(lane_id, capability, environment_id, limit)
+            .map(|(origins, _)| origins)
+    }
+
+    /// Return the formal origins and the number of unreadable payloads in the bounded
+    /// sample. This distinguishes an empty draft pilot from damaged local storage.
+    pub fn canary_origin_batch(
+        &self,
+        lane_id: &str,
+        capability: &str,
+        environment_id: &str,
+        limit: u32,
+    ) -> Result<(Vec<LeanPayload>, usize)> {
+        if capability == DRAFT_CAPABILITY {
+            return Ok((Vec::new(), 0));
+        }
         // Keeps `prune_settled` from removing the files in between.
         let _held = self.inner.payloads.hold_all();
         let digests: Vec<String> = self.read(|conn| {
@@ -419,8 +473,9 @@ impl Store {
                 "SELECT payload_sha256 FROM jobs
                  WHERE state IN ('completed', 'exhausted') AND state = 'completed'
                    AND outcome = 'passed' AND canary_kind IS NULL AND lane_id = ?1
+                   AND signed_payload IS NOT NULL AND signed_mac IS NOT NULL
                    AND capability = ?2 AND environment_id = ?3
-                 ORDER BY updated_at_ms DESC LIMIT ?4",
+                 ORDER BY updated_at_ms DESC, job_id DESC LIMIT ?4",
             )?;
             let rows = stmt.query_map(
                 params![lane_id, capability, environment_id, limit.min(256)],
@@ -428,9 +483,11 @@ impl Store {
             )?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(digests
+        let origins: Vec<_> = digests
             .iter()
             .filter_map(|sha256| self.parse_payload(sha256).ok())
-            .collect())
+            .collect();
+        let unreadable = digests.len() - origins.len();
+        Ok((origins, unreadable))
     }
 }

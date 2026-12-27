@@ -8,6 +8,8 @@ mod common;
 #[allow(dead_code)] // The judge is copied whole.
 #[path = "../../../tests/pm_host_judge.rs"]
 mod pm_host_judge;
+#[path = "common/r2_origin.rs"]
+mod r2_origin;
 
 /// Stand-in for the upstream error type; the judge only builds `Internal`.
 mod pm_domain {
@@ -42,6 +44,7 @@ use pmev_cas::relocator::{
 use pmev_contract::edge_v2::*;
 use pmev_contract::kproof_meta::KPROOF_MAGIC;
 use pmev_contract::pm_v1::FailureClass;
+use r2_origin::{check_redacted, Origin};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -76,6 +79,7 @@ async fn judged(host: &Host, job: &Value) -> TrustedJobStatus {
     let (status, view) = host
         .status(job["request"]["request_id"].as_str().unwrap())
         .await;
+    check_redacted(&view.to_string());
     assert_eq!(status, 200, "{view}");
     let request: VerifierRequestEnvelope = serde_json::from_value(job["request"].clone()).unwrap();
     verify_signed_status(&view, &request, &[RECEIPT], "*").unwrap()
@@ -175,6 +179,7 @@ impl Node {
         form.extend_from_slice(b"--b--\r\n");
         let kind = "multipart/form-data; boundary=b";
         let (status, body) = self.send(PATH_SUBMIT_RESULT, kind, form).await;
+        check_redacted(&String::from_utf8_lossy(&body));
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     }
 
@@ -331,12 +336,25 @@ fn contains_file(dir: &Path, content: &[u8]) -> bool {
 fn find_certificate(dir: &Path) -> Option<Vec<u8>> {
     std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
         let path = entry.path();
-        if path.is_dir() {
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
             find_certificate(&path)
+        } else if kind.is_file() {
+            let mut open = fs::OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut bytes = Vec::new();
+            open.read(true)
+                .open(path)
+                .ok()?
+                .read_to_end(&mut bytes)
+                .ok()?;
+            bytes.starts_with(KPROOF_MAGIC).then_some(bytes)
         } else {
-            std::fs::read(path)
-                .ok()
-                .filter(|bytes| bytes.starts_with(KPROOF_MAGIC))
+            None
         }
     })
 }
@@ -579,6 +597,12 @@ fn start_worker(home: &Path, config: &Path) -> Process {
     Process::spawn(command)
 }
 
+fn checked_log(process: &Process) -> String {
+    let log = process.log();
+    check_redacted(&log);
+    log
+}
+
 /// Polls until `done` returns something. The logs tell why it did not.
 async fn until<T>(
     seconds: u64,
@@ -594,8 +618,8 @@ async fn until<T>(
         assert!(
             Instant::now() < end,
             "{what}; server:\n{}\nworker:\n{}",
-            processes[0].log(),
-            processes[1].log()
+            checked_log(processes[0]),
+            checked_log(processes[1])
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -794,6 +818,7 @@ async fn disk_file(
 
 struct PublishedMathlib {
     packs: Vec<PackRef>,
+    private: Option<Origin>,
     root: Value,
     key: SigningKey,
     module_count: usize,
@@ -816,6 +841,7 @@ fn find_module_dir<'a>(mathlib_dirs: &'a [PathBuf], rel_stem: &str) -> Option<&'
 async fn publish_mathlib_closure(
     mathlib_dirs: &[PathBuf],
     root_imports: &[&str],
+    private: bool,
 ) -> PublishedMathlib {
     let mut visited = BTreeSet::new();
     let mut queue: VecDeque<String> = root_imports.iter().map(|s| (*s).to_owned()).collect();
@@ -898,13 +924,19 @@ async fn publish_mathlib_closure(
     });
 
     let pack_dir = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let serve_root = Arc::new(pack_dir.path().to_owned());
-    let app = axum::Router::new()
-        .route("/{name}", axum::routing::get(disk_file))
-        .with_state(serve_root);
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (base_url, private) = if private {
+        let origin = Origin::serve(pack_dir.path()).await;
+        (origin.packs_url(), Some(origin))
+    } else {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let serve_root = Arc::new(pack_dir.path().to_owned());
+        let app = axum::Router::new()
+            .route("/{name}", axum::routing::get(disk_file))
+            .with_state(serve_root);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base_url, None)
+    };
 
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -1046,6 +1078,7 @@ async fn publish_mathlib_closure(
 
     PublishedMathlib {
         packs,
+        private,
         root,
         key,
         module_count: discovered.len(),
@@ -1260,6 +1293,19 @@ fn edge_vars_packs(state: &Path, host_origin: &str, packs: &[PackRef]) -> Vars {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs pmev-worker, a sandbox, PMEV_TEST_LEAN, PMEV_MATHLIB_PATH, PMEV_KPROOF_EXPORT and PMEV_REPLAY (about 12 GiB RAM)"]
 async fn real_worker_real_lean_real_server_mathlib_official_only() {
+    run_mathlib(false).await;
+}
+
+/// Same p11 pass and misbound replay, with private signed downloads and proof PUT.
+/// Set PMEV_PRELOAD to the comma-separated p11 imports for a smaller preload.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Linux user scopes, pmev-worker, PMEV_TEST_LEAN, PMEV_MATHLIB_PATH, PMEV_KPROOF_EXPORT and PMEV_REPLAY"]
+async fn real_worker_real_lean_real_server_mathlib_r2_official_only() {
+    run_mathlib(true).await;
+}
+
+async fn run_mathlib(private: bool) {
     let e2e_start = Instant::now();
     let mathlib_dirs: Vec<PathBuf> = std::env::split_paths(&setting("PMEV_MATHLIB_PATH")).collect();
     assert!(
@@ -1287,7 +1333,7 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
 
     // 1. Build signed Mathlib transitive-closure packs for the worker and serve them over HTTP.
     let pack_start = Instant::now();
-    let published = publish_mathlib_closure(&mathlib_dirs, &root_imports).await;
+    let published = publish_mathlib_closure(&mathlib_dirs, &root_imports, private).await;
     let pack_elapsed = pack_start.elapsed();
     println!(
         "[mathlib-e2e] worker closure: {} modules in {} signed packs ({:.1} MiB raw -> {:.1} MiB .lcas) in {:.1?}",
@@ -1332,9 +1378,18 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
 
     // 3. Start REAL pmev-server (D46 official-only mode, inside delegated cgroup scope).
     let server_start = Instant::now();
-    let mut server_cmd = sandboxing(Path::new(env!("CARGO_BIN_EXE_pmev-server")));
-    server_cmd.envs(&vars);
-    let server = Process::spawn(server_cmd);
+    let server = if let Some(origin) = &published.private {
+        let ids = published
+            .packs
+            .iter()
+            .map(|p| p.pack_id.as_str())
+            .collect::<Vec<_>>();
+        origin.start_server(dir.path(), vars, &ids)
+    } else {
+        let mut server_cmd = sandboxing(Path::new(env!("CARGO_BIN_EXE_pmev-server")));
+        server_cmd.envs(&vars);
+        Process::spawn(server_cmd)
+    };
     let monitor = ProcessTreeMonitor::start(server.child.id());
 
     let host = Host::new(server.address("L1"), SUBMIT);
@@ -1345,7 +1400,7 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
     // full Mathlib preload + 7 counterexample self-tests) to become ready.
     let ready_deadline = Instant::now() + Duration::from_secs(360);
     loop {
-        let log = server.log();
+        let log = checked_log(&server);
         if log.contains("no central review;") {
             panic!("central review failed to initialize:\n{log}");
         }
@@ -1364,7 +1419,7 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
             .log()
             .contains("official-only mode without secondary kernel (D46)"),
         "expected D46 official-only startup notice in server log:\n{}",
-        server.log()
+        checked_log(&server)
     );
     println!(
         "[mathlib-e2e] pmev-server central review ready (preload={preload:?}) in {:.1?}",
@@ -1395,7 +1450,11 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
     fs::write(&config, worker_cfg.to_string()).unwrap();
 
     let worker_start = Instant::now();
-    let worker = start_worker(home.path(), &config);
+    let worker = if let Some(origin) = &published.private {
+        origin.start_worker(&worker_binary(), home.path(), &config, WORKER_TOKEN)
+    } else {
+        start_worker(home.path(), &config)
+    };
     monitor.set_worker_pid(worker.child.id());
     let both = [&server, &worker];
 
@@ -1425,17 +1484,25 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
     .await;
     let central_review_elapsed = review_start.elapsed();
     assert!(
-        matches!(&status, TrustedJobStatus::Completed { outcome, .. } if outcome == "passed"),
-        "expected Passed on mathlib p11, got {status:?}\nserver:\n{}\nworker:\n{}",
-        server.log(),
-        worker.log(),
+        matches!(&status, TrustedJobStatus::Completed { outcome, verified: true, .. } if outcome == "passed"),
+        "expected verified Passed on mathlib p11\nserver:\n{}\nworker:\n{}",
+        checked_log(&server),
+        checked_log(&worker),
     );
     println!(
         "[mathlib-e2e] pmev-server signed Passed (verified by pm_host_judge) in {:.1?}",
         central_review_elapsed,
     );
 
-    let worker_log = worker.log();
+    if let Some(origin) = &published.private {
+        // The replay below uses a separate protocol client and a second claim.
+        // Account for only the real worker's positive job here.
+        let counts = origin
+            .expect_transfers(&admin, 1, published.packs.len())
+            .await;
+        println!("[mathlib-e2e] private p11 transfer {counts:?}");
+    }
+    let worker_log = checked_log(&worker);
     drop(worker);
 
     // 5. Negative case on the same live Mathlib server: mutate companionMat_apply_ite to a
@@ -1467,6 +1534,7 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
     loop {
         let (code, metrics) = admin.get("/metrics").await;
         assert_eq!(code, 200);
+        check_redacted(&metrics);
         if metrics.contains("pmev_central_reviews_total{result=\"invalid\"} 1\n") {
             assert!(
                 metrics.contains("pmev_central_reviews_total{result=\"passed\"} 1\n"),
@@ -1477,16 +1545,19 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
         assert!(
             Instant::now() < reject_deadline,
             "server did not reject tampered Mathlib proof:\n{}",
-            server.log()
+            checked_log(&server)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let negative_elapsed = negative_start.elapsed();
+    if let Some(origin) = &published.private {
+        assert_eq!(origin.counts().rejected, 0);
+    }
     let tampered_status = judged(&host, &tampered).await;
     assert!(
         matches!(tampered_status, TrustedJobStatus::Pending { .. }),
-        "tampered Mathlib job must never be signed Passed: {tampered_status:?}\n{}",
-        server.log()
+        "tampered Mathlib job must never be signed Passed:\n{}",
+        checked_log(&server)
     );
     println!(
         "[mathlib-e2e] tampered Mathlib statement rejected (invalid=1, passed=1, never signed Passed) in {:.1?}",
@@ -1518,7 +1589,7 @@ async fn real_worker_real_lean_real_server_mathlib_official_only() {
             .collect::<BTreeMap<_, _>>(),
     );
 
-    let server_log = server.log();
+    let server_log = checked_log(&server);
     assert!(
         !server_log.contains(WORKER_TOKEN)
             && !worker_log.contains(WORKER_TOKEN)

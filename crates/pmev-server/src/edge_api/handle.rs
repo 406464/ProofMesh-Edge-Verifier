@@ -7,7 +7,7 @@
 use hmac::{Hmac, Mac};
 use pmev_contract::edge_v2::{JOB_HANDLE_HEX_LEN, JOB_HANDLE_PREFIX};
 use sha2::Sha256;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 const KEY_BYTES: usize = 32;
@@ -20,8 +20,10 @@ impl Handles {
     /// Read the key, or create it on the first start. It is kept so that running
     /// leases survive a restart, and it is used for nothing else.
     pub fn open(path: &Path) -> io::Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => {
+        match super::vault::open_regular(path) {
+            Ok(file) => {
+                let mut bytes = Vec::with_capacity(KEY_BYTES + 1);
+                file.take((KEY_BYTES + 1) as u64).read_to_end(&mut bytes)?;
                 let key = bytes.try_into().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "handle key has a wrong length")
                 })?;
@@ -68,6 +70,17 @@ impl Handles {
         let expected = self.seal(lane_id, request_id, epoch);
         subtle::ConstantTimeEq::ct_eq(expected.as_bytes(), handle.as_bytes()).into()
     }
+
+    /// Used on a separate persisted key for object naming and upload tickets.
+    /// Both domains take the bounded canonical edge message as their input.
+    pub(super) fn upload_tag(&self, domain: &'static [u8], deadline: u64, bytes: &[u8]) -> String {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC accepts a 32-byte key");
+        mac.update(domain);
+        mac.update(&deadline.to_be_bytes());
+        mac.update(bytes);
+        hex::encode(mac.finalize().into_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -105,5 +118,16 @@ mod tests {
         let path = dir.path().join("handle.key");
         std::fs::write(&path, b"short").unwrap();
         assert!(Handles::open(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_must_be_regular_files_not_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("ordinary");
+        let link = dir.path().join("ticket.key");
+        std::fs::write(&other, [0u8; 32]).unwrap();
+        std::os::unix::fs::symlink(other, &link).unwrap();
+        assert!(Handles::open(&link).is_err());
     }
 }

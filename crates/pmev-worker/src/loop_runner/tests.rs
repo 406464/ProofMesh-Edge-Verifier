@@ -10,6 +10,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::SystemTime;
 
+mod r2;
+
 pub(crate) const TOKEN: &str = "pmt_loop_test_token";
 pub(crate) const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 /// 这么久没有任何进展才算卡住。
@@ -19,6 +21,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct Inner {
+    r2: r2::Scenario,
     pub jobs: VecDeque<ClaimAssignment>,
     /// 指定时用队列里的额度作门槛，跳过放不下的任务，按本次报价填写实际租约。
     match_offers: Option<NodeProfile>,
@@ -132,7 +135,11 @@ impl Center {
     }
 
     pub fn client(&self) -> Arc<EdgeClient> {
-        Arc::new(EdgeClient::new(&self.url, &Token::parse(TOKEN).unwrap()).unwrap())
+        let mut client = EdgeClient::new(&self.url, &Token::parse(TOKEN).unwrap()).unwrap();
+        if let Some(origin) = self.with(|inner| inner.r2.pin.clone()) {
+            client = client.with_r2_upload_endpoint(&origin).unwrap();
+        }
+        Arc::new(client)
     }
 
     fn results(&self) -> Vec<EdgeResult> {
@@ -155,6 +162,13 @@ pub(crate) fn wait_until(what: &str, patience: Duration, ready: impl Fn() -> boo
     }
 }
 
+fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 16 * 1024];
@@ -168,14 +182,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
         }
     };
     let text = String::from_utf8(bytes[..head].to_vec()).ok()?;
-    let header = |name: &str| {
-        text.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name)
-                .then(|| value.trim().to_owned())
-        })
-    };
-    let length: usize = header("content-length")?.parse().ok()?;
+    let length: usize = header(&text, "content-length")?.parse().ok()?;
     let mut body = bytes.split_off(head);
     while body.len() < length {
         match stream.read(&mut chunk).ok()? {
@@ -184,21 +191,30 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
         }
     }
     let path = text.split(' ').nth(1)?.to_owned();
-    Some((path, header("authorization")?, body))
+    Some((path, text, body))
 }
 
 fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
     // Windows 上接受的连接会继承监听套接字的非阻塞模式。
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    let Some((path, authorization, body)) = read_request(&mut stream) else {
+    let Some((path, headers, body)) = read_request(&mut stream) else {
         return;
     };
     if lock(inner).offline {
         lock(inner).refused_connections += 1;
         return;
     }
-    assert_eq!(authorization, format!("Bearer {TOKEN}"));
+    assert_eq!(
+        header(&headers, "authorization").unwrap(),
+        format!("Bearer {TOKEN}")
+    );
+    if matches!(
+        path.as_str(),
+        PATH_KPROOF_UPLOAD_TICKET | PATH_KPROOF_UPLOAD_COMPLETE
+    ) {
+        assert_eq!(header(&headers, "content-type"), Some("application/json"));
+    }
     if ![PATH_HEARTBEAT, PATH_CLAIM, PATH_RENEW].contains(&path.as_str()) {
         lock(inner).progress += 1;
     }
@@ -225,8 +241,13 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
             return;
         }
     }
+    let offer = if path == PATH_CLAIM && lock(inner).r2.advertise {
+        format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
+    } else {
+        String::new()
+    };
     let head = format!(
-        "HTTP/1.1 {status} X\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} X\r\n{offer}Date: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         httpdate::fmt_http_date(SystemTime::now()),
         reply.len()
     );
@@ -324,6 +345,16 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
             }
             state.declines.push(request.reason);
             return Ok(None);
+        }
+        PATH_KPROOF_UPLOAD_TICKET => {
+            let ticket = KproofUploadTicketRequest::decode(body).unwrap();
+            assert!(state.started.contains(&ticket.lease.lease_id));
+            state.r2.ticket(ticket, expires_at_ms).encode()
+        }
+        PATH_KPROOF_UPLOAD_COMPLETE => {
+            let complete = KproofUploadCompleteRequest::decode(body).unwrap();
+            assert!(state.started.contains(&complete.submit.lease.lease_id));
+            state.r2.complete(complete, body)?.encode()
         }
         PATH_KPROOF_CHUNK => {
             let mark = body.windows(2).position(|w| w == b"\r\n").unwrap();
@@ -1140,6 +1171,7 @@ fn preparation_rechecks_the_tier_and_total_across_slots_before_start() {
         let pending = Pending {
             assigned: Assigned {
                 assignment,
+                r2_upload: false,
                 deadline: Instant::now() + PATIENCE,
             },
             slot: Some(runner.reserve(3_072).unwrap()),
@@ -1508,6 +1540,9 @@ fn upload(center: &Center, len: usize, body: impl FnOnce(&AtomicBool)) {
 fn a_large_certificate_is_sent_in_chunks_and_resumed() {
     let center = Center::new();
     center.with(|inner| {
+        // Even a negotiated R2 grant covers only direct-sized uploads.
+        inner.r2.pin = Some("http://127.0.0.1:1".into());
+        inner.r2.advertise = true;
         inner.lost_replies = HashMap::from([(PATH_KPROOF_CHUNK, 2)]);
         inner.lose_at_submit = 1;
     });
@@ -1519,6 +1554,7 @@ fn a_large_certificate_is_sent_in_chunks_and_resumed() {
             .flat_map(|index| inner.chunks[&index].clone())
             .collect();
         assert!(stored == certificate(LARGE));
+        assert!(inner.r2.tickets.is_empty());
         // 前两次的答复丢了；补发时先问进度，只发缺的第 0 块。
         assert_eq!(
             inner.chunk_requests,

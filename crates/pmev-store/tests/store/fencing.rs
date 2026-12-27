@@ -1,6 +1,13 @@
 use crate::common::*;
-use pmev_contract::{pm_v1::Outcome, tier::MemoryTier};
+use pmev_contract::{
+    pm_v1::{JobState, Outcome, Receipt},
+    tier::MemoryTier,
+};
 use pmev_store::*;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Barrier,
+};
 
 #[test]
 fn a_lease_is_over_at_its_expiry_even_if_not_reaped() {
@@ -65,10 +72,43 @@ fn a_worker_payload_does_not_name_the_submitter() {
 fn an_expired_lease_cannot_disturb_its_successor() {
     let f = Fixture::new();
     f.enqueue("r");
-    let old = f.run("a", T0);
-    let now = T0 + TTL;
-    f.store.reap_expired(now, 10).unwrap();
-    let new = f.run("b", now);
+    let old = f
+        .store
+        .claim_and_start(filter("a"), TTL, T0)
+        .unwrap()
+        .unwrap()
+        .lease;
+    let now = T0 + TTL + TTL / 2;
+    assert_eq!(
+        f.store.renew(&old.lease_ref(), "a", TTL, T0 + TTL / 2),
+        Ok(now)
+    );
+    let f = f.reopen();
+    assert_eq!(
+        f.store.reap_expired(now - 1, 10).unwrap(),
+        ReapSummary::default()
+    );
+    assert_eq!(f.try_claim("b", now - 1), None);
+    assert_eq!(f.store.active_leases("a", now), Ok(0));
+    stale(f.submit(&old, kproof(), now));
+    assert_eq!(
+        f.store.reap_expired(now, 10).unwrap(),
+        ReapSummary {
+            requeued: vec![(LANE.into(), "r".into())],
+            ..ReapSummary::default()
+        }
+    );
+    assert_eq!(
+        f.store.reap_expired(now, 10).unwrap(),
+        ReapSummary::default()
+    );
+    assert_eq!(f.try_claim("a", now), None);
+    let new = f
+        .store
+        .claim_and_start(filter("b"), TTL, now)
+        .unwrap()
+        .unwrap()
+        .lease;
     assert_eq!((old.epoch, new.epoch), (1, 2));
     assert_eq!((old.attempt, new.attempt), (1, 2));
     assert_ne!(old.lease_id, new.lease_id);
@@ -76,10 +116,200 @@ fn an_expired_lease_cannot_disturb_its_successor() {
     // Not even with a clock set back to when it was valid.
     stale(f.submit(&old, kproof(), T0));
     stale(f.store.renew(&old.lease_ref(), "a", TTL, T0));
-    f.submit(&new, kproof(), now).unwrap();
+    assert_eq!(
+        f.submit(&new, kproof(), now),
+        Ok(SubmitOutcome::VerifyingCentral)
+    );
     stale(f.settle(&old, Outcome::Passed, None, now));
-    f.settle(&new, Outcome::Passed, None, now).unwrap();
-    assert_eq!(f.store.lease_history(LANE, "r").unwrap().len(), 2);
+    assert_eq!(f.store.pending_certificates("member-a"), Ok(0));
+    assert_eq!(f.store.pending_certificates("member-b"), Ok(1));
+    assert_eq!(
+        f.settle(&new, Outcome::Passed, None, now),
+        Ok(CompletionStatus::Completed)
+    );
+    let f = f.reopen();
+    stale(f.submit(&old, kproof(), now + TTL));
+    assert!(
+        f.store
+            .submit(submission(&new, kproof()), now + TTL)
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(
+        f.settle(&new, Outcome::Passed, None, now + TTL),
+        Ok(CompletionStatus::Replayed)
+    );
+    let view = f.store.job_status(LANE, "r").unwrap().unwrap().view;
+    view.validate().unwrap();
+    let winner: Receipt = serde_json::from_str(&view.signed.unwrap().payload).unwrap();
+    assert_eq!((view.state, view.attempts), (JobState::Completed, 2));
+    assert_eq!(winner.attempt, view.attempts);
+    assert_eq!(winner.lease_id, new.lease_id);
+    assert_eq!(winner.epoch, new.epoch);
+    assert_eq!(winner.worker_id, "b");
+    let credit = |member, count| {
+        f.store
+            .has_verified_accepted_certificates(member, T0, count)
+    };
+    assert_eq!(credit("member-a", 1), Ok(false));
+    assert_eq!(credit("member-b", 1), Ok(true));
+    assert_eq!(credit("member-b", 2), Ok(false));
+    let history = f.store.lease_history(LANE, "r").unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].state, LeaseState::Expired);
+    assert_eq!(history[1].state, LeaseState::Submitted);
+    assert!(history.iter().all(|item| !item.active));
+}
+
+#[test]
+fn a_lost_claim_reuses_the_attempt_but_never_the_lease() {
+    let f = Fixture::new();
+    f.store.enqueue(job("draft", DRAFT), T0).unwrap();
+    let old = f.claim("a", T0);
+    let now = old.expires_at_ms;
+    assert_eq!(f.store.reap_expired(now, 1).unwrap().requeued.len(), 1);
+    let new = f.run("b", now);
+    assert_eq!((old.attempt, new.attempt), (1, 1));
+    assert_eq!((old.epoch, new.epoch), (1, 2));
+    assert_ne!(old.lease_id, new.lease_id);
+    stale(f.store.start(&old.lease_ref(), "a", TTL, T0));
+    let pass = WorkerReport::DraftPassed { detail: None };
+    stale(f.submit(&old, pass.clone(), now));
+    assert_eq!(f.submit(&new, pass, now), Ok(SubmitOutcome::DraftCompleted));
+    let view = f.store.job_status(LANE, "draft").unwrap().unwrap().view;
+    view.validate().unwrap();
+    assert_eq!((view.state, view.attempts), (JobState::Completed, 1));
+    assert!(view.signed.is_none());
+    assert_eq!(view.draft_result.unwrap().worker_id, "b");
+}
+
+#[test]
+fn competing_certificate_reviews_issue_only_for_the_current_lease_once() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let old = f.run("a", T0);
+    f.submit(&old, kproof(), T0).unwrap();
+    f.store
+        .dispute_evidence(&old.lease_ref(), "a", "inconclusive", T0)
+        .unwrap();
+    let new = f.run("b", T0);
+    f.submit(&new, kproof(), T0).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let review = |lease: &JobLease, digest: &str| {
+        let signed = receipt(&f.store, lease, Outcome::Passed, None);
+        let calls = Arc::clone(&calls);
+        f.store.complete_certificate(
+            &lease.lease_ref(),
+            &lease.worker_id,
+            digest,
+            T0,
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(signed)
+            },
+        )
+    };
+    let digest = sha("kproof");
+    stale(review(&old, &digest));
+    stale(review(&new, &sha("other")));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        f.store
+            .complete_certificate(&new.lease_ref(), "b", &digest, T0, || {
+                Err(StoreError::Io("sidecar failure".into()))
+            }),
+        Err(StoreError::Io("sidecar failure".into()))
+    );
+    assert_eq!(f.store.pending_certificates("member-b"), Ok(1));
+    let barrier = Barrier::new(2);
+    let race = || {
+        barrier.wait();
+        review(&new, &digest)
+    };
+    let answers = std::thread::scope(|s| {
+        let other = s.spawn(race);
+        [race(), other.join().unwrap()]
+    });
+    assert!(answers.contains(&Ok(CompletionStatus::Completed)));
+    assert!(answers.contains(&Err(StoreError::AlreadySettled)));
+    assert_eq!(review(&old, &digest), Err(StoreError::AlreadySettled));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.store.pending_certificates("member-b"), Ok(0));
+    assert_eq!(
+        f.store
+            .has_verified_accepted_certificates("member-a", T0, 1),
+        Ok(false)
+    );
+}
+
+#[test]
+fn a_quorum_or_an_unsubmitted_lease_cannot_issue_a_central_certificate() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let held = f.run("a", T0);
+    let lease = held.lease_ref();
+    let review = || {
+        f.store
+            .complete_certificate(&lease, "a", &sha("kproof"), T0, || {
+                panic!("must not issue a receipt")
+            })
+    };
+    stale(review());
+    f.submit(&held, kproof(), T0).unwrap();
+    f.store.open_quorum(&lease, "a", vec![1], T0).unwrap();
+    assert!(matches!(review(), Err(StoreError::VerdictNotPermitted(_))));
+}
+
+#[test]
+fn a_sweep_reports_only_the_final_disposition_of_each_job() {
+    let f = Fixture::new();
+    let mut draft = job("draft", DRAFT);
+    draft.schedule.run_budget_ms = Some(TTL);
+    f.store.enqueue(draft, T0).unwrap();
+    f.run("a", T0);
+    f.enqueue("retry");
+    f.run("b", T0);
+    assert_eq!(
+        f.store.reap_expired(T0 + TTL, 2).unwrap(),
+        ReapSummary {
+            requeued: vec![(LANE.into(), "retry".into())],
+            timed_out: vec![(LANE.into(), "draft".into())],
+            exhausted: vec![],
+        }
+    );
+    assert_eq!(
+        f.store.reap_expired(T0 + TTL, 2).unwrap(),
+        ReapSummary::default()
+    );
+}
+
+#[test]
+fn the_deadline_batch_limit_is_shared_by_both_timeout_classes() {
+    let f = Fixture::new();
+    let end = T0 + StoreOptions::default().job_limit_ms;
+    f.enqueue("formal");
+    f.submit(&f.run("a", T0), fault(), T0).unwrap();
+    let mut draft = job("draft", DRAFT);
+    draft.schedule.run_budget_ms = Some(TTL);
+    draft.schedule.priority = 100;
+    f.store.enqueue(draft, end - TTL).unwrap();
+    let lease = f.run("b", end - TTL);
+    assert_eq!(lease.request_id, "draft");
+    f.submit(&lease, fault(), end - TTL).unwrap();
+    for id in ["formal", "draft"] {
+        assert_eq!(
+            f.store.reap_expired(end, 1).unwrap().timed_out,
+            [(LANE.to_owned(), id.to_owned())]
+        );
+    }
+    let pending = f.store.pending_verifications(None, 2).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].lease.expires_at_ms, i64::MAX as u64);
+    assert_eq!(
+        f.store.reap_expired(i64::MAX as u64, 1),
+        Ok(ReapSummary::default())
+    );
+    assert_eq!(f.store.pending_verifications(None, 2).unwrap(), pending);
 }
 
 #[test]

@@ -49,7 +49,8 @@ const USAGE: &str = "\
   upgrade       检查并安装已签名的新版本
   self-check    打印版本，供升级器核对
 
-令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。";
+令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。
+可选的 PMEV_R2_UPLOAD_ENDPOINT 指定允许直传凭证的 R2 HTTPS 源，不含桶名或密钥。";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -189,7 +190,12 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     }
 
     let token = Token::load(from_env, &token_file(dirs)).map_err(|error| error.to_string())?;
-    let client = Arc::new(EdgeClient::new(&config.server_url, &token)?);
+    let mut client = EdgeClient::new(&config.server_url, &token)?;
+    if let Some(endpoint) = std::env::var_os("PMEV_R2_UPLOAD_ENDPOINT") {
+        let endpoint = endpoint.to_str().ok_or("invalid PMEV_R2_UPLOAD_ENDPOINT")?;
+        client = client.with_r2_upload_endpoint(endpoint)?;
+    }
+    let client = Arc::new(client);
     drop(token);
     install_signal_handler()?;
     host::lower_priority();

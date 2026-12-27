@@ -13,6 +13,7 @@ use super::*;
 use crate::kernel_pool::{BaseInventory, BaseRoot, KernelConfig, PoolLimits};
 use crate::official_replay::ReplayConfig;
 use crate::receipt_signer::ReceiptKey;
+use crate::statement_lock::Frozen;
 use crate::test_support::{eventually, limits, sign_tree, FakeKernel, TOOLCHAIN};
 
 const CONTROL: &[u8] = include_bytes!("../official_replay/samples/nested_index_control.kproof.bin");
@@ -76,10 +77,11 @@ enum Gate {
 impl StatementGate for Gate {
     fn lock(
         &self,
-        _: &str,
+        _: &LeanPayload,
         frozen: &FrozenStatement,
         proof: &KProof,
-    ) -> Result<LockedInput, LockError> {
+        _: &VerifiedLocks,
+    ) -> Result<Candidate, LockError> {
         let targets = frozen.targets.iter().map(|target| target.constant.clone());
         let (mut source, mut roots) = (proof.sha256().to_owned(), targets.collect());
         match self {
@@ -88,12 +90,12 @@ impl StatementGate for Gate {
             Self::Uncovered => roots = vec!["Other.goal".into()],
             Self::Fails(failure) => return Err(failure.clone()),
         }
-        Ok(LockedInput {
+        Ok(Candidate::uncached(Arc::new(LockedInput {
             source_sha256: source,
             kernel: proof.clone(),
             roots,
-            foreign_inductives: vec!["Gap.T".into()],
-        })
+            foreign_inductives: Arc::new(["Gap.T".into()]),
+        })))
     }
 }
 
@@ -582,6 +584,141 @@ end
     payload
 }
 
+// Check reuse directly without giving the production caller a cache probe.
+fn cached(reviewer: &FinalReviewer, job: &ReviewJob) -> bool {
+    let proof = KProof::open(&job.kproof_path, &job.kproof_sha256).unwrap();
+    let guarded = guard(&GuardInput::from_payload(&job.payload)).unwrap();
+    let frozen = guarded.frozen_statement().unwrap();
+    let prepare = || {
+        reviewer
+            .gate
+            .lock(&job.payload, frozen, &proof, &reviewer.verified_locks)
+            .unwrap()
+            .input
+    };
+    Arc::ptr_eq(&prepare(), &prepare())
+}
+
+#[test]
+fn a_verified_lock_is_reused_only_for_the_same_inputs_and_every_kernel_runs_again() {
+    let center = Center::new();
+    let first = center.job("edge-1", SUBMISSION, node_payload());
+    let mut next = first.clone();
+    next.worker_id = "edge-2".into();
+    next.payload.request.request_id = "next-request".into();
+    next.payload.request.delivery_id = "next-delivery".into();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    let replay: Replays = Box::new(move |proof, roots| {
+        let mut paths = seen.lock().unwrap();
+        paths.push(proof.path().to_owned());
+        if paths.len() == 1 || paths.len() == 4 {
+            return Err(ReplayFailure::NotChecked(KernelFailure::new(
+                KernelFailureKind::Timeout,
+                "unavailable",
+            )));
+        }
+        Ok(ReplayAccepted::for_test(proof.sha256(), roots))
+    });
+    let sieve_paths = Arc::new(Mutex::new(Vec::new()));
+    let seen = sieve_paths.clone();
+    let check: Checks = Box::new(move |proof, roots| {
+        seen.lock().unwrap().push(proof.path().to_owned());
+        Ok(KernelAccepted::for_test(proof.sha256(), roots))
+    });
+    let gate = CompiledStatements(Arc::new(Compiler(Ok(STATEMENTS))));
+    let reviewer = center.scripted(gate, check, replay);
+    assert!(reviewer.review(&first).is_inconclusive());
+    assert!(!cached(&reviewer, &first));
+    assert!(reviewer.review(&first).passed());
+    assert!(cached(&reviewer, &next));
+    let review = reviewer.review(&next);
+    assert!(review.passed());
+    assert_eq!(review.request(), &next.payload.request);
+    assert_eq!(review.worker_id(), "edge-2");
+    assert_eq!(review.kproof_sha256(), next.kproof_sha256);
+    assert!(reviewer.review(&next).is_inconclusive());
+    let paths = paths.lock().unwrap();
+    assert_eq!(*paths, *sieve_paths.lock().unwrap());
+    assert_eq!(paths.iter().collect::<BTreeSet<_>>().len(), 4);
+    assert!(is_staging_empty(&center));
+
+    let mut changed = next.clone();
+    changed.payload.request.work_version += 1;
+    assert!(!cached(&reviewer, &changed));
+    changed = next.clone();
+    changed.payload.allowed_imports = Some(BTreeSet::new());
+    assert!(!cached(&reviewer, &changed));
+    changed = next.clone();
+    changed.payload.submitter_member_id = Some("another".into());
+    assert!(!cached(&reviewer, &changed));
+    changed = next.clone();
+    changed.payload.source.push('\n');
+    changed.payload.request.content_sha256 =
+        hex::encode(Sha256::digest(changed.payload.source.as_bytes()));
+    assert!(!cached(&reviewer, &changed));
+    let other = center.scripted_official_only(
+        CompiledStatements(Arc::new(Compiler(Ok(STATEMENTS)))),
+        official_accepts(),
+    );
+    assert!(!cached(&other, &next));
+}
+
+#[test]
+fn a_cached_lock_never_masks_missing_changed_or_untrusted_inputs() {
+    struct ChangingCompiler(Arc<AtomicBool>);
+    impl StatementCompiler for ChangingCompiler {
+        fn compile(&self, _: &str, _: &str, _: &FrozenStatement) -> Result<KProof, String> {
+            let bytes = if self.0.load(Ordering::Relaxed) {
+                CONTROL
+            } else {
+                STATEMENTS
+            };
+            Ok(KProof::from_bytes(bytes.to_vec()).unwrap())
+        }
+    }
+    let center = Center::new();
+    let changed = Arc::new(AtomicBool::new(false));
+    let gate = CompiledStatements(Arc::new(ChangingCompiler(changed.clone())));
+    let reviewer = center.scripted_official_only(gate, official_accepts());
+    let job = center.job("edge", SUBMISSION, node_payload());
+    assert!(reviewer.review(&job).passed());
+    assert!(cached(&reviewer, &job));
+    // A different trusted compilation under the very same environment name.
+    changed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        reviewer.review(&job).refusal().unwrap().basis,
+        Basis::Infrastructure
+    );
+    changed.store(false, Ordering::Relaxed);
+    let other = center.job("edge", STATEMENTS, node_payload());
+    assert_eq!(
+        reviewer.review(&other).refusal().unwrap().basis,
+        Basis::Statement
+    );
+    // Even when the original digest and path still match a cached entry.
+    fs::write(&job.kproof_path, WEAKER).unwrap();
+    assert_eq!(
+        reviewer.review(&job).refusal().unwrap().basis,
+        Basis::Infrastructure
+    );
+    fs::remove_file(&job.kproof_path).unwrap();
+    assert_eq!(
+        reviewer.review(&job).refusal().unwrap().basis,
+        Basis::Infrastructure
+    );
+    #[cfg(unix)]
+    {
+        let copy = job.kproof_path.with_extension("other");
+        fs::write(&copy, SUBMISSION).unwrap();
+        std::os::unix::fs::symlink(copy, &job.kproof_path).unwrap();
+        assert_eq!(
+            reviewer.review(&job).refusal().unwrap().basis,
+            Basis::Infrastructure
+        );
+    }
+}
+
 #[test]
 fn the_kernels_check_the_locked_bytes_with_a_witness_per_target() {
     let center = Center::new();
@@ -737,6 +874,32 @@ fn samples_do_not_fill_the_disk() {
     assert!(!reviewer.review(&center.goal(CONTROL)).passed());
     let alerts = center.alerts.lock().unwrap();
     assert_eq!(alerts[0].sample, Err("the sample directory is full".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn disagreement_samples_never_follow_existing_links() {
+    for extension in ["partial", "json", "kproof"] {
+        let center = Center::new();
+        let reviewer = center.scripted(
+            Gate::Open,
+            sieve_accepts(),
+            official_refuses(KernelFailureKind::ProofRejected),
+        );
+        let job = center.goal(CONTROL);
+        let path = center
+            .config()
+            .samples
+            .join(&job.kproof_sha256)
+            .with_extension(extension);
+        let target = center.dir.path().join("untouched");
+        fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(reviewer.review(&job).kernels_disagree());
+        assert!(center.alerts.lock().unwrap()[0].sample.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read_dir(center.config().samples).unwrap().count(), 1);
+    }
 }
 
 #[test]

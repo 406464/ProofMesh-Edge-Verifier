@@ -217,7 +217,7 @@ mod imp {
         }
 
         pub fn source_for(&self, pack: &PackRef) -> Option<Arc<dyn RangeSource>> {
-            if pack.p2p_peers.is_empty() {
+            if pack.p2p_peers.is_empty() || pmev_cas::r2_fetcher::is_presigned_pack(pack) {
                 return None;
             }
             let active = self.active.as_ref()?;
@@ -859,6 +859,51 @@ mod tests {
             assert!((1..=20).contains(&passes), "passes={passes}");
             p2p.shutdown();
             assert!(!p2p.is_enabled());
+        }
+
+        #[test]
+        fn a_private_manifest_disables_peer_fetch_and_seeding_for_the_whole_pack() {
+            // One uncompressed file can itself be the whole .lcas object. Use two
+            // so a seed copy is distinguishable from the verified module files.
+            let first = make_olean(7, 64 * 1024);
+            let second = make_olean(8, 32 * 1024);
+            let built = build_signed_pack(
+                &[("Mathlib.PrivateA", &first), ("Mathlib.PrivateB", &second)],
+                1,
+            );
+            let server = CountingServer::start(BTreeMap::from([
+                ("/p.lcas".into(), built.lcas),
+                ("/p.ltoc?X-Amz-Signature=grant".into(), built.manifest),
+                ("/p.obao".into(), built.outboard),
+            ]));
+            let peer_env = MiniEnv::new();
+            let peer = WorkerP2p::start_for_test(&loopback_cfg(true), peer_env.store.clone(), true)
+                .unwrap();
+            let env = MiniEnv::new();
+            let local =
+                WorkerP2p::start_for_test(&loopback_cfg(true), env.store.clone(), true).unwrap();
+            let mut pack = PackRef {
+                r2_url: format!("{}/p.lcas", server.base_url),
+                manifest_url: format!("{}/p.ltoc", server.base_url),
+                outboard_url: format!("{}/p.obao", server.base_url),
+                p2p_peers: vec![peer_of(&peer)],
+                ..built.reference
+            };
+            assert!(local.source_for(&pack).is_some());
+            pack.manifest_url.push_str("?X-Amz-Signature=grant");
+            assert!(local.source_for(&pack).is_none());
+            assert!(local.keep_packs());
+            let engine = env.engine(Some(make_trust_root(1, 1)), true, local);
+            let control = JobControl::new(Instant::now() + Duration::from_secs(60));
+            let prepared = engine.prepare(&draft_with_pack(pack), &control).unwrap();
+            drop(prepared);
+            engine.wait_p2p_refresh_idle();
+            assert!(server.lcas_hits() > 0);
+            assert!(env.store.contains(&blake3::hash(&first)));
+            assert!(env.store.contains(&blake3::hash(&second)));
+            assert!(env.store.get(&built.root).is_none());
+            engine.shutdown_p2p();
+            peer.shutdown();
         }
 
         #[test]

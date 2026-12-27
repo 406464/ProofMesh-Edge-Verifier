@@ -422,15 +422,15 @@ fn conclude(
     proof: &StagedProof,
     roots: &[String],
 ) -> Result<KernelAccepted, KernelFailure> {
-    let accepted = reply
-        .result
-        .map_err(|failure| KernelFailure::new(failure.kind, failure.detail))?;
     if !proof.is_unchanged() {
         return Err(KernelFailure::new(
             KernelFailureKind::Unavailable,
             "the staged proof changed during the check",
         ));
     }
+    let accepted = reply
+        .result
+        .map_err(|failure| KernelFailure::new(failure.kind, failure.detail))?;
     Ok(KernelAccepted {
         sha256: proof.sha256().to_owned(),
         roots: roots.to_vec(),

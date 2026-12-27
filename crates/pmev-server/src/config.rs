@@ -312,7 +312,12 @@ impl ServerConfig {
         }
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (owner, secret) in secrets {
-            if !seen.insert(secret.expose()) {
+            let reused_in_storage = self
+                .edge
+                .as_ref()
+                .and_then(|e| e.r2.as_ref())
+                .is_some_and(|r2| r2.signer.uses_credential(secret));
+            if reused_in_storage || !seen.insert(secret.expose()) {
                 return err(format!(
                     "a secret of {owner} is used for more than one purpose"
                 ));
@@ -822,9 +827,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trust_root_rotation_env_vars_require_pack_trust_and_validate() {
-        let dir = tempfile::tempdir().unwrap();
+    fn edge_fixture(dir: &tempfile::TempDir) -> (BTreeMap<String, String>, std::path::PathBuf) {
         let envs_file = dir.path().join("environments.json");
         let pack = serde_json::json!({
             "pack_id": "base",
@@ -870,7 +873,49 @@ mod tests {
             "PM_VERIFY_EDGE_ENVIRONMENTS".into(),
             envs_file.to_str().unwrap().into(),
         );
+        (edge_vars, trust_file)
+    }
 
+    #[test]
+    fn private_storage_requires_an_edge_listener_and_independent_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host_only = base(dir.path());
+        host_only.insert("PM_VERIFY_R2_UPLOADS_ENABLED".into(), "1".into());
+        rejects(&host_only, "PM_VERIFY_EDGE_BIND");
+        let (mut vars, _) = edge_fixture(&dir);
+        for (name, value) in [
+            ("ENDPOINT", "http://127.0.0.1:9000"),
+            ("BUCKET", "pilot"),
+            ("UPLOADS_ENABLED", "1"),
+            ("ACCESS_KEY_ID", &"a".repeat(32)),
+            ("SECRET_ACCESS_KEY", &"b".repeat(64)),
+        ] {
+            vars.insert(format!("PM_VERIFY_R2_{name}"), value.to_owned());
+        }
+        assert!(load(&vars).unwrap().edge.unwrap().r2.is_some());
+        for name in ["ACCESS_KEY_ID", "SECRET_ACCESS_KEY"] {
+            for secret in [SUBMIT, RECEIPT, OTHER] {
+                let mut reused = vars.clone();
+                reused.insert(format!("PM_VERIFY_R2_{name}"), secret.into());
+                rejects(&reused, "more than one purpose");
+            }
+        }
+        let mut public = vars.clone();
+        public.insert("PM_VERIFY_ALLOW_NON_LOOPBACK".into(), "1".into());
+        public.insert("PM_VERIFY_EDGE_BIND".into(), "0.0.0.0:8792".into());
+        rejects(&public, "loopback edge listener");
+
+        // 947-byte prefix, one slash and a 76-byte staging key fit exactly.
+        vars.insert("PM_VERIFY_R2_CERT_PREFIX".into(), "z".repeat(947));
+        assert!(load(&vars).is_ok());
+        vars.insert("PM_VERIFY_R2_CERT_PREFIX".into(), "z".repeat(948));
+        rejects(&vars, "PM_VERIFY_R2_CERT_PREFIX");
+    }
+
+    #[test]
+    fn trust_root_rotation_env_vars_require_pack_trust_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut edge_vars, trust_file) = edge_fixture(&dir);
         // Without PM_VERIFY_EDGE_PACK_TRUST_ROOT both new vars must be refused.
         let mut missing_root = edge_vars.clone();
         missing_root.insert(

@@ -299,13 +299,17 @@ fn claim_picked(
     let Some(filter) = demand.filters.iter().find(|f| f.lane_id == pick.lane_id) else {
         return Ok(None);
     };
-    // Untrusted members only get drafts, which are never tested.
-    let canary = filter
-        .capabilities
-        .iter()
-        .any(|capability| capability != DRAFT_CAPABILITY)
-        .then(|| canaries.pick(&filter.lane_id, &filter.worker_id, demand.memory_cap_mb))
-        .flatten();
+    // A draft is never replaced by a formal canary, even for a worker offering both.
+    let canary = if !pick.is_draft
+        && filter
+            .capabilities
+            .iter()
+            .any(|capability| capability != DRAFT_CAPABILITY)
+    {
+        canaries.pick(&filter.lane_id, &filter.worker_id, demand.memory_cap_mb)
+    } else {
+        None
+    };
     for request_id in [canary.as_ref(), Some(&pick.request_id)]
         .into_iter()
         .flatten()

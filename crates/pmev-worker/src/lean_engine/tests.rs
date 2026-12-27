@@ -391,6 +391,7 @@ fn serve_one(mut stream: TcpStream, files: &BTreeMap<&'static str, Vec<u8>>) {
         .map_while(Result::ok)
         .take_while(|line| !line.is_empty())
     {
+        assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
             let (from, to) = value.split_once('-').unwrap();
             range = Some((from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap()));
@@ -398,6 +399,9 @@ fn serve_one(mut stream: TcpStream, files: &BTreeMap<&'static str, Vec<u8>>) {
     }
     let path = first.split(' ').nth(1).unwrap_or_default();
     let (head, body) = match (files.get(path), range) {
+        (None, _) if path == "/manifest?X-Amz-Signature=denied" => {
+            ("403 Forbidden\r\n".to_owned(), &[][..])
+        }
         (None, _) => ("404 Not Found\r\n".to_owned(), &[][..]),
         (Some(body), None) => ("200 OK\r\n".to_owned(), &body[..]),
         (Some(body), Some((from, to))) => (
@@ -499,6 +503,82 @@ fn importing(module: &str, pack: &PackRef) -> ClaimAssignment {
         pack: pack.clone(),
     }];
     job
+}
+
+#[test]
+fn private_pack_is_claim_only_and_uses_fresh_urls_after_a_declined_grant() {
+    let mut bytes = vec![0; 40_000];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    bytes[..88].copy_from_slice(&olean(1)[..88]);
+    let pack = make_pack(&[("Dep.A", &bytes)], 1);
+    let base = serve_files(BTreeMap::from([
+        ("/pack?X-Amz-Signature=a%2Fb", pack.lcas),
+        ("/manifest?X-Amz-Signature=b%2Fc", pack.manifest),
+        ("/outboard?X-Amz-Signature=c%2Fd", pack.outboard),
+    ]));
+    let fresh = PackRef {
+        r2_url: format!("{base}/pack?X-Amz-Signature=a%2Fb"),
+        manifest_url: format!("{base}/manifest?X-Amz-Signature=b%2Fc"),
+        outboard_url: format!("{base}/outboard?X-Amz-Signature=c%2Fd"),
+        ..pack.reference
+    };
+    let bench = Bench::new();
+    let engine = bench.engine(|_, _| proved(), None, Some(test_trust()));
+    assert!(matches!(
+        engine.prewarm_pack(&fresh, &Arc::default()),
+        PrewarmOutcome::Skipped
+    ));
+    // The first lease declines before start. No stale URLs are retried on the second lease.
+    let mut denied = fresh.clone();
+    denied.manifest_url = format!("{base}/manifest?X-Amz-Signature=denied");
+    let center = Center::new();
+    center.with(|inner| {
+        inner.jobs.push_back(importing("Dep.A", &denied));
+        let mut retry = importing("Dep.A", &fresh);
+        retry.lease = job(2).lease;
+        inner.jobs.push_back(retry);
+    });
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("freshly granted pack", |s| !s.submissions.is_empty());
+    });
+    center.with(|s| {
+        assert_eq!(s.declines, [DeclineReason::DependencyUnavailable]);
+        assert_eq!(s.starts, [job(2).lease.lease_ref()]);
+        assert!(matches!(
+            s.submissions[0].1.result,
+            EdgeResult::DraftPassed(_)
+        ));
+    });
+    assert_eq!(bench.runs().len(), 1);
+}
+
+#[test]
+fn base_view_key_preserves_private_identity_without_storing_a_grant() {
+    let mut pack = publish(make_pack(&[("Dep.A", &olean(1))], 1));
+    let key = |p: &PackRef| LeanEngine::base_view_key(1, TOOLCHAIN, std::slice::from_ref(p));
+    let public = key(&pack);
+    pack.r2_url.push_str("?X-Amz-Signature=first");
+    let private = key(&pack);
+    assert_ne!(private, public);
+    pack.r2_url = pack.r2_url.replace("first", "second");
+    assert_eq!(key(&pack), private);
+    pack.manifest_size -= 1;
+    assert_ne!(key(&pack), private);
+    pack.manifest_size += 1;
+    pack.dictionary_url = Some("https://example.org/dictionary".into());
+    assert_ne!(key(&pack), private);
+}
+
+#[cfg(unix)]
+#[test]
+fn certificate_output_does_not_follow_links_or_read_special_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::write(&real, KPROOF_MAGIC).unwrap();
+    let link = dir.path().join("link.kproof");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(upload(&link, false, true).is_err());
+    assert!(open_regular_file(dir.path()).is_err());
 }
 
 #[test]

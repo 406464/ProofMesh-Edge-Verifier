@@ -8,6 +8,8 @@ StartLimitBurst=10
 Type=exec
 # Cap glibc malloc arenas for the worker daemon; Lean child processes use mimalloc.
 Environment=MALLOC_ARENA_MAX=2
+# 可选。只填允许接收 KProof 的 R2 账户域名，不给 worker 配置 S3 密钥。
+# Environment=PMEV_R2_UPLOAD_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
 ExecStart="%h/.local/share/pmev-worker/bin/pmev-worker" start
 # 自升级和回滚都靠退出后重新拉起来换用磁盘上的程序。
 Restart=always

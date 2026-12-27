@@ -7,7 +7,7 @@
 //! 取出的对象以 [`Pinned`] 持有，持有期间不会被淘汰。沙箱从 CAS 硬链接文件时，
 //! 应在工作区销毁之前一直持有对应的 [`Pinned`]。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,12 +17,14 @@ use std::time::SystemTime;
 use blake3::Hash;
 
 use crate::bao_verify::{Outboard, VerifiedGroup, GROUP_LEN};
-use crate::packfile::{FileKind, Manifest, ModuleEntry, MAX_TOC_LEN};
+use crate::packfile::{open_no_follow, FileKind, Manifest, ModuleEntry, MAX_TOC_LEN};
 
 const TMP_DIR: &str = ".tmp";
 const PARTIAL_DIR: &str = ".partial";
 const MANIFEST_DIR: &str = ".ltoc";
 const OUTBOARD_DIR: &str = ".obao";
+/// 即便原来是公开包，收到私有派单后也不能再自动做种。标记只记根哈希。
+const PRIVATE_PACK_DIR: &str = ".private-packs";
 /// 清单缓存的总上限，不计入对象容量。
 const MAX_MANIFEST_CACHE: u64 = 128 * 1024 * 1024;
 /// Bounded cache for `.obao` outboard trees (all 46 packs total ~9.85 MiB).
@@ -95,6 +97,35 @@ struct Object {
     pins: u64,
     /// 同一哈希被移除后重新放入时编号不同，旧的 [`Pinned`] 不会误减新对象的计数。
     generation: u64,
+    /// 只在本进程中记忆校验结果。重启后首次使用、只读文件被替换或改写时必须重算。
+    verified: Option<VerificationStamp>,
+}
+
+/// 文件内容校验使用更严格的时间戳。即便 mtime 被恢复，也要在状态变更后重算。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VerificationStamp {
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: SystemTime,
+}
+
+fn verification_stamp(metadata: &fs::Metadata) -> Option<VerificationStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(VerificationStamp {
+        modified: metadata.modified().ok()?,
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+        #[cfg(not(unix))]
+        created: metadata.created().ok()?,
+    })
 }
 
 struct PartialEntry {
@@ -111,6 +142,7 @@ struct State {
     /// Unpinned/pinned objects ordered by `(last_use, hash)` for O(K) lazy-lstat LRU eviction.
     lru_order: BTreeSet<(u64, [u8; 32])>,
     partials: HashMap<Hash, PartialEntry>,
+    private_packs: HashSet<Hash>,
 }
 
 struct Inner {
@@ -217,8 +249,36 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 fn hash_file(path: &Path) -> io::Result<Hash> {
+    hash_reader(open_no_follow(path, false)?)
+}
+
+fn read_metadata_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = open_no_follow(path, false).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 == len).then_some(bytes)
+}
+
+/// 临时文件名是可预测的本地序号，不能覆盖残留文件或跟随链接。
+fn replace_metadata_file(temporary: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)?;
+    file.write_all(bytes)?;
+    drop(file);
+    fs::rename(temporary, target)
+}
+
+fn hash_reader(mut reader: impl Read) -> io::Result<Hash> {
     let mut hasher = blake3::Hasher::new();
-    io::copy(&mut File::open(path)?, &mut hasher)?;
+    io::copy(&mut reader, &mut hasher)?;
     Ok(hasher.finalize())
 }
 
@@ -239,6 +299,7 @@ impl State {
                 last_use: tick,
                 pins: 1,
                 generation: tick,
+                verified: None,
             },
         ) {
             self.lru_order.remove(&(prev.last_use, *hash.as_bytes()));
@@ -482,6 +543,7 @@ impl LocalStore {
         ensure_dir(&root.join(PARTIAL_DIR))?;
         ensure_dir(&root.join(MANIFEST_DIR))?;
         ensure_dir(&root.join(OUTBOARD_DIR))?;
+        ensure_dir(&root.join(PRIVATE_PACK_DIR))?;
         for entry in fs::read_dir(root.join(TMP_DIR))? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -496,7 +558,13 @@ impl LocalStore {
             objects: HashMap::new(),
             lru_order: BTreeSet::new(),
             partials: HashMap::new(),
+            private_packs: HashSet::new(),
         };
+        for entry in fs::read_dir(root.join(PRIVATE_PACK_DIR))? {
+            if let Some(hash) = entry?.file_name().to_str().and_then(hex_name) {
+                state.private_packs.insert(hash);
+            }
+        }
         let mut found = scan_objects(&root)?;
         found.sort_unstable_by_key(|(_, _, modified)| *modified);
         for (hash, stamp, _) in found {
@@ -557,6 +625,27 @@ impl LocalStore {
 
     pub fn contains(&self, hash: &Hash) -> bool {
         self.0.lock().objects.contains_key(hash)
+    }
+
+    /// 在安装私有包之前禁止 P2P 使用该根。清单被淘汰、重新授权或重启均不撤销限制。
+    pub fn mark_private_pack(&self, root: &Hash) -> Result<(), StoreError> {
+        // 即使磁盘故障导致本次安装失败，也先停止对旧副本的分享。
+        self.0.lock().private_packs.insert(*root);
+        let directory = self.0.root.join(PRIVATE_PACK_DIR);
+        let path = directory.join(root.to_hex().as_str());
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(file) => {
+                file.sync_all()?;
+                sync_dir(&directory)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_private_pack(&self, root: &Hash) -> bool {
+        self.0.lock().private_packs.contains(root)
     }
 
     /// 固定并返回对象。文件丢失、长度不符或不再只读时移除该条目并返回 `None`。
@@ -758,8 +847,15 @@ impl LocalStore {
     pub fn begin_partial(&self, outboard: &Outboard) -> Result<Begin, StoreError> {
         let hash = outboard.root();
         let len = outboard.object_len();
+        if let Some(pinned) = self.get_verified(&hash)? {
+            if pinned.len() != len {
+                return Err(StoreError::HashMismatch);
+            }
+            return Ok(Begin::Cached(pinned));
+        }
         {
             let mut state = self.0.lock();
+            // 上次检查后并发下载刚完成的对象已在入库时通过校验。
             if let Some(pinned) = self.pin(&mut state, &hash) {
                 return Ok(Begin::Cached(pinned));
             }
@@ -798,22 +894,45 @@ impl LocalStore {
 
     /// 重算哈希，内容损坏时移除对象并返回 false。对象不存在也返回 false。
     pub fn scrub(&self, hash: &Hash) -> Result<bool, StoreError> {
+        Ok(self.check_object(hash, true)?.is_some())
+    }
+
+    /// 用于签名清单指定的文件。不能只凭文件名、长度与只读位交给 Lean。
+    pub(crate) fn get_verified(&self, hash: &Hash) -> Result<Option<Pinned>, StoreError> {
+        self.check_object(hash, false)
+    }
+
+    fn check_object(&self, hash: &Hash, force: bool) -> Result<Option<Pinned>, StoreError> {
         let Some(pinned) = self.get(hash) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if hash_file(&pinned.path())? == *hash {
-            return Ok(true);
-        }
-        let mut state = self.0.lock();
-        if state
-            .objects
-            .get(hash)
-            .is_some_and(|object| object.generation == pinned.generation)
+        let path = pinned.path();
+        let stamp = verification_stamp(&fs::symlink_metadata(&path)?);
+        if !force
+            && stamp.is_some()
+            && self.0.lock().objects.get(hash).is_some_and(|object| {
+                object.generation == pinned.generation && object.verified == stamp
+            })
         {
-            state.forget(hash);
-            let _ = remove(&pinned.path());
+            return Ok(Some(pinned));
         }
-        Ok(false)
+        // 大文件校验不占全局锁。只更新当前固定的那一代对象。
+        let valid = hash_file(&path)? == *hash;
+        let mut state = self.0.lock();
+        let Some(object) = state
+            .objects
+            .get_mut(hash)
+            .filter(|object| object.generation == pinned.generation)
+        else {
+            return Ok(None);
+        };
+        if valid {
+            object.verified = stamp;
+            return Ok(Some(pinned));
+        }
+        state.forget(hash);
+        let _ = remove(&path);
+        Ok(None)
     }
 
     /// 尽量收缩到 `target` 字节，返回收缩后的用量。在用对象与硬链接对象始终保留。
@@ -830,12 +949,7 @@ impl LocalStore {
 
     /// 缓存的 `.ltoc` 原文。它不受 CAS 哈希保护，每次使用都必须重新验签。
     pub fn cached_manifest(&self, bao_root: &Hash) -> Option<Vec<u8>> {
-        let path = self.manifest_path(bao_root);
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_TOC_LEN as u64 {
-            return None;
-        }
-        fs::read(path).ok()
+        read_metadata_file(&self.manifest_path(bao_root), MAX_TOC_LEN as u64)
     }
 
     /// 已缓存 `.ltoc` 的各包根哈希，只看文件名，按哈希排序。读不了目录时返回空表。
@@ -880,9 +994,7 @@ impl LocalStore {
             .root
             .join(TMP_DIR)
             .join(format!("{}.ltoc", state.touch()));
-        if let Err(error) =
-            fs::write(&temporary, signed).and_then(|()| fs::rename(&temporary, &path))
-        {
+        if let Err(error) = replace_metadata_file(&temporary, &path, signed) {
             let _ = remove(&temporary);
             return Err(error.into());
         }
@@ -914,12 +1026,11 @@ impl LocalStore {
     /// Returns cached `.obao` bytes for `bao_root`. Untrusted until parsed and
     /// cryptographically verified via `Outboard::parse(bao_root, object_len, &bytes)`.
     pub fn cached_outboard(&self, bao_root: &Hash, expected_len: u64) -> Option<Vec<u8>> {
-        let path = self.outboard_path(bao_root);
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() != expected_len {
-            return None;
-        }
-        fs::read(path).ok()
+        read_metadata_file(
+            &self.outboard_path(bao_root),
+            expected_len.min(MAX_OUTBOARD_CACHE),
+        )
+        .filter(|bytes| bytes.len() as u64 == expected_len)
     }
 
     /// Caches verified `.obao` bytes with bounded LRU eviction so incremental module
@@ -935,9 +1046,7 @@ impl LocalStore {
             .root
             .join(TMP_DIR)
             .join(format!("{}.obao", state.touch()));
-        if let Err(error) =
-            fs::write(&temporary, encoded).and_then(|()| fs::rename(&temporary, &path))
-        {
+        if let Err(error) = replace_metadata_file(&temporary, &path, encoded) {
             let _ = remove(&temporary);
             return Err(error.into());
         }
@@ -968,7 +1077,7 @@ impl LocalStore {
             .iter()
             .map(|entry| {
                 let target = module.relative_path(entry.kind);
-                match self.get(&entry.hash) {
+                match self.get_verified(&entry.hash)? {
                     Some(file) if file.len() == entry.raw_len => Ok(ResolvedFile {
                         kind: entry.kind,
                         target,
@@ -1073,7 +1182,7 @@ impl Pinned {
     }
 
     pub fn open(&self) -> io::Result<File> {
-        let file = File::open(self.path())?;
+        let file = open_no_follow(&self.path(), false)?;
         #[cfg(target_os = "linux")]
         {
             // pin 与打开文件之间可能发生失效和重建，旧 pin 不能读到替换物或新代。
@@ -1141,17 +1250,21 @@ impl Partial {
     fn resume(&mut self, outboard: &Outboard) -> Result<(), StoreError> {
         let path = self.path();
         // 只续用普通文件；链接或改名前崩溃留下的只读文件一律删掉重来。
-        let reusable =
-            fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !m.permissions().readonly());
-        if !reusable {
+        let reusable = fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_file() && !m.permissions().readonly() && !has_other_links(&m));
+        let mut file = if reusable {
+            open_no_follow(&path, true)?
+        } else {
             remove(&path)?;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+        };
+        if has_other_links(&file.metadata()?) {
+            return Err(StoreError::UnsafeLayout(path));
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
         let mut group = Vec::with_capacity(GROUP_LEN);
         while self.position < self.len {
             group.clear();
@@ -1199,11 +1312,23 @@ impl Partial {
                 need: self.len,
             });
         }
-        let file = self
+        let path = self.path();
+        let mut file = self
             .file
             .take()
             .ok_or_else(|| io::Error::other("partial file is closed"))?;
-        let path = self.path();
+        // 续传期间，已校验的前缀可能损坏，或路径被换成了别的文件。
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file()
+            || has_other_links(&metadata)
+            || verification_stamp(&metadata) != verification_stamp(&file.metadata()?)
+        {
+            return Err(StoreError::UnsafeLayout(path));
+        }
+        file.rewind()?;
+        if hash_reader(&mut file)? != self.hash {
+            return Err(StoreError::HashMismatch);
+        }
         let store = self.store.clone();
         let (pinned, consumed) = store.publish(self.hash, self.len, &path, file)?;
         let mut state = store.0.lock();
@@ -1777,6 +1902,93 @@ mod tests {
         let second = partial(&store, &outboard);
         assert_eq!(second.position(), GROUP_LEN as u64);
         assert_eq!(fs::metadata(&path).unwrap().len(), GROUP_LEN as u64);
+    }
+
+    #[test]
+    fn changed_prefix_cannot_be_published_even_after_all_groups_arrive() {
+        let (_dir, store) = store(1 << 20);
+        let data = sample(1, GROUP_LEN * 3);
+        let outboard = Outboard::create(&data).unwrap();
+        let mut first = partial(&store, &outboard);
+        append(&mut first, &outboard, &data, 3);
+        let mut other = OpenOptions::new().write(true).open(first.path()).unwrap();
+        other.seek(SeekFrom::Start(GROUP_LEN as u64)).unwrap();
+        other.write_all(&[data[GROUP_LEN] ^ 1]).unwrap();
+        drop(other);
+        assert!(matches!(first.commit(), Err(StoreError::HashMismatch)));
+        assert!(!store.contains(&outboard.root()));
+        let mut resumed = partial(&store, &outboard);
+        assert_eq!(resumed.position(), GROUP_LEN as u64);
+        append(&mut resumed, &outboard, &data, 2);
+        assert_eq!(fs::read(resumed.commit().unwrap().path()).unwrap(), data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resuming_a_hard_link_never_truncates_the_other_file() {
+        let (dir, store) = store(1 << 20);
+        let data = sample(1, GROUP_LEN * 2);
+        let outboard = Outboard::create(&data).unwrap();
+        let unrelated = dir.path().join("unrelated");
+        fs::write(&unrelated, b"unchanged").unwrap();
+        fs::hard_link(&unrelated, store.0.partial_path(&outboard.root())).unwrap();
+        let mut download = partial(&store, &outboard);
+        append(&mut download, &outboard, &data, 2);
+        download.commit().unwrap();
+        assert_eq!(fs::read(unrelated).unwrap(), b"unchanged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_path_replacement_cannot_publish_or_chmod_an_unrelated_file() {
+        let (dir, store) = store(1 << 20);
+        let data = sample(1, GROUP_LEN);
+        let outboard = Outboard::create(&data).unwrap();
+        let mut download = partial(&store, &outboard);
+        append(&mut download, &outboard, &data, 1);
+        let unrelated = dir.path().join("unrelated");
+        fs::write(&unrelated, b"unchanged").unwrap();
+        remove(&download.path()).unwrap();
+        std::os::unix::fs::symlink(&unrelated, download.path()).unwrap();
+        assert!(matches!(
+            download.commit(),
+            Err(StoreError::UnsafeLayout(_))
+        ));
+        assert!(!store.contains(&outboard.root()));
+        assert!(!fs::metadata(&unrelated).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unchanged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_writes_do_not_follow_preexisting_links() {
+        let (dir, store) = store(1 << 20);
+        let hash = blake3::hash(b"pack");
+        let unrelated = dir.path().join("unrelated");
+        fs::write(&unrelated, b"unchanged").unwrap();
+        for temp in ["1.ltoc", "2.obao"] {
+            std::os::unix::fs::symlink(&unrelated, store.root().join(TMP_DIR).join(temp)).unwrap();
+        }
+        assert!(store.cache_manifest(&hash, b"manifest").is_err());
+        assert!(store.cache_outboard(&hash, b"tree").is_err());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn reopened_readonly_object_is_verified_before_a_cache_hit() {
+        let (dir, store) = store(1 << 20);
+        let data = sample(1, GROUP_LEN);
+        let outboard = Outboard::create(&data).unwrap();
+        let path = put(&store, &data).path();
+        drop(store);
+        remove(&path).unwrap();
+        fs::write(&path, sample(2, data.len())).unwrap();
+        set_read_only(&path).unwrap();
+        let store = LocalStore::open(dir.path().join("cas"), 1 << 20).unwrap();
+        let download = partial(&store, &outboard);
+        assert_eq!(download.position(), 0);
+        assert!(!store.contains(&outboard.root()));
+        assert!(!path.exists());
     }
 
     #[test]

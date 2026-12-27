@@ -241,6 +241,57 @@ fn only_one_worker_ever_gets_a_canary() {
 }
 
 #[test]
+fn assigning_checks_budget_and_tier_before_consuming_single_use_stock() {
+    let f = Fixture::new();
+    insert(&f, "small");
+    let mut large = canary("large");
+    large.job.schedule.min_memory_tier = MemoryTier::T2_32G;
+    assert!(f.store.insert_canary(large, T0).unwrap());
+    let assign = |id, mb| f.store.assign_canary_if_fits(id, "a", mb, T0).unwrap();
+    assert!(!assign("small", 4_095));
+    assert!(!assign("large", 16_384));
+    assert_eq!(outstanding(&f, "a"), None);
+    assert_eq!(ready(&f), ["large", "small"]);
+    assert!(assign("small", 4_096));
+    assert_eq!(ready(&f), ["large"]);
+    assert!(claim(&f, "small", "a", T0).is_some());
+}
+
+#[test]
+fn submitter_is_excluded_even_when_only_the_canary_remains() {
+    let f = Fixture::new();
+    let mut sample = canary("retained");
+    sample.job.payload.submitter_member_id = Some("Member-A".into());
+    assert!(f.store.insert_canary(sample, T0).unwrap());
+    assert!(!f.store.assign_canary("retained", "a", T0).unwrap());
+    assert!(f.store.assign_canary("retained", "b", T0).unwrap());
+    let lease = run(&f, "retained", "b", T0);
+    let payload = f.store.leased_payload(&lease.lease_ref(), "b", T0).unwrap();
+    assert!(payload.submitter_member_id.is_none());
+}
+
+#[test]
+fn parallel_claims_of_one_worker_only_take_one_sample_per_scope() {
+    let f = Fixture::new();
+    insert(&f, "one");
+    insert(&f, "two");
+    let wins = std::thread::scope(|scope| {
+        let workers = ["one", "two"].map(|id| {
+            let store = &f.store;
+            scope.spawn(move || store.assign_canary(id, "a", T0).unwrap())
+        });
+        workers.map(|worker| worker.join().unwrap())
+    });
+    assert_ne!(wins[0], wins[1]);
+    let assigned = outstanding(&f, "a").unwrap().canary_id;
+    let spare = ready(&f);
+    assert_eq!(spare.len(), 1);
+    assert_ne!(assigned, spare[0]);
+    assert!(f.store.conclude_canary(&assigned, T0).unwrap());
+    assert!(f.store.assign_canary(&spare[0], "a", T0).unwrap());
+}
+
+#[test]
 fn faults_and_lost_leases_return_the_canary_to_the_same_worker() {
     let f = Fixture::new();
     give(&f, "c", "a");
@@ -505,4 +556,39 @@ fn origins_are_passed_real_jobs_with_a_payload() {
     f.enqueue("waiting");
     assert_eq!(origins(10), ["new", "old"]);
     assert_eq!(origins(1), ["new"]);
+}
+
+#[test]
+fn origin_inventory_separates_unsigned_drafts_empty_scopes_and_damaged_payloads() {
+    let f = Fixture::new();
+    f.store.enqueue(job("draft", DRAFT), T0).unwrap();
+    let pass = WorkerReport::DraftPassed { detail: None };
+    f.submit(&f.run("a", T0), pass, T0).unwrap();
+    let origins = |cap, env| f.store.canary_origin_batch(LANE, cap, env, 10).unwrap();
+    assert_eq!(origins(DRAFT, "lean436"), (Vec::new(), 0));
+    assert_eq!(origins(FORMAL, "lean436"), (Vec::new(), 0));
+
+    f.enqueue("real");
+    let lease = f.run("a", T0);
+    f.submit(&lease, kproof(), T0).unwrap();
+    f.settle(&lease, Outcome::Passed, None, T0).unwrap();
+    assert_eq!(origins(FORMAL, "other"), (Vec::new(), 0));
+    assert_eq!(origins("lean4:l1-glue", "lean436"), (Vec::new(), 0));
+    assert_eq!(
+        origins(FORMAL, "lean436"),
+        (vec![payload("real", FORMAL)], 0)
+    );
+    let real = f.store.job(LANE, "real").unwrap().unwrap();
+    assert!(f
+        .store
+        .canary_content_in_use(&real.request.content_sha256)
+        .unwrap());
+    assert!(!f.store.canary_content_in_use(&sha("unused")).unwrap());
+    let file = f
+        .dir
+        .path()
+        .join("blobs/payloads")
+        .join(format!("{}.zst", real.payload_sha256));
+    std::fs::write(file, b"damaged").unwrap();
+    assert_eq!(origins(FORMAL, "lean436"), (Vec::new(), 1));
 }

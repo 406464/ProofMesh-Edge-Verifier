@@ -302,6 +302,35 @@ fn a_file_that_changes_during_the_check_is_not_accepted() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn checking_staged_bytes_rejects_links_and_fifos_even_for_refusals() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let proof = &fixture.proof;
+    let other = proof.path().with_extension("other");
+    fs::rename(proof.path(), &other).unwrap();
+    symlink(&other, proof.path()).unwrap();
+    assert!(!proof.is_unchanged(), "a symlink to the very same bytes");
+    assert!(KProof::open(proof.path(), proof.sha256()).is_err());
+    fs::remove_file(proof.path()).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(proof.path())
+        .status()
+        .unwrap()
+        .success());
+    assert!(!proof.is_unchanged());
+    let reply = sieve::Reply {
+        result: Err(KernelFailure::new(KernelFailureKind::ProofRejected, "bad")),
+        poisoned: false,
+    };
+    assert_eq!(
+        conclude(reply, proof, &["goal".into()]).unwrap_err().kind,
+        KernelFailureKind::Unavailable,
+    );
+}
+
 #[test]
 fn unusual_names_never_reach_the_kernel() {
     let fixture = Fixture::new();

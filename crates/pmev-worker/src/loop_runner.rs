@@ -159,6 +159,11 @@ impl JobControl {
         *lock(&self.deadline)
     }
 
+    fn lease_over(&self) -> bool {
+        Instant::now() >= self.deadline()
+            || matches!(self.stop_reason(), Some(Stop::LeaseLost | Stop::Cancelled))
+    }
+
     fn set_deadline(&self, deadline: Instant) {
         *lock(&self.deadline) = deadline;
     }
@@ -578,7 +583,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 trust_root_version: self.engine.trust_root_version(),
             };
             let wait = match self.client.heartbeat(&request) {
-                Ok(reply) => {
+                Ok(mut reply) => {
                     backoff.reset();
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
@@ -589,6 +594,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                         reply.trust_root_base_url.as_deref(),
                     );
                     if !reply.prewarm_packs.is_empty() {
+                        reply
+                            .prewarm_packs
+                            .retain(|pack| !pmev_cas::r2_fetcher::is_presigned_pack(pack));
                         let mut queue = lock(&self.prewarm_packs);
                         if *queue != reply.prewarm_packs {
                             self.prewarm_total
@@ -1137,6 +1145,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let Assigned {
             assignment,
             deadline,
+            r2_upload,
         } = assigned;
         let lease = assignment.lease.lease_ref();
         log!(
@@ -1158,11 +1167,17 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             let _done = Done(&control.done);
             scope.spawn(|| self.watch(&control));
             scope.spawn(|| self.renew_loop(&lease, &control));
-            self.drive(&assignment, &lease, &control)
+            self.drive(&assignment, &lease, &control, r2_upload)
         })
     }
 
-    fn drive(&self, job: &ClaimAssignment, lease: &LeaseRef, control: &JobControl) -> bool {
+    fn drive(
+        &self,
+        job: &ClaimAssignment,
+        lease: &LeaseRef,
+        control: &JobControl,
+        r2_upload: bool,
+    ) -> bool {
         let began = Instant::now();
         let prepared = match self.prepare(job, control) {
             Ok(ready) => ready,
@@ -1197,7 +1212,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 "result does not fit the capability",
             )
         };
-        self.submit(lease, control, began, submission);
+        self.submit(lease, control, began, submission, r2_upload);
         true
     }
 
@@ -1302,7 +1317,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                         FailureClass::Environment,
                         "the node gave up before running the job",
                     );
-                    self.submit(lease, control, Instant::now(), fault);
+                    self.submit(lease, control, Instant::now(), fault, false);
                     return;
                 }
                 _ => return,
@@ -1318,6 +1333,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         control: &JobControl,
         began: Instant,
         mut submission: Submission,
+        r2_upload: bool,
     ) {
         let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut chunks = ChunkedUpload::take(&mut submission);
@@ -1343,6 +1359,18 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 elapsed_ms,
                 result: (*submission.result).clone(),
             };
+            let direct = r2_upload
+                && matches!(&meta.result, EdgeResult::KproofUploaded(report) if !report.is_chunked());
+            if direct {
+                match self.submit_r2(control, &meta, &mut submission.attachments) {
+                    Ok(()) | Err(NotSent::LeaseOver) => return,
+                    Err(NotSent::Fault(class, detail)) => {
+                        log!("{}: direct upload failed: {detail}", lease.lease_id);
+                        submission = infra_fault(class, &detail);
+                        continue;
+                    }
+                }
+            }
             let encoded = match EncodedSubmission::new(&meta, &submission.attachments) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -1391,7 +1419,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let mut backoff = self.backoff();
         let give_up = || {
             let now = Instant::now();
-            now >= control.deadline() || self.leave_by().is_some_and(|end| now >= end)
+            control.lease_over() || self.leave_by().is_some_and(|end| now >= end)
         };
         loop {
             match self.client.submit(encoded, &give_up) {
@@ -1430,6 +1458,69 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         })
     }
 
+    /// 退出时只用一半时间续传，另一半留给上报放弃。
+    fn stopping_upload(&self) -> bool {
+        self.leave_by()
+            .is_some_and(|end| Instant::now() + self.settings.shutdown_submit / 2 >= end)
+    }
+
+    /// 失败后不把凭证重新放回中心的 multipart 通道。最多申请三次短效 PUT 授权，
+    /// PUT 成功后原样重发完成消息，仅在中心明确答复未收齐时才重新申请授权。
+    fn submit_r2(
+        &self,
+        control: &JobControl,
+        meta: &SubmitResultRequest,
+        attachments: &mut Vec<(&'static str, Vec<u8>)>,
+    ) -> Result<(), NotSent> {
+        use sha2::{Digest, Sha256};
+
+        control.set_phase(ExecutionPhase::ExportingKproof);
+        let environment = |detail: &str| NotSent::Fault(FailureClass::Environment, detail.into());
+        if !matches!(attachments.as_slice(), [(PART_KPROOF, _)]) {
+            return Err(environment("invalid certificate attachment"));
+        }
+        let body = Arc::new(attachments.remove(0).1);
+        let digest = hex::encode(Sha256::digest(body.as_slice()));
+        let mut backoff = self.backoff();
+        let halt = || control.lease_over() || self.stopping_upload();
+        let mut attempts = 0;
+        loop {
+            if control.lease_over() {
+                return Err(NotSent::LeaseOver);
+            }
+            if self.stopping_upload() {
+                return Err(environment("shutdown during certificate upload"));
+            }
+            attempts += 1;
+            let error = match self.client.upload_r2(meta, &body, &digest, &halt) {
+                Ok(complete) => match self.submit_encoded(&meta.lease, control, &complete) {
+                    None => return Ok(()),
+                    Some(code) => CallError::Edge(code),
+                },
+                Err(error) => error,
+            };
+            match error {
+                CallError::Edge(EdgeErrorCode::StaleLease) => return Err(NotSent::LeaseOver),
+                CallError::Edge(EdgeErrorCode::PayloadTooLarge) => {
+                    return Err(NotSent::Fault(
+                        FailureClass::ResourceLimit,
+                        CERTIFICATE_TOO_LARGE.into(),
+                    ));
+                }
+                CallError::Transient { .. } | CallError::Edge(EdgeErrorCode::IncompleteUpload)
+                    if attempts < 3 =>
+                {
+                    let until = Instant::now() + backoff.after(&error);
+                    while Instant::now() < until && !halt() {
+                        thread::sleep(TICK);
+                    }
+                }
+                _ if control.lease_over() => return Err(NotSent::LeaseOver),
+                _ => return Err(environment(&format!("cannot upload certificate: {error}"))),
+            }
+        }
+    }
+
     /// 逐块发送，直到服务端一块不缺。每次出错后先问进度，已收到的块不再发。
     fn send_chunks(
         &self,
@@ -1439,29 +1530,17 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     ) -> Result<(), NotSent> {
         control.set_phase(ExecutionPhase::ExportingKproof);
         let environment = |detail: String| NotSent::Fault(FailureClass::Environment, detail);
-        let lease_over = || {
-            Instant::now() >= control.deadline()
-                || matches!(
-                    control.stop_reason(),
-                    Some(Stop::LeaseLost | Stop::Cancelled)
-                )
-        };
-        // 退出时只用一半时间续传，另一半留给上报放弃。
-        let leaving = || {
-            self.leave_by()
-                .is_some_and(|end| Instant::now() + self.settings.shutdown_submit / 2 >= end)
-        };
-        let halt = || lease_over() || leaving();
+        let halt = || control.lease_over() || self.stopping_upload();
         let mut backoff = self.backoff();
         // Fresh upload (rounds == 0): start optimistically with chunk 0 to eliminate
         // one full cross-network probe RTT + SQLite write lock; probe only on resume.
         let mut next = (upload.rounds == 0).then_some(0);
         let mut buffer = Vec::new();
         loop {
-            if lease_over() {
+            if control.lease_over() {
                 return Err(NotSent::LeaseOver);
             }
-            if leaving() {
+            if self.stopping_upload() {
                 return Err(environment(
                     "the worker shut down before the certificate was uploaded".into(),
                 ));

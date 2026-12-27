@@ -387,6 +387,10 @@ impl P2pDirectory {
             return;
         }
         for pack in packs {
+            if pmev_cas::r2_fetcher::is_presigned_pack(pack) {
+                pack.p2p_peers.clear();
+                continue;
+            }
             pack.p2p_peers =
                 self.peers_for_pack(requester_worker_id, &pack.bao_root, now_ms, &has_pack);
         }
@@ -419,11 +423,16 @@ impl P2pDirectory {
                 })
                 .clone()
         };
-        for pack in &mut plan.base_packs {
-            pack.p2p_peers = lookup(&pack.bao_root);
-        }
-        for module in &mut plan.precompiled_modules {
-            module.pack.p2p_peers = lookup(&module.pack.bao_root);
+        for pack in plan.base_packs.iter_mut().chain(
+            plan.precompiled_modules
+                .iter_mut()
+                .map(|module| &mut module.pack),
+        ) {
+            if pmev_cas::r2_fetcher::is_presigned_pack(pack) {
+                pack.p2p_peers.clear();
+            } else {
+                pack.p2p_peers = lookup(&pack.bao_root);
+            }
         }
     }
 }
@@ -978,6 +987,25 @@ mod tests {
             plan.precompiled_modules[0].pack.p2p_peers,
             plan.precompiled_modules[1].pack.p2p_peers
         );
+
+        // A signed sidecar in an older deployment configuration is private
+        // even if the requester and a seeder have opted in.
+        let mut private = plan.clone();
+        private.base_packs[0]
+            .manifest_url
+            .push_str("?X-Amz-Signature=fixture");
+        for module in &mut private.precompiled_modules {
+            module.pack.dictionary_url =
+                Some("https://pack.example/dict?x-amz-signature=fixture".into());
+        }
+        dir.enrich_packs(&worker_id(2), &mut private.base_packs, 1_000, |_, _| true);
+        assert!(private.base_packs[0].p2p_peers.is_empty());
+        dir.enrich_dependency_plan(&worker_id(2), &mut private, 1_000, |_, _| true);
+        assert!(private.base_packs[0].p2p_peers.is_empty());
+        assert!(private
+            .precompiled_modules
+            .iter()
+            .all(|module| module.pack.p2p_peers.is_empty()));
 
         // Non-opted-in requester clears everything.
         dir.enrich_dependency_plan(&worker_id(99), &mut plan, 1_000, |_, _| true);

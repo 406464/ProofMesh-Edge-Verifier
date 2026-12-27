@@ -82,6 +82,7 @@ pub enum PackError {
 use PackError::Malformed;
 
 mod ledger;
+pub(crate) use ledger::open_no_follow;
 pub use ledger::{TrustRootLedger, TrustRootLedgerError};
 
 #[cfg(any(test, feature = "publisher"))]

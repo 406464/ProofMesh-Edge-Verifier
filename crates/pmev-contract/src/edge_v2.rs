@@ -52,6 +52,13 @@ pub const PATH_RENEW: &str = "/edge/v2/renew";
 pub const PATH_DECLINE: &str = "/edge/v2/decline";
 pub const PATH_SUBMIT_RESULT: &str = "/edge/v2/submit-result";
 pub const PATH_KPROOF_CHUNK: &str = "/edge/v2/kproof-chunk";
+/// Optional transport, advertised on claims only. Older clients can always
+/// continue using the ordinary multipart and chunk routes.
+pub const PATH_KPROOF_UPLOAD_TICKET: &str = "/edge/v2/kproof-upload-ticket";
+pub const PATH_KPROOF_UPLOAD_COMPLETE: &str = "/edge/v2/kproof-upload-complete";
+pub const HEADER_KPROOF_UPLOAD: &str = "x-pmev-kproof-upload";
+pub const KPROOF_UPLOAD_R2_PUT_V1: &str = "r2-put-v1";
+pub const KPROOF_UPLOAD_SHA256_HEADER: &str = "x-amz-meta-sha256";
 
 /// Zero-breakage HTTP response header advertising accepted `.kproof` blob encodings
 /// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).
@@ -891,7 +898,7 @@ impl P2pPeer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackRef {
     pub pack_id: String,
@@ -906,6 +913,19 @@ pub struct PackRef {
     pub dictionary_url: Option<String>,
     #[serde(default)]
     pub p2p_peers: Vec<P2pPeer>,
+}
+
+// Presigned URLs are temporary bearer credentials. Even a malformed URL may
+// carry a credential. Do not try to redact it by parsing it.
+impl fmt::Debug for PackRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackRef")
+            .field("pack_id", &self.pack_id)
+            .field("bao_root", &self.bao_root)
+            .field("size", &self.size)
+            .field("manifest_size", &self.manifest_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PackRef {
@@ -1497,6 +1517,86 @@ edge_message!(SubmitResultResponse, 16 * 1024, |m| {
         m.retain_kproof_until_ms.is_none() || m.disposition == SubmitDisposition::AwaitingQuorum,
         "retention only applies to quorum results",
     )
+});
+
+// ---------------------------------------------------------- private uploads
+
+/// The digest of the wire representation is independent of the digest of
+/// the decoded KProof. The server derives the object key, never the worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KproofUploadTicketRequest {
+    pub protocol_version: u16,
+    pub worker_id: String,
+    pub lease: LeaseRef,
+    pub kproof: KproofReport,
+    pub encoded_sha256: String,
+}
+
+fn validate_direct_upload(report: &KproofReport, digest: &str) -> Result<(), ProtocolError> {
+    report.validate()?;
+    check(!report.is_chunked(), "large certificate requires chunking")?;
+    check(
+        is_hex(digest, 64)
+            && (report.encoding != BlobEncoding::Identity || report.kproof_sha256 == digest),
+        "invalid encoded_sha256",
+    )
+}
+
+edge_message!(KproofUploadTicketRequest, 16 * 1024, |m| {
+    check(is_valid_edge_worker_id(&m.worker_id), "invalid worker_id")?;
+    m.lease.validate()?;
+    validate_direct_upload(&m.kproof, &m.encoded_sha256)
+});
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KproofUploadTicketResponse {
+    pub protocol_version: u16,
+    pub upload_id: String,
+    /// PUT exactly the declared encoded bytes with Content-Length and
+    /// KPROOF_UPLOAD_SHA256_HEADER. No edge token is ever sent to this URL.
+    pub put_url: String,
+    pub expires_at_ms: u64,
+}
+
+impl fmt::Debug for KproofUploadTicketResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KproofUploadTicketResponse")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+edge_message!(KproofUploadTicketResponse, 16 * 1024, |m| {
+    check(is_hex(&m.upload_id, 64), "invalid upload_id")?;
+    check(m.expires_at_ms > 0, "invalid upload expiry")?;
+    check(
+        is_valid_artifact_url(&m.put_url) && !m.put_url.contains('#'),
+        "invalid upload URL",
+    )
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KproofUploadCompleteRequest {
+    pub protocol_version: u16,
+    pub submit: SubmitResultRequest,
+    pub upload_id: String,
+    pub encoded_sha256: String,
+}
+
+edge_message!(KproofUploadCompleteRequest, 16 * 1024, |m| {
+    check(
+        m.submit.protocol_version == EDGE_PROTOCOL_VERSION,
+        "invalid submit version",
+    )?;
+    m.submit.validate()?;
+    check(is_hex(&m.upload_id, 64), "invalid upload_id")?;
+    let EdgeResult::KproofUploaded(report) = &m.submit.result else {
+        return Err(ProtocolError::new("expected a kproof result"));
+    };
+    validate_direct_upload(report, &m.encoded_sha256)
 });
 
 // ------------------------------------------------------------- kproof-chunk

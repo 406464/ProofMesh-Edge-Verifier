@@ -347,7 +347,23 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Connection, &mut WriterCtx) -> Result<T> + Send + 'static,
     {
-        self.unless_damaged(|| self.inner.writer.submit(durability, f))
+        self.write_with_lease_budget(durability, 1, f)
+    }
+
+    /// Reserve numbers for every lease this operation might create before the
+    /// writer begins the transaction. Most operations need at most one, but the
+    /// reaper may need a separate signing lease for each overdue job.
+    pub(crate) fn write_with_lease_budget<T, F>(
+        &self,
+        durability: Durability,
+        lease_budget: u32,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection, &mut WriterCtx) -> Result<T> + Send + 'static,
+    {
+        self.unless_damaged(|| self.inner.writer.submit(durability, lease_budget, f))
     }
 
     /// Whether SQLite found the database damaged since it was opened. All calls fail with
@@ -739,6 +755,7 @@ pub(crate) enum Durability {
 
 trait WriteOp: Send {
     fn durability(&self) -> Durability;
+    fn lease_budget(&self) -> u32;
     /// Returns whether the changes should be kept.
     fn run(&mut self, conn: &Connection, ctx: &mut WriterCtx) -> bool;
     fn finish(self: Box<Self>, commit: Result<()>);
@@ -746,6 +763,7 @@ trait WriteOp: Send {
 
 struct Op<T, F> {
     durability: Durability,
+    lease_budget: u32,
     action: Option<F>,
     outcome: Option<Result<T>>,
     reply: SyncSender<Result<T>>,
@@ -758,6 +776,10 @@ where
 {
     fn durability(&self) -> Durability {
         self.durability
+    }
+
+    fn lease_budget(&self) -> u32 {
+        self.lease_budget
     }
 
     fn run(&mut self, conn: &Connection, ctx: &mut WriterCtx) -> bool {
@@ -815,7 +837,7 @@ impl Writer {
         })
     }
 
-    fn submit<T, F>(&self, durability: Durability, action: F) -> Result<T>
+    fn submit<T, F>(&self, durability: Durability, lease_budget: u32, action: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Connection, &mut WriterCtx) -> Result<T> + Send + 'static,
@@ -825,6 +847,7 @@ impl Writer {
         queue
             .send(Box::new(Op {
                 durability,
+                lease_budget,
                 action: Some(action),
                 outcome: None,
                 reply,
@@ -882,7 +905,9 @@ impl WriterLoop {
     }
 
     fn commit(&mut self, batch: &mut [Box<dyn WriteOp>]) -> Result<()> {
-        self.reserve_lease_numbers(batch.len() as u64)?;
+        // At most MAX_BATCH u32 budgets, so their sum fits in u64.
+        let count = batch.iter().map(|op| u64::from(op.lease_budget())).sum();
+        self.reserve_lease_numbers(count)?;
         let full = batch.iter().any(|op| op.durability() == Durability::Full);
         self.set_durability(if full {
             Durability::Full
@@ -931,8 +956,8 @@ impl WriterLoop {
         Ok(())
     }
 
-    /// Each operation takes at most one number. The watermark is synced before any
-    /// number below it is used, so none repeats even after a power loss.
+    /// Sync the watermark before any number below it is used so none repeats
+    /// even after a power loss.
     fn reserve_lease_numbers(&mut self, count: u64) -> Result<()> {
         if self.ctx.lease_seq_reserved - self.ctx.next_lease_seq >= count {
             return Ok(());
@@ -940,7 +965,7 @@ impl WriterLoop {
         let raised = self
             .ctx
             .lease_seq_reserved
-            .checked_add(LEASE_BLOCK)
+            .checked_add(LEASE_BLOCK.max(count))
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| StoreError::DatabaseCorrupt("lease numbers exhausted".into()))?;
         self.set_durability(Durability::Full)?;
@@ -956,6 +981,32 @@ impl WriterLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_of_signing_leases_can_cross_the_durable_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        // Leave exactly one number available. Reserving one per writer operation
+        // used to trip the database damage latch on the second deadline.
+        let boundary = store
+            .write(Durability::Full, |_, ctx| {
+                ctx.next_lease_seq = ctx.lease_seq_reserved - 1;
+                Ok(ctx.lease_seq_reserved)
+            })
+            .unwrap();
+        let numbers = store
+            .write_with_lease_budget(Durability::Full, 2, |_, ctx| {
+                Ok([ctx.take_lease_seq()?, ctx.take_lease_seq()?])
+            })
+            .unwrap();
+        assert_eq!(numbers, [boundary - 1, boundary]);
+        drop(store);
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let next = store
+            .write(Durability::Normal, |_, ctx| ctx.take_lease_seq())
+            .unwrap();
+        assert!(next > numbers[1]);
+    }
 
     #[test]
     fn reader_progress_handler_aborts_runaway_query_as_read_timeout() {
