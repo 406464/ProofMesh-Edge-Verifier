@@ -1,6 +1,6 @@
 # Host 联调
 
-`tools/host-e2e` 用上游真实的 `pm-service` 客户端和 `pm-router` 路由对本仓的 `pmev-server` 发请求，两边都在本机回环端口上运行。结果于 2026-12-25 实测，上游提交为 `42f7ba38ac8bab770290655664d4553bd2bb08de`。
+`tools/host-e2e` 用上游真实的 `pm-service` 客户端和 `pm-router` 路由对本仓的 `pmev-server` 发请求，两边都在本机回环端口上运行。2026-12-27 分别验证了 4.2.1（`42f7ba38`）和预发站当时使用的 [4.3.1 提交](https://github.com/ProofMesh-org/ProofMesh/commit/c89f5674131ca15cafc5ac4e54092f97b6077ed6)，两轮各 10 项通过。当前固定 4.3.1。它的隔离回调要求直连回环对端，测试用真实套接字提供连接信息，并核对路由交给账户服务的成员 ID。见 [D56](DECISIONS.md)。
 
 ## 运行
 

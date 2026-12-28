@@ -18,6 +18,8 @@ use url::{Host, Url};
 
 use crate::config::Token;
 
+mod r2;
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// 长轮询之外留给网络和服务端的时间。
@@ -128,6 +130,8 @@ fn random_u64() -> u64 {
 pub struct Assigned {
     pub assignment: ClaimAssignment,
     pub deadline: Instant,
+    /// 只使用本次领单响应协商的传输方式，其他槽位与后续心跳不会覆盖它。
+    pub r2_upload: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +144,7 @@ pub struct Renewed {
 /// 保留 `&[(&'static str, Vec<u8>)]` 签名以零侵入兼容 `loop_runner.rs`；重发时逐字节相同。
 #[derive(Debug, Clone)]
 pub struct EncodedSubmission {
+    path: &'static str,
     content_type: String,
     segments: Arc<Vec<Vec<u8>>>,
     total_len: usize,
@@ -155,14 +160,18 @@ impl EncodedSubmission {
             .iter()
             .map(|(name, bytes)| (*name, bytes.as_slice()))
             .collect();
-        Ok(Self::multipart_owned(meta_bytes, &blobs))
+        Ok(Self::multipart_owned(
+            PATH_SUBMIT_RESULT,
+            meta_bytes,
+            &blobs,
+        ))
     }
 
     fn multipart(meta: &[u8], blobs: &[(&str, &[u8])]) -> Self {
-        Self::multipart_owned(meta.to_vec(), blobs)
+        Self::multipart_owned(PATH_KPROOF_CHUNK, meta.to_vec(), blobs)
     }
 
-    fn multipart_owned(meta: Vec<u8>, blobs: &[(&str, &[u8])]) -> Self {
+    fn multipart_owned(path: &'static str, meta: Vec<u8>, blobs: &[(&str, &[u8])]) -> Self {
         let boundary = loop {
             let candidate = format!("pmev-{:016x}{:016x}", random_u64(), random_u64());
             let taken = |bytes: &[u8]| {
@@ -196,6 +205,7 @@ impl EncodedSubmission {
         segments.push(format!("--{boundary}--\r\n").into_bytes());
         let total_len: usize = segments.iter().map(Vec::len).sum();
         Self {
+            path,
             content_type: format!("multipart/form-data; boundary={boundary}"),
             segments: Arc::new(segments),
             total_len,
@@ -289,6 +299,7 @@ struct Reply {
     status: u16,
     server_ms: Option<u64>,
     at: Instant,
+    r2_upload: bool,
 }
 
 impl Reply {
@@ -313,8 +324,10 @@ pub struct EdgeClient {
     /// Split-Plane Control Agent: dedicated to heartbeat/claim/start/renew/decline
     /// so slow WAN `.kproof` uploads never cause HOL starvation on 10s renew deadlines.
     control_agent: ureq::Agent,
-    /// Split-Plane Data Agent: dedicated to `submit-result` and `kproof-chunk` uploads.
+    /// Data agent for submissions, certificate chunks and direct-upload metadata.
     data_agent: ureq::Agent,
+    /// 本机显式固定的 R2 源。独立的连接池只接触对象存储。
+    r2: Option<r2::UploadTarget>,
     /// Dynamic capability learned from `X-PMEV-Accept-Kproof-Encoding` on heartbeat/claim.
     /// Defaults to `false` for zero-breakage automatic downgrade on older Centers.
     accepts_kproof_z2: Arc<AtomicBool>,
@@ -374,6 +387,7 @@ impl EdgeClient {
         Ok(Self {
             control_agent: make_agent(),
             data_agent: make_agent(),
+            r2: None,
             accepts_kproof_z2: Arc::new(AtomicBool::new(false)),
             base: url.as_str().trim_end_matches('/').to_owned(),
             authorization: format!("Bearer {}", token.expose()),
@@ -433,6 +447,7 @@ impl EdgeClient {
         Ok(Some(Assigned {
             assignment,
             deadline,
+            r2_upload: reply.r2_upload,
         }))
     }
 
@@ -498,12 +513,7 @@ impl EdgeClient {
         submission: &EncodedSubmission,
         abort: &dyn Fn() -> bool,
     ) -> Result<SubmitResultResponse, CallError> {
-        let reply = self.upload(
-            PATH_SUBMIT_RESULT,
-            submission,
-            SubmitResultResponse::MAX_BYTES,
-            abort,
-        )?;
+        let reply = self.upload(submission, SubmitResultResponse::MAX_BYTES, abort)?;
         decode(&reply)
     }
 
@@ -531,12 +541,7 @@ impl EdgeClient {
             .map(|(_, bytes)| (PART_CHUNK, *bytes))
             .collect();
         let encoded = EncodedSubmission::multipart(&encode(&request)?, &blobs);
-        let reply = self.upload(
-            PATH_KPROOF_CHUNK,
-            &encoded,
-            KproofChunkResponse::MAX_BYTES,
-            abort,
-        )?;
+        let reply = self.upload(&encoded, KproofChunkResponse::MAX_BYTES, abort)?;
         let missing = decode::<KproofChunkResponse>(&reply)?.missing;
         // 升序已由契约检查。
         if missing
@@ -552,28 +557,41 @@ impl EdgeClient {
 
     fn upload(
         &self,
-        path: &str,
         encoded: &EncodedSubmission,
         max_reply: usize,
         abort: &dyn Fn() -> bool,
     ) -> Result<Reply, CallError> {
         let sending = Duration::from_secs(encoded.total_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);
-        let aborted = Arc::new(AtomicBool::new(false));
-        let (answer, answered) = mpsc::channel();
-        let (client, path, encoded) = (self.clone(), path.to_owned(), encoded.clone());
-        let flag = Arc::clone(&aborted);
-        let op: UploadOp = Box::new(move || {
-            let mut reader = SegmentedAbortable::new(&encoded.segments, &flag);
-            let _ = answer.send(client.post_reader(
+        let (client, encoded) = (self.clone(), encoded.clone());
+        Self::run_upload(abort, move |flag| {
+            let mut reader = SegmentedAbortable::new(&encoded.segments, flag);
+            client.post_reader(
                 &client.data_agent,
-                &path,
+                encoded.path,
                 &encoded.content_type,
                 encoded.total_len,
                 &mut reader,
                 Duration::from_secs(60) + sending,
                 CALL_TIMEOUT,
                 max_reply,
-            ));
+            )
+        })
+    }
+
+    fn run_upload<T: Send + 'static>(
+        abort: &dyn Fn() -> bool,
+        send: impl FnOnce(&AtomicBool) -> Result<T, CallError> + Send + 'static,
+    ) -> Result<T, CallError> {
+        if abort() {
+            return Err(CallError::transient("upload aborted"));
+        }
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (answer, answered) = mpsc::channel();
+        let flag = Arc::clone(&aborted);
+        let op: UploadOp = Box::new(move || {
+            if !flag.load(Ordering::SeqCst) {
+                let _ = answer.send(send(&flag));
+            }
         });
         if let Err(mpsc::TrySendError::Full(op) | mpsc::TrySendError::Disconnected(op)) =
             upload_op_pool().try_send(op)
@@ -581,7 +599,9 @@ impl EdgeClient {
             thread::Builder::new()
                 .name("upload-overflow".into())
                 .spawn(op)
-                .map_err(|error| CallError::transient(format!("upload thread: {}", error.kind())))?;
+                .map_err(|error| {
+                    CallError::transient(format!("upload thread: {}", error.kind()))
+                })?;
         }
         loop {
             match answered.recv_timeout(ABORT_POLL) {
@@ -654,13 +674,19 @@ impl EdgeClient {
         receive: Duration,
         max_reply: usize,
     ) -> Result<Reply, CallError> {
-        let response = agent
+        let request = agent
             .post(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
             .header(header::CONTENT_TYPE, content_type)
             // 从 `Read` 发送时 ureq 不知道长度，不写明就会改用分块传输编码。
             .header(header::CONTENT_LENGTH, content_len)
-            .header(header::ACCEPT_ENCODING, "zstd, identity")
+            .header(header::ACCEPT_ENCODING, "zstd, identity");
+        let request = if path == PATH_CLAIM {
+            request.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1)
+        } else {
+            request
+        };
+        let response = request
             .config()
             .timeout_send_request(Some(respond))
             .timeout_send_body(Some(respond))
@@ -672,6 +698,13 @@ impl EdgeClient {
             .map_err(|error| CallError::transient(describe(&error)))?;
         let at = Instant::now();
         let status = response.status().as_u16();
+        let r2_upload = self.r2.is_some()
+            && path == PATH_CLAIM
+            && status == 200
+            && response
+                .headers()
+                .get(HEADER_KPROOF_UPLOAD)
+                .is_some_and(|value| value == KPROOF_UPLOAD_R2_PUT_V1);
         if status == 200 && matches!(path, PATH_HEARTBEAT | PATH_CLAIM) {
             let negotiated = response
                 .headers()
@@ -718,12 +751,10 @@ impl EdgeClient {
         let bytes = if is_zstd {
             match read {
                 Ok(_) if raw.is_empty() => Ok(Vec::new()),
-                Ok(_) if raw.len() as u64 > wire_limit => {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "compressed reply too large",
-                    ))
-                }
+                Ok(_) if raw.len() as u64 > wire_limit => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "compressed reply too large",
+                )),
                 Ok(_) => match zstd::stream::read::Decoder::new(&raw[..]) {
                     Ok(mut dec) => {
                         if let Err(err) = dec.window_log_max(24) {
@@ -743,8 +774,9 @@ impl EdgeClient {
             read.map(|_| raw)
         };
         if matches!(status, 200 | 204) {
-            let bytes = bytes
-                .map_err(|error| CallError::transient(format!("reading reply: {}", error.kind())))?;
+            let bytes = bytes.map_err(|error| {
+                CallError::transient(format!("reading reply: {}", error.kind()))
+            })?;
             if bytes.len() as u64 > limit {
                 return Err(CallError::Protocol("reply is too large".into()));
             }
@@ -753,6 +785,7 @@ impl EdgeClient {
                 status,
                 server_ms,
                 at,
+                r2_upload,
             });
         }
         let err_bytes = bytes.unwrap_or_default();
@@ -940,6 +973,7 @@ mod tests {
             status: 200,
             server_ms,
             at,
+            r2_upload: false,
         };
         // 本机时钟与服务端差了几十年也不影响剩余时间。
         assert_eq!(

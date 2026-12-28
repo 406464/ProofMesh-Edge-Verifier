@@ -253,6 +253,7 @@ pub fn oom(next: Option<MemoryTier>) -> WorkerReport {
         next: next.map_or(ResourceDecision::Finish, |preferred_tier| {
             ResourceDecision::Retry {
                 min_tier: MemoryTier::T1_16G,
+                min_offer_mb: 0,
                 preferred_tier,
                 trusted_only: false,
             }

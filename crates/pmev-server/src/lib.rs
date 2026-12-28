@@ -15,6 +15,7 @@ pub mod http_util;
 pub mod internal_api;
 pub mod metrics;
 pub mod plans;
+pub mod r2;
 pub mod scheduling;
 pub mod shadow;
 pub mod statement_compiler;

@@ -18,6 +18,7 @@ fn decide(
         detail: "oom".into(),
         next: ResourceDecision::Retry {
             min_tier,
+            min_offer_mb: 0,
             preferred_tier,
             trusted_only,
         },
@@ -28,6 +29,14 @@ fn decide(
 
 fn waiting(f: &Fixture, now: u64) -> Vec<WaitingJob> {
     f.store.waiting_jobs(LANE, None, 100, now).unwrap()
+}
+
+fn run_full_t1(f: &Fixture, worker: &str) -> JobLease {
+    let mut wants = filter(worker);
+    wants.memory_cap_mb = MemoryTier::T1_FULL_RAM_MB / 2;
+    let lease = f.store.claim(wants, T0).unwrap().unwrap().lease;
+    f.store.start(&lease.lease_ref(), worker, TTL, T0).unwrap();
+    lease
 }
 
 #[test]
@@ -88,7 +97,9 @@ fn exclusion_and_trusted_only_survive_a_restart() {
 #[test]
 fn decisions_can_only_tighten() {
     let f = Fixture::new();
-    f.store.register_worker(profile("t2", T2), T0).unwrap();
+    let mut machine = profile("t2", T2);
+    machine.sandbox_cap_ram_mb = T2.sandbox_ram_mb();
+    f.store.register_worker(machine, T0).unwrap();
     f.enqueue("r");
     let tiers = || {
         let state = f.store.escalation(LANE, "r").unwrap().unwrap();
@@ -98,7 +109,7 @@ fn decisions_can_only_tighten() {
         let result = f.submit(lease, report, T0);
         assert!(matches!(result, Err(StoreError::Invalid(_))), "{result:?}");
     };
-    let lease = f.run("a", T0);
+    let lease = run_full_t1(&f, "a");
     refused(&lease, report(T3, false, true, "s"));
     refused(&lease, report(T2, false, true, ""));
     refused(&lease, report(T2, false, true, &"s".repeat(16 * 1_024 + 1)));
@@ -110,19 +121,65 @@ fn decisions_can_only_tighten() {
     refused(&lease, report(T1, true, false, "s"));
     refused(&lease, report(T3, false, false, "s"));
     refused(&lease, decide(T3, T2, true, false, "s"));
+    // The center's first T2 lease is only 4096 MiB. Even a trusted node
+    // cannot use one small slot to rule out the entire tier.
+    refused(&lease, decide(T3, T3, true, false, "small"));
     // The same again: free, but not at once for the same worker.
     f.submit(&lease, report(T2, true, false, "s2"), T0).unwrap();
     assert_eq!(f.store.claim(trusted("t2"), T0), Ok(None), "backing off");
     assert_eq!(tiers(), (T1, T2, 1));
 
-    // A trusted node needs nobody to confirm it.
-    let lease = f.run_trusted("t2", T0 + TTL);
+    // A trusted node with the full T2 budget needs no second reporter.
+    let mut whole = trusted("t2");
+    whole.memory_cap_mb = T2.sandbox_ram_mb();
+    let lease = f.store.claim(whole, T0 + TTL).unwrap().unwrap().lease;
+    f.store
+        .start(&lease.lease_ref(), "t2", TTL, T0 + TTL)
+        .unwrap();
     f.submit(&lease, decide(T3, T3, true, false, "s3"), T0 + TTL)
         .unwrap();
     assert_eq!(tiers(), (T3, T3, 2));
     let state = f.store.escalation(LANE, "r").unwrap().unwrap();
     assert_eq!(state.excluded_members, [""; 0]);
     assert_eq!(f.attempts("r"), 0);
+}
+
+#[test]
+fn a_small_and_a_full_offer_on_different_tiers_do_not_rule_out_t1() {
+    for reverse in [false, true] {
+        let f = Fixture::new();
+        f.store
+            .register_worker(profile("small-t2", T2), T0)
+            .unwrap();
+        f.enqueue("r");
+        let start = |small| {
+            if small {
+                f.run("small-t2", T0)
+            } else {
+                run_full_t1(&f, "a")
+            }
+        };
+        let first = start(reverse);
+        f.submit(&first, report(T2, false, true, "first"), T0)
+            .unwrap();
+        let second = start(!reverse);
+        assert!(matches!(
+            f.submit(&second, decide(T2, T2, false, true, "second"), T0),
+            Err(StoreError::Invalid(_))
+        ));
+        let mut keep = report(T2, false, true, "second");
+        if let WorkerReport::OomExceededTier {
+            next: ResourceDecision::Retry { min_offer_mb, .. },
+            ..
+        } = &mut keep
+        {
+            *min_offer_mb = 4_097;
+        }
+        f.submit(&second, keep, T0).unwrap();
+        let after = &waiting(&f, T0)[0];
+        assert_eq!((after.min_tier, after.est_peak_ram_mb), (T1, 4_097));
+        assert_eq!(f.attempts("r"), 0);
+    }
 }
 
 /// Decision D35. One false report used to take the job from everybody of that tier.
@@ -133,7 +190,7 @@ fn one_member_cannot_move_a_job_out_of_reach() {
     twin.member_id = "MEMBER-A".into();
     f.store.register_worker(twin, T0).unwrap();
     f.enqueue("r");
-    let lease = f.run("a", T0);
+    let lease = run_full_t1(&f, "a");
     let answer = f.submit(&lease, report(T2, false, true, "s"), T0);
     assert_eq!(answer, Ok(SubmitOutcome::Escalated { tier: T2 }));
     let f = f.reopen();
@@ -142,7 +199,7 @@ fn one_member_cannot_move_a_job_out_of_reach() {
     assert_eq!(f.try_claim("a2", T0 + 1_000 * TTL), None, "excluded");
 
     // Another honest node of the same size may try, and confirm.
-    let lease = f.run("b", T0);
+    let lease = run_full_t1(&f, "b");
     f.submit(&lease, decide(T2, T2, false, true, "s"), T0)
         .unwrap();
     let job = &waiting(&f, T0)[0];
@@ -158,11 +215,65 @@ fn a_member_does_not_confirm_itself() {
     twin.member_id = "MEMBER-A".into();
     f.store.register_worker(twin, T0).unwrap();
     f.enqueue("r");
-    let lease = f.run("a", T0);
+    let lease = run_full_t1(&f, "a");
     f.submit(&lease, report(T2, false, false, "s"), T0).unwrap();
-    let lease = f.run("a2", T0);
+    let lease = run_full_t1(&f, "a2");
     let answer = f.submit(&lease, decide(T2, T2, false, true, "s"), T0);
     assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+}
+
+#[test]
+fn a_confirmed_offer_floor_is_fenced_and_checked_before_the_claim_limit() {
+    let f = Fixture::new();
+    f.enqueue("r");
+    let floor = |min_offer_mb| WorkerReport::OomExceededTier {
+        detail: "oom".into(),
+        next: ResourceDecision::Retry {
+            min_tier: T1,
+            min_offer_mb,
+            preferred_tier: T2,
+            trusted_only: false,
+        },
+        exclude_member: true,
+        state: "s".into(),
+    };
+    let lease = f.run("a", T0);
+    assert!(matches!(
+        f.submit(&lease, floor(4_097), T0),
+        Err(StoreError::Invalid(_))
+    ));
+    f.submit(&lease, floor(0), T0).unwrap();
+    let lease = f.run("b", T0);
+    // Neither lease was large enough to rule out T1 or even a 4097 MiB offer.
+    for invalid in [decide(T2, T2, false, true, "s"), floor(4_098)] {
+        assert!(matches!(
+            f.submit(&lease, invalid, T0),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    f.submit(&lease, floor(4_097), T0).unwrap();
+    let f = f.reopen();
+    assert_eq!(waiting(&f, T0)[0].est_peak_ram_mb, 4_097);
+    assert!(f.try_claim("c", T0).is_none());
+    let mut named = trusted("c");
+    named.request_id = Some("r".into());
+    assert!(f.store.claim(named.clone(), T0).unwrap().is_none());
+    assert_eq!(f.store.claim_and_start(named.clone(), TTL, T0), Ok(None));
+    assert_eq!(f.attempts("r"), 0);
+    f.enqueue("fits");
+    let jobs = f.store.candidates(&filter("c"), T0, 1).unwrap();
+    assert_eq!(jobs[0].request_id, "fits");
+    let started = f
+        .store
+        .claim_and_start(filter("d"), TTL, T0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.lease.request_id, "fits");
+    assert_eq!(f.attempts("fits"), 1);
+    named.memory_cap_mb = 4_097;
+    let job = f.store.claim(named, T0).unwrap().unwrap();
+    assert_eq!((job.lease.request_id.as_str(), job.lease.attempt), ("r", 1));
+    assert_eq!(job.lease.epoch, 3);
 }
 
 #[test]

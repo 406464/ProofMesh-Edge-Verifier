@@ -435,7 +435,7 @@ impl Runner for platform::Sandbox {
 
 #[derive(Debug, Clone)]
 pub struct CompilerLimits {
-    /// Also given to Lean itself as `-M`.
+    /// Hard OS sandbox budget. Lean also counts shared, mapped library pages.
     pub memory_bytes: u64,
     pub threads: u16,
     pub compile_timeout: Duration,
@@ -644,7 +644,9 @@ impl CenterCompiler {
         let mut args: Vec<OsString> = LEAN_OPTIONS.iter().map(Into::into).collect();
         args.extend([
             "-M".into(),
-            (self.limits.memory_bytes / MIB).to_string().into(),
+            pmev_sandbox::limits::lean_rss_limit_mb(self.limits.memory_bytes / MIB)
+                .to_string()
+                .into(),
             "-j".into(),
             self.limits.threads.to_string().into(),
             "--stdin".into(),
@@ -660,6 +662,7 @@ impl CenterCompiler {
         key.add(&install.identity);
         key.add(environment_id.as_bytes());
         key.add(SUBMISSION_MODULE.as_bytes());
+        key.add(&self.limits.memory_bytes.to_le_bytes());
         for arg in self.lean_args() {
             key.add(arg.as_encoded_bytes());
         }
@@ -684,11 +687,18 @@ impl CenterCompiler {
     /// freezes inside `cmdState.scopes[0].opts`. Because Lean reuses baked-in `.snap` options
     /// instead of re-applying `-D...` flags on `--incr-load`, `self.lean_args()` MUST match
     /// verbatim between `build_header_snapshot` and `build`, and MUST be included in this key.
-    fn header_key(&self, install: &LeanInstall, environment_id: &str, import_header: &str) -> [u8; 32] {
+    fn header_key(
+        &self,
+        install: &LeanInstall,
+        environment_id: &str,
+        import_header: &str,
+    ) -> [u8; 32] {
         let mut key = Fields::new(b"pmev-frozen-header-v2");
         key.add(&install.identity);
         key.add(environment_id.as_bytes());
         key.add(SUBMISSION_MODULE.as_bytes());
+        // As for a full statement, different sandbox budgets can produce the same Lean -M.
+        key.add(&self.limits.memory_bytes.to_le_bytes());
         for arg in self.lean_args() {
             key.add(arg.as_encoded_bytes());
         }
@@ -1048,7 +1058,7 @@ enum LookupAction {
 }
 
 /// Bounded LRU + single-flight cache of verified center-built `--incr-header-save` snapshots,
-/// keyed strictly by exact `(install.identity, env_id, lean_args, canonical_import_block)`.
+/// keyed by install identity, environment, module, sandbox budget, Lean arguments and exact imports.
 struct HeaderSnapshotCache {
     limit: usize,
     clock: u64,

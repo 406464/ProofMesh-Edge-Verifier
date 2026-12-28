@@ -25,6 +25,7 @@ use pmev_contract::edge_v2::{
     module_key64, CacheReport, CustodyChallenge, HeartbeatRequest, OomReport, OomTrigger, PackRef,
     TrustState,
 };
+use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_contract::tier::MemoryTier;
 use pmev_scheduler::chbl_router::{Closure, JobDemand, ModuleWeight, NodeSpec, Offer, Router};
 use pmev_scheduler::custody::{Answer, CustodyLedger, GroupFile, SlicePlan, Verdict};
@@ -100,6 +101,8 @@ pub struct Pick {
     pub worker_id: String,
     pub lane_id: String,
     pub request_id: String,
+    /// The selected job's capability matters when a worker offers both L1 modes.
+    pub is_draft: bool,
 }
 
 /// The files of one module of a pack, held to check custody answers.
@@ -668,17 +671,21 @@ impl Scheduler {
         let cancel = Arc::new(AtomicBool::new(false));
         loop {
             let (this, index, stop) = (self.clone(), index.clone(), cancel.clone());
-            let work = tokio::task::spawn_blocking(move || this.refresh_references(&index, stop));
-            let next = async {
-                let _ = work.await;
-                tokio::time::sleep(REFERENCE_INTERVAL).await;
-            };
+            let mut work =
+                tokio::task::spawn_blocking(move || this.refresh_references(&index, stop));
             tokio::select! {
-                _ = shutdown.wait_for(|stop| *stop) => {
+                () = crate::http_util::stopped(&mut shutdown) => {
                     cancel.store(true, Ordering::Relaxed);
+                    // Scheduler owns a Store. A detached refresh would keep
+                    // SQLite locked even after graceful shutdown has finished.
+                    let _ = work.await;
                     return;
                 }
-                () = next => {}
+                _ = &mut work => {}
+            }
+            tokio::select! {
+                () = crate::http_util::stopped(&mut shutdown) => return,
+                () = tokio::time::sleep(REFERENCE_INTERVAL) => {}
             }
         }
     }
@@ -687,15 +694,22 @@ impl Scheduler {
         let Some(references) = &self.references else {
             return;
         };
-        let fetcher = index.fetcher().with_cancel(cancel);
+        let fetcher = index.fetcher().with_cancel(cancel.clone());
         for pack in &self.packs {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let Some(manifest) = index.manifest(&pack.bao_root) else {
                 continue;
             };
             let root = *manifest.lcas_root.as_bytes();
             let held = references.held().iter().filter(|r| r.pack == root).count();
             for _ in 0..REFERENCES_PER_PACK.saturating_sub(held).max(1) {
-                if let Err(error) = self.load_reference(&fetcher, pack, &manifest) {
+                let Some(pack) = index.for_read(pack) else {
+                    tracing::warn!(pack = %pack.pack_id, "cannot authorize custody read");
+                    break;
+                };
+                if let Err(error) = self.load_reference(&fetcher, &pack, &manifest) {
                     tracing::warn!(kind = ?error.kind(), pack = %pack.pack_id, "no custody reference");
                     break;
                 }
@@ -855,6 +869,7 @@ impl Scheduler {
                         worker_id: placement.worker_id,
                         lane_id: (*lane).to_owned(),
                         request_id: job.request_id.clone(),
+                        is_draft: job.capability == DRAFT_CAPABILITY,
                     });
                 }
             }
@@ -986,11 +1001,13 @@ impl Scheduler {
         let next = match decision {
             Decision::Retry {
                 min_tier,
+                min_offer_mb,
                 preferred_tier,
                 trusted_only,
                 ..
             } => ResourceDecision::Retry {
                 min_tier,
+                min_offer_mb,
                 preferred_tier,
                 trusted_only,
             },
@@ -1001,6 +1018,7 @@ impl Scheduler {
             // The job has moved up while this node was running it.
             Decision::Stale => ResourceDecision::Retry {
                 min_tier,
+                min_offer_mb: 0,
                 preferred_tier,
                 trusted_only,
             },

@@ -18,7 +18,7 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use pmev_arbiter::guard_v2::{guard, GuardInput};
+use pmev_arbiter::guard_v2::{guard, GuardInput, GuardRejection};
 use pmev_contract::edge_v2::TrustState;
 use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{
@@ -26,6 +26,7 @@ use pmev_contract::pm_v1::{
     LeanPayload, LeanPlan, Request, StatusRequest, DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES,
     MAX_RESPONSE_BYTES,
 };
+use pmev_contract::tier::{HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB};
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
 use pmev_store::{
     HostStats, JobSchedule, NewJob, Store, StoreError, WorkerRecord, PRIORITY_FAST, PRIORITY_GLUE,
@@ -45,6 +46,7 @@ const LARGE_BODY_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const ONLINE_WINDOW_MS: u64 = 120_000;
 const LISTED_WINDOW_MS: u64 = 86_400_000;
 const MAX_LISTED_WORKERS: u32 = 2_000;
+const LARGE_LEAF_BYTES: usize = 256 * 1024;
 /// Bounded below internal `connection_timeout (40s) - body_timeout (12s) = 28s`.
 const MAX_STATUS_WAIT_SECS: u64 = 20;
 /// Cap concurrent `/v1/status` long-polls so `/v1/enqueue-lean` is never starved.
@@ -65,10 +67,7 @@ impl StatusWaiters {
 
     pub fn subscribe(self: &Arc<Self>, request_id: &str) -> StatusSubscription {
         let notify = {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = guard.get(request_id).and_then(Weak::upgrade) {
                 existing
             } else {
@@ -87,10 +86,7 @@ impl StatusWaiters {
     /// Wakes only the long-poll waiter(s) subscribed to `request_id`.
     pub fn notify_request(&self, request_id: &str) {
         let notify = {
-            let guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             guard.get(request_id).and_then(Weak::upgrade)
         };
         if let Some(notify) = notify {
@@ -156,6 +152,7 @@ pub struct LaneState {
     accepts_drafts: bool,
     l1_family: bool,
     plans: Option<PlansConfig>,
+    large_leaf_timeout_secs: u32,
     token: TokenDigest,
     store: Store,
     gates: StoreGates,
@@ -228,6 +225,7 @@ impl LaneState {
             accepts_drafts: l1_family,
             l1_family,
             plans: config.plans.clone(),
+            large_leaf_timeout_secs: config.large_leaf_timeout_secs,
             token: TokenDigest::new(&config.submit_token),
             store,
             gates,
@@ -251,52 +249,41 @@ impl LaneState {
     /// Blocking; invoked exclusively through `lane.gates.writes.run(...)`
     /// (`tokio::task::spawn_blocking`), so enqueue-time `guard_v2::guard()` source scans
     /// (up to 2 MiB) never stall Tokio async worker threads.
-    fn enqueue(&self, envelope: String, payload: LeanPayload) -> Result<EnqueueAck, ApiError> {
-        let schedule = schedule(&payload.request);
+    fn enqueue(
+        &self,
+        envelope: String,
+        payload: LeanPayload,
+        large_leaf_timeout_secs: u32,
+    ) -> Result<EnqueueAck, ApiError> {
         let is_draft = payload.request.capability == DRAFT_CAPABILITY;
         let can_fast_reject = is_draft || self.settle.is_some();
-        if can_fast_reject {
-            if let Err(rejection) = guard(&GuardInput::from_payload(&payload)) {
-                if rejection.class == FailureClass::ProofRejected {
-                    let detail = sanitize_detail(&rejection.detail).unwrap_or_default();
-                    let request_id = payload.request.request_id.clone();
-                    let ack = self
-                        .store
-                        .enqueue_rejected(
-                            NewJob {
-                                lane_id: self.id.clone(),
-                                payload,
-                                request_envelope: Some(envelope),
-                                schedule,
-                            },
-                            &detail,
-                            now_ms(),
-                        )
-                        .map_err(store_error)?;
-                    if ack.status == EnqueueStatus::Enqueued {
-                        // Wake parked `/v1/status` long-poll waiters immediately on sync
-                        // guard rejection instead of letting them wait out the 20s window.
-                        self.status_waiters.notify_request(&request_id);
-                        if let Some(settle) = &self.settle {
-                            settle.notify_one();
-                        }
+        // Reuse the guard's imports and release the assembled source before persistence.
+        let checked = can_fast_reject
+            .then(|| guard(&GuardInput::from_payload(&payload)).map(|source| source.imports));
+        let schedule = schedule(&payload, large_leaf_timeout_secs, checked.as_ref());
+        let job = NewJob {
+            lane_id: self.id.clone(),
+            payload,
+            request_envelope: Some(envelope),
+            schedule,
+        };
+        if let Some(Err(rejection)) = checked {
+            if rejection.class == FailureClass::ProofRejected {
+                let detail = sanitize_detail(&rejection.detail).unwrap_or_default();
+                let ack = self
+                    .store
+                    .enqueue_rejected(job, &detail, now_ms())
+                    .map_err(store_error)?;
+                if ack.status == EnqueueStatus::Enqueued {
+                    self.status_waiters.notify_request(&ack.request_id);
+                    if let Some(settle) = &self.settle {
+                        settle.notify_one();
                     }
-                    return Ok(ack);
                 }
+                return Ok(ack);
             }
         }
-        let ack = self
-            .store
-            .enqueue(
-                NewJob {
-                    lane_id: self.id.clone(),
-                    payload,
-                    request_envelope: Some(envelope),
-                    schedule,
-                },
-                now_ms(),
-            )
-            .map_err(store_error)?;
+        let ack = self.store.enqueue(job, now_ms()).map_err(store_error)?;
         if ack.status == EnqueueStatus::Enqueued {
             self.wake.notify_waiters();
         }
@@ -304,19 +291,48 @@ impl LaneState {
     }
 }
 
+/// Baseline modules are legal even with an empty allowlist. A small placement
+/// requires explicit coverage of each actual import and excludes the tactic bundle.
+fn has_narrow_imports(
+    payload: &LeanPayload,
+    checked: Option<&Result<Vec<String>, GuardRejection>>,
+) -> bool {
+    let Some(allowed) = &payload.allowed_imports else {
+        return false;
+    };
+    if !allowed.iter().all(|module| module.starts_with("Mathlib.")) {
+        return false;
+    }
+    let narrow = |imports: &[String]| {
+        imports
+            .iter()
+            .all(|module| module != "Mathlib.Tactic" && allowed.contains(module))
+    };
+    match checked {
+        Some(Ok(imports)) => narrow(imports),
+        Some(Err(_)) => false,
+        None => GuardInput::from_payload(payload)
+            .checked_imports()
+            .as_deref()
+            .is_some_and(narrow),
+    }
+}
+
 /// The Host waits about 20 seconds for glue checks before it answers "pending", so
 /// they go first and never move to larger tiers. It marks them by the bench, also
 /// on plain `lean4:l1` lanes.
 ///
-/// The budget counts from the first start and ends in a signed `infra_fault`. A job
-/// nobody started keeps waiting (D29).
+/// Budget accounting starts at the first start. A job nobody started keeps
+/// waiting (D29). A volunteer's timeout alone cannot end a formal job (D33).
 ///
-/// Four-band priority schedule reusing `idx_jobs_waiting (lane_id, priority DESC, queue_at_ms)`:
-/// - `PRIORITY_GLUE` (100): Host-blocking glue checks.
-/// - `PRIORITY_FAST` (50): Interactive drafts (and `center_only` refutation confirmations).
-/// - `PRIORITY_NORMAL` (20): Fresh formal leaf jobs (strictly above timeout retries and
-///   `PRIORITY_BACKGROUND = 0` demoted repeat timeouts).
-fn schedule(request: &Request) -> JobSchedule {
+/// Set the initial priority only. The store applies timeout fairness using the
+/// effective timeout, including any plan limit on a large leaf extension.
+fn schedule(
+    payload: &LeanPayload,
+    large_leaf_timeout_secs: u32,
+    checked: Option<&Result<Vec<String>, GuardRejection>>,
+) -> JobSchedule {
+    let request = &payload.request;
     let glue = request.capability == "lean4:l1-glue" || request.bench_id == "lean4-glue";
     let priority = if glue {
         PRIORITY_GLUE
@@ -325,12 +341,30 @@ fn schedule(request: &Request) -> JobSchedule {
     } else {
         PRIORITY_NORMAL
     };
-    JobSchedule {
+    let mut schedule = JobSchedule {
         priority,
         escalation_allowed: !glue,
         run_budget_ms: Some(if glue { GLUE_BUDGET_MS } else { LEAF_BUDGET_MS }),
         ..JobSchedule::default()
+    };
+    // Placement hints never change the live offer or the sandbox's hard cap.
+    if !glue
+        && matches!(request.capability.as_str(), "lean4:l1" | DRAFT_CAPABILITY)
+        && payload.required_modules.is_empty()
+        && payload.target_module.is_none()
+    {
+        let large = payload.source.len() >= LARGE_LEAF_BYTES;
+        schedule.est_peak_ram_mb = if !large && has_narrow_imports(payload, checked) {
+            HOME_SMALL_LEAF_ESTIMATE_MB
+        } else {
+            HOME_LEAF_ESTIMATE_MB
+        };
+        // Opt in per lane, keeping the overall run budget and retry policy.
+        if large && request.capability == "lean4:l1" {
+            schedule.timeout_secs = large_leaf_timeout_secs;
+        }
     }
+    schedule
 }
 
 /// Translate a store failure. Details go to the log only by category: messages can
@@ -432,7 +466,11 @@ async fn enqueue_lean(State(lane): State<Lane>, body: Body) -> Result<Response, 
             if !worker.serves(request, true) {
                 return Err(ApiError::SCOPE);
             }
-            worker.enqueue(envelope(&payload.request)?, payload)
+            worker.enqueue(
+                envelope(&payload.request)?,
+                payload,
+                worker.large_leaf_timeout_secs,
+            )
         })
         .await?;
     Ok(json(StatusCode::OK, &ack))
@@ -496,7 +534,14 @@ impl LaneState {
         let plan = LeanPlan::parse(&bytes, &request).map_err(|_| ApiError::PLAN_REJECTED)?;
         // Only the payload leaves this function: the toolchain paths in the plan
         // describe the Host machine and never reach the store or an edge node.
-        self.enqueue(envelope(&request)?, plan.to_payload())
+        // Preserve the normal server timeout. An optional extension must also
+        // fit the same-host plan, whose validated limit is at most 600 seconds.
+        let timeout = self.large_leaf_timeout_secs.min(
+            u32::try_from(plan.timeout_secs)
+                .unwrap_or_default()
+                .max(JobSchedule::default().timeout_secs),
+        );
+        self.enqueue(envelope(&request)?, plan.to_payload(), timeout)
     }
 }
 

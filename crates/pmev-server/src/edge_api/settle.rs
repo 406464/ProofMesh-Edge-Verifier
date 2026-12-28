@@ -55,7 +55,7 @@ pub(crate) fn is_dag(request: &Request) -> bool {
 
 pub struct Settler {
     store: Store,
-    lanes: HashMap<String, LaneKeys>,
+    lanes: HashMap<String, Arc<LaneKeys>>,
     status_waiters: Option<Arc<StatusWaiters>>,
 }
 
@@ -63,7 +63,10 @@ impl Settler {
     pub fn new(store: Store, state_dir: &Path, lanes: &[LaneConfig]) -> Result<Self, SignerError> {
         Ok(Self {
             store,
-            lanes: lane_keys(state_dir, lanes)?,
+            lanes: lane_keys(state_dir, lanes)?
+                .into_iter()
+                .map(|(name, lane)| (name, Arc::new(lane)))
+                .collect(),
             status_waiters: None,
         })
     }
@@ -164,7 +167,7 @@ impl Settler {
         if is_dag(&job.request) {
             return Ok(());
         }
-        let Some(keys) = self.lanes.get(&item.lane_id) else {
+        let Some(keys) = self.lanes.get(&item.lane_id).cloned() else {
             return Err(StoreError::Invalid("lane is not configured"));
         };
         let mut lease = item.lease.execution_lease();
@@ -183,13 +186,20 @@ impl Settler {
         );
         let signed = keys
             .signer
-            .issue(&receipt)
+            .sign(&receipt)
             .map_err(|_| StoreError::Invalid("receipt cannot be signed"))?;
-        self.store.complete(
+        // A newer lease can win while this page waits. Only persist the
+        // sidecar after the writer has checked the exact lease and receipt.
+        self.store.complete_with_sidecar(
             &item.lease.lease_ref(),
             &item.lease.worker_id,
             Verdict::Signed(signed),
             now_ms(),
+            move |signed| {
+                keys.signer
+                    .persist(signed)
+                    .map_err(|_| StoreError::Invalid("receipt cannot be saved"))
+            },
         )?;
         if let Some(waiters) = &self.status_waiters {
             waiters.notify_request(&item.lease.request_id);
@@ -297,6 +307,63 @@ mod tests {
         };
         store.register_worker(profile, now_ms()).unwrap();
         store
+    }
+
+    #[test]
+    fn a_stale_settler_page_cannot_replace_the_winning_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let settler = Settler::new(store.clone(), dir.path(), &lanes(dir.path())).unwrap();
+        let failure = |detail: &str| WorkerReport::Failed {
+            detail: detail.into(),
+            confirmations: 1,
+        };
+        reported(&store, "retry", failure("first worker"));
+        // Simulate a paused settler between reading its page and signing.
+        let old = store.pending_verifications(None, 1).unwrap().pop().unwrap();
+        let now = now_ms();
+        let mut replacement = store.worker("worker").unwrap().unwrap().profile;
+        replacement.worker_id = "other".into();
+        replacement.member_id = "member-other".into();
+        store.register_worker(replacement, now).unwrap();
+        let order = pmev_store::QuarantineOrder {
+            worker_id: "worker".into(),
+            reason: "failed canary".into(),
+            canary_kind: None,
+            sample_request_id: None,
+        };
+        assert_eq!(store.quarantine_worker(order, now), Ok(1));
+        let filter = ClaimFilter {
+            lane_id: "L1".into(),
+            worker_id: "other".into(),
+            capabilities: vec!["lean4:l1".into()],
+            ip_prefix_16: "204.0".into(),
+            start_ttl_ms: 30_000,
+            trusted: true,
+            memory_cap_mb: 8_192,
+            request_id: Some("retry".into()),
+            environment_ids: vec!["env-v1".into()],
+        };
+        let lease = store
+            .claim_and_start(filter, 60_000, now)
+            .unwrap()
+            .unwrap()
+            .lease;
+        let report = Submission {
+            lease: lease.lease_ref(),
+            worker_id: "other".into(),
+            digest: super::super::sha256_hex(b"second worker"),
+            report: failure("second worker"),
+        };
+        store.submit(report, now).unwrap();
+        assert_eq!(settler.pass(), Ok(0));
+        let view = store.job_status("L1", "retry").unwrap().unwrap().view;
+        let signed = view.signed.unwrap();
+        let winner: Receipt = serde_json::from_str(&signed.payload).unwrap();
+        assert_eq!(winner.lease_id, lease.lease_id);
+        assert_eq!(settler.settle(&old), Err(StoreError::AlreadySettled));
+        let saved = settler.lanes["L1"].signer.load(&winner).unwrap();
+        assert_eq!(saved, Some(signed));
     }
 
     #[test]

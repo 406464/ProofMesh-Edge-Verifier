@@ -26,6 +26,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+/// Only the opt-in real Lean chains may replace the server under test.
+/// Pair this with PMEV_TEST_WORKER to exercise both rolling-upgrade orders.
+pub fn real_server_binary() -> std::path::PathBuf {
+    std::env::var_os("PMEV_TEST_SERVER")
+        .map_or_else(|| env!("CARGO_BIN_EXE_pmev-server").into(), Into::into)
+}
+
 pub const SUBMIT: &str = "e2e-submit-token-0123456789abcdef-01";
 pub const RECEIPT: &str = "e2e-receipt-key-0123456789abcdef-001";
 pub const AX_SUBMIT: &str = "e2e-ax-submit-token-0123456789abcdef";

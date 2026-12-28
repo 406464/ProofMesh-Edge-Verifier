@@ -2,6 +2,8 @@
 
 环境变量见 [../deploy/pmev-server.env.example](../deploy/pmev-server.env.example)，内核与外部工具见 [KERNEL_POOL.md](KERNEL_POOL.md)。
 
+启用私有桶前，请按 [R2 试点步骤](PRIVATE_R2.md) 核对包地址、凭据隔离、中心复核和回滚。用 [离线或本机快照](EDGE_HEALTH.md) 查看金丝雀库存、接单与回传计数。
+
 ## 启动顺序
 
 `src/main.rs` 只装配，流程在 `src/app.rs`：

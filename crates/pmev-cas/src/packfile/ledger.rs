@@ -175,7 +175,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), TrustRootLedgerError> {
 }
 
 fn read_rotation_file(path: &Path, version: u64) -> Result<Vec<u8>, TrustRootLedgerError> {
-    let file = open_no_follow(path)?;
+    let file = open_no_follow(path, false)?;
     let mut bytes = Vec::new();
     file.take(MAX_TRUST_ROOT_LEN as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -227,7 +227,7 @@ fn sync_dir(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn open_no_follow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_no_follow(path: &Path, writable: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // 与各目标平台 libc 的 O_NOFOLLOW | O_NONBLOCK 一致，不引入额外依赖。
@@ -292,22 +292,23 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
 
     let file = OpenOptions::new()
         .read(true)
+        .write(writable)
         .custom_flags(FLAGS)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("trust root file is not a regular file"));
+        return Err(io::Error::other("expected a regular file"));
     }
     Ok(file)
 }
 
 #[cfg(not(unix))]
-fn open_no_follow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_no_follow(path: &Path, writable: bool) -> io::Result<File> {
     if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::other("trust root file is not a regular file"));
+        return Err(io::Error::other("expected a regular file"));
     }
-    let file = File::open(path)?;
+    let file = OpenOptions::new().read(true).write(writable).open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("trust root file is not a regular file"));
+        return Err(io::Error::other("expected a regular file"));
     }
     Ok(file)
 }

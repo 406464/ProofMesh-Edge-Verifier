@@ -49,7 +49,8 @@ const USAGE: &str = "\
   upgrade       检查并安装已签名的新版本
   self-check    打印版本，供升级器核对
 
-令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。";
+令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。
+可选的 PMEV_R2_UPLOAD_ENDPOINT 指定允许直传凭证的 R2 HTTPS 源，不含桶名或密钥。";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +76,11 @@ fn dispatch(args: Vec<String>) -> Outcome {
     if command == "help" {
         println!("{USAGE}");
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(command.as_str(), "start" | "benchmark") {
+        pmev_sandbox::linux_ns::suppress_core_dumps()
+            .map_err(|error| format!("cannot limit worker core dumps: {error}"))?;
     }
     let dirs = Dirs::from_env(|name| std::env::var_os(name).map(PathBuf::from))
         .ok_or("cannot determine the home directory")?;
@@ -189,7 +195,12 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     }
 
     let token = Token::load(from_env, &token_file(dirs)).map_err(|error| error.to_string())?;
-    let client = Arc::new(EdgeClient::new(&config.server_url, &token)?);
+    let mut client = EdgeClient::new(&config.server_url, &token)?;
+    if let Some(endpoint) = std::env::var_os("PMEV_R2_UPLOAD_ENDPOINT") {
+        let endpoint = endpoint.to_str().ok_or("invalid PMEV_R2_UPLOAD_ENDPOINT")?;
+        client = client.with_r2_upload_endpoint(endpoint)?;
+    }
+    let client = Arc::new(client);
     drop(token);
     install_signal_handler()?;
     host::lower_priority();
@@ -498,17 +509,41 @@ fn lean_threads(config: &Config) -> u16 {
 fn profile(config: &Config) -> Result<NodeProfile, String> {
     let memory = host::host_memory().map_err(|error| error.to_string())?;
     let total = u32::try_from(memory.total_bytes / MIB).unwrap_or(u32::MAX);
-    let memory_tier = MemoryTier::from_total_ram_mb(total)
-        .ok_or("this machine has too little memory to take part")?;
     let zram = u32::try_from(host::usable_swap() / MIB).unwrap_or(u32::MAX);
+    let profile = profile_for(config, total, zram, logical_cores())?;
+    if total < MemoryTier::T1_FULL_RAM_MB {
+        log!(
+            "low-memory T1: {total} MiB effective RAM, at most {} MiB shared by all jobs",
+            profile.sandbox_cap_ram_mb
+        );
+    }
+    Ok(profile)
+}
+
+fn profile_for(config: &Config, total: u32, zram: u32, cores: u16) -> Result<NodeProfile, String> {
+    let memory_tier = MemoryTier::from_total_ram_mb(total).ok_or_else(|| {
+        format!(
+            "detected {total} MiB effective RAM, need at least {} MiB after system reservations and cgroup limits (8 GiB class)",
+            MemoryTier::MIN_HOME_RAM_MB
+        )
+    })?;
+    // A full Mathlib import on a busy 8 GiB Linux desktop can spend the
+    // entire ordinary lease refaulting clean pages. Advertise enough for
+    // narrow leaves by default. An explicit limit can opt into larger jobs,
+    // still subject to the live host budget and cgroup hard limits.
+    let default_mb = if cfg!(target_os = "linux") && total <= 8 * 1024 {
+        2_816
+    } else {
+        total / 2
+    };
     Ok(NodeProfile {
         display_name: config.display_name.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         memory_tier,
         total_ram_mb: total,
-        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(u32::MAX)),
+        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(default_mb)),
         zram_cap_mb: zram.min(memory_tier.zram_mb()),
-        cpu_logical_cores: logical_cores(),
+        cpu_logical_cores: cores,
         isp_region_tag: config.isp_region_tag.clone(),
     })
 }
@@ -615,6 +650,10 @@ fn cache_clean(dirs: &Dirs, config: &Config) -> Outcome {
             error => format!("cache: {error}"),
         })?;
     let before = store.usage().used;
+    // The store lock excludes any live worker. Remove abandoned hard links first.
+    #[cfg(target_os = "linux")]
+    lean_engine::remove_stale_jobs(&jobs_root(dirs))
+        .map_err(|error| format!("job directory: {error}"))?;
     let after = store.shrink_to(0);
     println!("已释放 {} MiB", before.saturating_sub(after) / MIB);
     Ok(())
@@ -750,6 +789,44 @@ mod tests {
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    #[test]
+    fn home_profiles_use_effective_memory_without_rounding_up_to_a_tier_size() {
+        let mut config = Config::parse(br#"{"server_url":"https://e.org"}"#).unwrap();
+        let min = MemoryTier::MIN_HOME_RAM_MB;
+        let error = profile_for(&config, min - 1, 0, 4).unwrap_err();
+        assert!(error.contains(&(min - 1).to_string()));
+        assert!(error.contains(&min.to_string()));
+        for total in [min, 7_823, 8_192, MemoryTier::T1_FULL_RAM_MB, 16_384] {
+            let profile = profile_for(&config, total, 16_384, 4).unwrap();
+            assert_eq!(profile.memory_tier, MemoryTier::T1_16G);
+            assert_eq!(profile.total_ram_mb, total);
+            let expected = if cfg!(target_os = "linux") && total <= 8_192 {
+                2_816
+            } else {
+                total / 2
+            };
+            assert_eq!(profile.sandbox_cap_ram_mb, expected);
+            assert_eq!(profile.zram_cap_mb, 0);
+            assert_eq!(profile.cpu_logical_cores, 4);
+        }
+        for (limit, expected) in [(2_048, 2_048), (4_096, 4_096), (8_192, 4_096)] {
+            config.max_memory_mb = Some(limit);
+            assert_eq!(
+                profile_for(&config, 8_192, 0, 4)
+                    .unwrap()
+                    .sandbox_cap_ram_mb,
+                expected
+            );
+        }
+        config.max_memory_mb = Some(3_072);
+        assert_eq!(
+            profile_for(&config, 8_192, 0, 4)
+                .unwrap()
+                .sandbox_cap_ram_mb,
+            3_072
+        );
     }
 
     #[test]

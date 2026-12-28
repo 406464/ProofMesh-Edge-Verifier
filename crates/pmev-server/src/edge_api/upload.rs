@@ -233,12 +233,7 @@ impl Upload {
         let mut stored = Vec::with_capacity(specs.len());
         for spec in specs {
             let mut field = self.expect_part(spec.name).await?;
-            let (chunks, input) = mpsc::channel(4);
-            let dir = dir.to_owned();
-            let writer = tokio::task::spawn_blocking(move || {
-                let mut input = input;
-                store_part(|| input.blocking_recv().map(Ok), spec, &dir)
-            });
+            let (chunks, writer) = part_writer(spec, dir);
             // The writer sees the channel close when feeding ends, for whatever reason
             // and even if this future is dropped, and then removes an incomplete file.
             let fed = self.feed(&mut field, chunks).await;
@@ -382,6 +377,23 @@ impl Unpack {
             }
         }
     }
+}
+
+/// Shared streaming decoder for authenticated multipart and R2 transports.
+/// A dropped sender terminates the writer and removes incomplete staging files.
+pub(super) fn part_writer(
+    spec: PartSpec,
+    dir: &Path,
+) -> (
+    mpsc::Sender<Bytes>,
+    tokio::task::JoinHandle<Result<StoredPart, UploadError>>,
+) {
+    let (chunks, mut input) = mpsc::channel(4);
+    let dir = dir.to_owned();
+    let writer = tokio::task::spawn_blocking(move || {
+        store_part(|| input.blocking_recv().map(Ok), spec, &dir)
+    });
+    (chunks, writer)
 }
 
 /// Unpack and check an attachment that arrived in several files.

@@ -5,6 +5,14 @@
 use crate::pm_v1::ProtocolError;
 use serde::{Deserialize, Serialize};
 
+/// Initial placement estimate for plain Lean leaves, in MiB. A volunteer with
+/// 8 GiB rarely offers the full 4096 MiB once the desktop and CAS are warm.
+/// The actual execution ceiling still comes from the live, bounded offer.
+pub const HOME_LEAF_ESTIMATE_MB: u32 = 3 * 1024;
+/// Placement estimate for small standalone leaves with an explicit, narrow
+/// import list. Slot splitting still reserves the ordinary leaf estimate.
+pub const HOME_SMALL_LEAF_ESTIMATE_MB: u32 = 2 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 #[repr(u8)]
@@ -17,6 +25,10 @@ pub enum MemoryTier {
 
 impl MemoryTier {
     pub const ALL: [Self; 4] = [Self::T1_16G, Self::T2_32G, Self::T3_64G, Self::T4_128G];
+    /// 8 GiB home nodes share the existing wire tier 1. Reserve 1/8 for firmware.
+    pub const MIN_HOME_RAM_MB: u32 = 7 * 1024;
+    /// The original 16 GiB admission threshold, including the same allowance.
+    pub const T1_FULL_RAM_MB: u32 = 14 * 1024;
 
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -42,10 +54,13 @@ impl MemoryTier {
         }
     }
 
-    /// Classify a machine by installed memory. Firmware and integrated graphics
-    /// reserve part of the nominal size, so 7/8 of it is enough. Machines below
-    /// the first tier get `None` and must not claim work.
+    /// Classify by usable installed memory, including any enclosing cgroup limit.
+    /// 8 GiB machines are a smaller T1: their individual offer and sandbox are
+    /// still bounded by `home_sandbox_cap_mb` (at most 4 GiB on an 8 GiB node).
     pub fn from_total_ram_mb(total_ram_mb: u32) -> Option<Self> {
+        if total_ram_mb < Self::T1_FULL_RAM_MB {
+            return (total_ram_mb >= Self::MIN_HOME_RAM_MB).then_some(Self::T1_16G);
+        }
         Self::ALL
             .into_iter()
             .rev()
@@ -129,7 +144,10 @@ mod tests {
 
     #[test]
     fn classification_tolerates_reserved_memory() {
-        assert_eq!(MemoryTier::from_total_ram_mb(14_335), None);
+        assert_eq!(MemoryTier::from_total_ram_mb(7_167), None);
+        for mb in [7_168, 8_192, 14_335] {
+            assert_eq!(MemoryTier::from_total_ram_mb(mb), Some(MemoryTier::T1_16G));
+        }
         assert_eq!(
             MemoryTier::from_total_ram_mb(14_336),
             Some(MemoryTier::T1_16G)

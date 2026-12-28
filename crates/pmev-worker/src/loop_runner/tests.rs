@@ -10,6 +10,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::SystemTime;
 
+mod r2;
+
 pub(crate) const TOKEN: &str = "pmt_loop_test_token";
 pub(crate) const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 /// 这么久没有任何进展才算卡住。
@@ -19,7 +21,10 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct Inner {
+    r2: r2::Scenario,
     pub jobs: VecDeque<ClaimAssignment>,
+    /// 指定时用队列里的额度作门槛，跳过放不下的任务，按本次报价填写实际租约。
+    match_offers: Option<NodeProfile>,
     pub heartbeats: Vec<HeartbeatRequest>,
     pub claims: Vec<ClaimRequest>,
     claim_times: Vec<Instant>,
@@ -41,6 +46,7 @@ pub(crate) struct Inner {
     pub cancel: bool,
     pub drain: bool,
     pub custody: Option<CustodyChallenge>,
+    pub prewarm_packs: Vec<PackRef>,
     pub min_trust_root_version: Option<u64>,
     pub trust_root_base_url: Option<String>,
     pub lease_ms: u64,
@@ -129,7 +135,11 @@ impl Center {
     }
 
     pub fn client(&self) -> Arc<EdgeClient> {
-        Arc::new(EdgeClient::new(&self.url, &Token::parse(TOKEN).unwrap()).unwrap())
+        let mut client = EdgeClient::new(&self.url, &Token::parse(TOKEN).unwrap()).unwrap();
+        if let Some(origin) = self.with(|inner| inner.r2.pin.clone()) {
+            client = client.with_r2_upload_endpoint(&origin).unwrap();
+        }
+        Arc::new(client)
     }
 
     fn results(&self) -> Vec<EdgeResult> {
@@ -152,6 +162,13 @@ pub(crate) fn wait_until(what: &str, patience: Duration, ready: impl Fn() -> boo
     }
 }
 
+fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 16 * 1024];
@@ -165,14 +182,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
         }
     };
     let text = String::from_utf8(bytes[..head].to_vec()).ok()?;
-    let header = |name: &str| {
-        text.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name)
-                .then(|| value.trim().to_owned())
-        })
-    };
-    let length: usize = header("content-length")?.parse().ok()?;
+    let length: usize = header(&text, "content-length")?.parse().ok()?;
     let mut body = bytes.split_off(head);
     while body.len() < length {
         match stream.read(&mut chunk).ok()? {
@@ -181,21 +191,30 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
         }
     }
     let path = text.split(' ').nth(1)?.to_owned();
-    Some((path, header("authorization")?, body))
+    Some((path, text, body))
 }
 
 fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
     // Windows 上接受的连接会继承监听套接字的非阻塞模式。
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    let Some((path, authorization, body)) = read_request(&mut stream) else {
+    let Some((path, headers, body)) = read_request(&mut stream) else {
         return;
     };
     if lock(inner).offline {
         lock(inner).refused_connections += 1;
         return;
     }
-    assert_eq!(authorization, format!("Bearer {TOKEN}"));
+    assert_eq!(
+        header(&headers, "authorization").unwrap(),
+        format!("Bearer {TOKEN}")
+    );
+    if matches!(
+        path.as_str(),
+        PATH_KPROOF_UPLOAD_TICKET | PATH_KPROOF_UPLOAD_COMPLETE
+    ) {
+        assert_eq!(header(&headers, "content-type"), Some("application/json"));
+    }
     if ![PATH_HEARTBEAT, PATH_CLAIM, PATH_RENEW].contains(&path.as_str()) {
         lock(inner).progress += 1;
     }
@@ -222,8 +241,13 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
             return;
         }
     }
+    let offer = if path == PATH_CLAIM && lock(inner).r2.advertise {
+        format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
+    } else {
+        String::new()
+    };
     let head = format!(
-        "HTTP/1.1 {status} X\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} X\r\n{offer}Date: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         httpdate::fmt_http_date(SystemTime::now()),
         reply.len()
     );
@@ -249,22 +273,33 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 need_profile: false,
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
-                prewarm_packs: Vec::new(),
+                prewarm_packs: state.prewarm_packs.clone(),
                 min_trust_root_version: state.min_trust_root_version,
                 trust_root_base_url: state.trust_root_base_url.clone(),
             }
             .encode()
         }
         PATH_CLAIM => {
-            state.claims.push(ClaimRequest::decode(body).unwrap());
+            let request = ClaimRequest::decode(body).unwrap();
+            let offer = state
+                .match_offers
+                .as_ref()
+                .map(|profile| center_cap(profile, request.free_ram_mb));
+            state.claims.push(request);
             state.claim_times.push(Instant::now());
             state.pending_claims += 1;
             state.peak_claims = state.peak_claims.max(state.pending_claims);
             let until = Instant::now() + Duration::from_millis(state.poll_ms);
             loop {
-                if let Some(mut job) = state.jobs.pop_front() {
+                let next = state.jobs.iter().position(|job| {
+                    offer.is_none_or(|cap| job.execution_spec.memory_cap_mb <= cap)
+                });
+                if let Some(mut job) = next.and_then(|index| state.jobs.remove(index)) {
                     state.pending_claims -= 1;
                     job.lease.expires_at_ms = system_now_ms() + state.lease_ms;
+                    if let Some(cap) = offer {
+                        job.execution_spec.memory_cap_mb = cap;
+                    }
                     break job.encode();
                 }
                 if Instant::now() >= until {
@@ -310,6 +345,16 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
             }
             state.declines.push(request.reason);
             return Ok(None);
+        }
+        PATH_KPROOF_UPLOAD_TICKET => {
+            let ticket = KproofUploadTicketRequest::decode(body).unwrap();
+            assert!(state.started.contains(&ticket.lease.lease_id));
+            state.r2.ticket(ticket, expires_at_ms).encode()
+        }
+        PATH_KPROOF_UPLOAD_COMPLETE => {
+            let complete = KproofUploadCompleteRequest::decode(body).unwrap();
+            assert!(state.started.contains(&complete.submit.lease.lease_id));
+            state.r2.complete(complete, body)?.encode()
         }
         PATH_KPROOF_CHUNK => {
             let mark = body.windows(2).position(|w| w == b"\r\n").unwrap();
@@ -419,10 +464,12 @@ pub(crate) fn job(number: u64) -> ClaimAssignment {
 
 type Execute = dyn Fn(&ClaimAssignment, &JobControl) -> Submission + Send + Sync;
 type Prepare = dyn Fn(&JobControl) -> Result<(), DeclineReason> + Send + Sync;
+type Prewarm = dyn Fn(&PackRef, &Arc<AtomicBool>) -> PrewarmOutcome + Send + Sync;
 
 struct FakeEngine {
     prepare: Box<Prepare>,
     execute: Box<Execute>,
+    prewarm: Box<Prewarm>,
     capabilities: BTreeSet<String>,
     /// 尚未清理的工作区数。
     live: Arc<AtomicUsize>,
@@ -444,6 +491,7 @@ impl FakeEngine {
         Self {
             prepare: Box::new(|_| Ok(())),
             execute: Box::new(execute),
+            prewarm: Box::new(|_, _| PrewarmOutcome::Skipped),
             capabilities: [DRAFT_CAPABILITY.to_owned()].into(),
             live: Arc::default(),
             executed: AtomicUsize::new(0),
@@ -464,6 +512,10 @@ impl JobEngine for FakeEngine {
 
     fn toolchains(&self) -> BTreeSet<String> {
         [TOOLCHAIN.to_owned()].into()
+    }
+
+    fn prewarm_pack(&self, pack: &PackRef, cancel: &Arc<AtomicBool>) -> PrewarmOutcome {
+        (self.prewarm)(pack, cancel)
     }
 
     fn prepare(
@@ -488,7 +540,7 @@ impl JobEngine for FakeEngine {
 
 pub(crate) struct FakeHost {
     pub hold: Mutex<Option<Hold>>,
-    pub total_mb: u64,
+    pub total_mb: AtomicU64,
     pub free_mb: AtomicU64,
 }
 
@@ -496,7 +548,7 @@ impl Default for FakeHost {
     fn default() -> Self {
         Self {
             hold: Mutex::default(),
-            total_mb: 32_768,
+            total_mb: AtomicU64::new(32_768),
             free_mb: AtomicU64::new(20_000),
         }
     }
@@ -505,7 +557,7 @@ impl Default for FakeHost {
 impl HostProbe for FakeHost {
     fn memory(&self) -> Option<HostMemory> {
         Some(HostMemory {
-            total_bytes: self.total_mb * MIB,
+            total_bytes: self.total_mb.load(Ordering::SeqCst) * MIB,
             available_bytes: self.free_mb.load(Ordering::SeqCst) * MIB,
         })
     }
@@ -624,7 +676,7 @@ fn empty_claim_delay_is_short_and_only_for_early_replies() {
     let engine = FakeEngine::new(|_, _| passed());
     let host = FakeHost::default();
     let shutdown = AtomicBool::new(false);
-    let mut runner = Runner::new(
+    let runner = Runner::new(
         center.client(),
         &engine,
         &host,
@@ -632,20 +684,21 @@ fn empty_claim_delay_is_short_and_only_for_early_replies() {
         quick(),
         &shutdown,
     );
-    runner.settings.claim_wait_secs = 2;
     let base = runner.settings.backoff_base;
     for _ in 0..5 {
-        let delay = runner.empty_claim_delay(Duration::from_millis(120));
+        let delay = runner.empty_claim_delay(2, Duration::from_millis(120));
         assert!((base / 2..=base).contains(&delay));
     }
     for elapsed in [1, 2, 3] {
         assert_eq!(
-            runner.empty_claim_delay(Duration::from_secs(elapsed)),
+            runner.empty_claim_delay(2, Duration::from_secs(elapsed)),
             Duration::ZERO
         );
     }
-    runner.settings.claim_wait_secs = 0;
-    assert_eq!(runner.empty_claim_delay(Duration::ZERO), Duration::ZERO);
+    // 同样的 2 秒空答，拆分报价已经到期，整额报价仍然属于提前答复。
+    let delay = runner.empty_claim_delay(MAX_CLAIM_WAIT_SECS, Duration::from_secs(2));
+    assert!((base / 2..=base).contains(&delay));
+    assert_eq!(runner.empty_claim_delay(0, Duration::ZERO), Duration::ZERO);
 }
 
 #[test]
@@ -660,7 +713,12 @@ fn one_poll_per_node_backs_off_on_early_empty_then_fills_all_slots() {
             ..quick()
         };
         let min_backoff = settings.backoff_base / 2;
-        drive(&center, &engine, &FakeHost::default(), settings, |_| {
+        // 8 个小任务并行时，第 8 个槽位也要有普通任务的领单额度。
+        let host = FakeHost {
+            free_mb: AtomicU64::new(30_000),
+            ..FakeHost::default()
+        };
+        drive(&center, &engine, &host, settings, |_| {
             center.wait("second claim", |inner| inner.claims.len() >= 2);
             center.with(|inner| {
                 // 第一次空答远早于请求的等待上限，其他空槽也必须遵守退避。
@@ -699,7 +757,8 @@ fn slots_run_in_parallel_within_the_memory_budget() {
     let engine = FakeEngine::new(until_cancelled);
     let settings = Settings {
         slots: 3,
-        max_memory_mb: Some(8_000),
+        // 留足普通任务的领单额度，但放不下故意超额的第三单。
+        max_memory_mb: Some(9_500),
         ..quick()
     };
     drive(&center, &engine, &FakeHost::default(), settings, |_| {
@@ -726,11 +785,426 @@ fn center_cap(profile: &NodeProfile, free_ram_mb: u32) -> u32 {
 }
 
 #[test]
+fn home_offers_split_only_when_both_jobs_fit() {
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let shutdown = AtomicBool::new(false);
+    for (total, free, slots, first, second) in [
+        (8_192, 8_192, 2, 4_096, 0),
+        (8_192, 6_200, 2, 3_162, 0),
+        (16_384, 16_384, 1, 8_192, 0),
+        (16_384, 16_384, 2, 4_096, 4_096),
+        (16_384, 15_000, 2, 4_096, 3_554),
+        (16_384, 13_000, 2, 3_558, 3_072),
+        (16_384, 12_048, 2, 3_072, 3_072),
+        (16_384, 12_047, 2, 6_143, 0),
+        (16_384, 12_000, 2, 6_120, 0),
+        (32_768, 32_768, 4, 16_384, 0),
+        (65_536, 65_536, 4, 32_768, 0),
+        (131_072, 131_072, 4, 65_536, 0),
+    ] {
+        let host = FakeHost {
+            total_mb: AtomicU64::new(total.into()),
+            free_mb: AtomicU64::new(free),
+            ..FakeHost::default()
+        };
+        let node = NodeProfile {
+            memory_tier: MemoryTier::from_total_ram_mb(total).unwrap(),
+            total_ram_mb: total,
+            sandbox_cap_ram_mb: total / 2,
+            cpu_logical_cores: 4,
+            ..profile()
+        };
+        let runner = Runner::new(
+            center.client(),
+            &engine,
+            &host,
+            node.clone(),
+            Settings { slots, ..quick() },
+            &shutdown,
+        );
+        let offer = runner.claim_offer(false);
+        assert_eq!(center_cap(&node, offer.free_ram_mb), first);
+        assert_eq!(offer.split, second != 0);
+        assert_eq!(runner.claim_offer(true).cap_mb, first + second);
+        if !offer.split {
+            // 单槽、8 GiB、可用额度不足或较高档位，不因另一个小预留而触发排空。
+            let _small = runner.reserve(256).unwrap();
+            assert!(!runner.claim_offer(false).split);
+        }
+        let _first = runner.reserve(first).unwrap();
+        let rest = runner.claim_offer(false);
+        assert_eq!(rest.cap_mb, second);
+        assert_eq!(rest.split, second != 0);
+        if second > 0 {
+            let _second = runner.reserve(second).unwrap();
+            assert_eq!(runner.claim_offer(false).cap_mb, 0);
+        }
+    }
+}
+
+#[test]
+fn an_empty_split_poll_gets_one_full_budget_poll_then_splits_again() {
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let settings = Settings {
+        slots: 2,
+        max_memory_mb: Some(8_192),
+        ..quick()
+    };
+    let host = FakeHost {
+        total_mb: AtomicU64::new(16_384),
+        free_mb: AtomicU64::new(16_384),
+        ..FakeHost::default()
+    };
+    let node = NodeProfile {
+        total_ram_mb: 16_384,
+        sandbox_cap_ram_mb: 8_192,
+        memory_tier: MemoryTier::T1_16G,
+        ..profile()
+    };
+    let shutdown = AtomicBool::new(false);
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        node.clone(),
+        settings,
+        &shutdown,
+    );
+    thread::scope(|scope| {
+        scope.spawn(|| runner.run());
+        let _stop = Done(&shutdown);
+        center.wait("three empty polls", |inner| inner.claims.len() >= 3);
+        center.with(|inner| {
+            let caps: Vec<_> = inner
+                .claims
+                .iter()
+                .take(3)
+                .map(|claim| center_cap(&node, claim.free_ram_mb))
+                .collect();
+            assert_eq!(caps, [4_096, 8_192, 4_096]);
+            assert!(inner.claims.iter().all(|claim| claim.wait_secs == 1));
+            assert_eq!(inner.peak_claims, 1);
+        });
+    });
+}
+
+#[test]
+fn sixteen_split_leases_drain_then_retry_a_full_offer_before_refilling() {
+    let center = Center::new();
+    let node = NodeProfile {
+        total_ram_mb: 16_384,
+        sandbox_cap_ram_mb: 8_192,
+        memory_tier: MemoryTier::T1_16G,
+        ..profile()
+    };
+    center.with(|inner| {
+        inner.match_offers = Some(node.clone());
+        // 两份大单排在队首，拆分报价只能接后面的小单。第一份大单的响应将丢失。
+        for number in [100, 101].into_iter().chain(1..=17) {
+            let mut task = job(number);
+            task.execution_spec.memory_cap_mb = if number >= 100 { 4_097 } else { 3_072 };
+            inner.jobs.push_back(task);
+        }
+    });
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
+    let held = job(1).lease.lease_id;
+    let engine = FakeEngine::new(move |task, control| {
+        // 一个槽始终占用，另一个可以连续补位。
+        if task.lease.lease_id == held {
+            while !gate.load(Ordering::SeqCst) && !control.cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        passed()
+    });
+    let host = FakeHost {
+        total_mb: AtomicU64::new(16_384),
+        free_mb: AtomicU64::new(16_384),
+        ..FakeHost::default()
+    };
+    let settings = Settings {
+        slots: 2,
+        claim_wait_secs: MAX_CLAIM_WAIT_SECS,
+        ..quick()
+    };
+    let shutdown = AtomicBool::new(false);
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        node.clone(),
+        settings,
+        &shutdown,
+    );
+    thread::scope(|scope| {
+        scope.spawn(|| runner.run());
+        let _stop = Done(&shutdown);
+        center.wait("fifteen small results", |inner| {
+            inner.submissions.len() >= 15
+        });
+        wait_until("waiting to drain the first slot", PATIENCE, || {
+            lock(&runner.running).jobs == 1 && runner.claiming.try_lock().is_err()
+        });
+        center.with(|inner| {
+            assert_eq!(inner.claims.len(), 16);
+            assert_eq!(inner.jobs.len(), 3);
+            inner.lost_replies.insert(PATH_CLAIM, 1);
+        });
+        release.store(true, Ordering::SeqCst);
+        center.wait("large job and last small job", |inner| {
+            inner.submissions.len() >= 18 || !inner.declines.is_empty()
+        });
+        center.with(|inner| {
+            assert!(inner.declines.is_empty());
+            assert_eq!(inner.peak_claims, 1);
+            let offers: Vec<_> = inner
+                .claims
+                .iter()
+                .take(19)
+                .map(|c| (center_cap(&node, c.free_ram_mb), c.wait_secs))
+                .collect();
+            assert_eq!(&offers[..16], &[(4_096, 2); 16]);
+            for &(cap, wait) in &offers[16..18] {
+                assert_eq!(cap, 8_192);
+                assert!((MAX_CLAIM_WAIT_SECS - 4..=MAX_CLAIM_WAIT_SECS).contains(&wait));
+            }
+            assert_eq!(offers[18], (4_096, 2));
+            assert_eq!(inner.starts[16].lease_id, job(101).lease.lease_id);
+            assert_eq!(inner.starts[17].lease_id, job(17).lease.lease_id);
+        });
+    });
+    assert_eq!(lock(&runner.running).memory_mb, 0);
+}
+
+#[test]
+fn exhausted_budget_waits_locally_then_claims_again_without_a_long_poll() {
+    let center = Center::new();
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
+    let engine = FakeEngine::new(move |_, control| {
+        while !gate.load(Ordering::SeqCst) && !control.cancelled() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        passed()
+    });
+    center.with(|inner| {
+        for i in 1..=2 {
+            let mut task = job(i);
+            task.execution_spec.memory_cap_mb = 4_096;
+            inner.jobs.push_back(task);
+        }
+    });
+    let host = FakeHost {
+        total_mb: AtomicU64::new(8_192),
+        free_mb: AtomicU64::new(0),
+        ..FakeHost::default()
+    };
+    let node = NodeProfile {
+        total_ram_mb: 8_192,
+        sandbox_cap_ram_mb: 4_096,
+        memory_tier: MemoryTier::T1_16G,
+        cpu_logical_cores: 4,
+        ..profile()
+    };
+    let shutdown = AtomicBool::new(false);
+    let settings = Settings {
+        slots: 2,
+        claim_wait_secs: MAX_CLAIM_WAIT_SECS,
+        ..quick()
+    };
+    let runner = Runner::new(center.client(), &engine, &host, node, settings, &shutdown);
+    thread::scope(|scope| {
+        scope.spawn(|| runner.run());
+        let _stop = Done(&shutdown);
+        wait_until("online", PATIENCE, || runner.online.load(Ordering::SeqCst));
+        thread::sleep(Duration::from_millis(80));
+        center.with(|inner| assert!(inner.claims.is_empty()));
+        host.free_mb.store(8_192, Ordering::SeqCst);
+        wait_until("first job", PATIENCE, || engine.executed() == 1);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(lock(&runner.running).memory_mb, 4_096);
+        center.with(|inner| assert_eq!(inner.claims.len(), 1));
+        release.store(true, Ordering::SeqCst);
+        center.wait("both submissions", |inner| inner.submissions.len() == 2);
+        center.with(|inner| assert!(inner.declines.is_empty()));
+    });
+    assert_eq!(lock(&runner.running).memory_mb, 0);
+}
+
+#[test]
+fn eight_gib_claim_round_trips_the_exact_remaining_budget() {
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let shutdown = AtomicBool::new(false);
+    let host = FakeHost {
+        total_mb: AtomicU64::new(8_192),
+        free_mb: AtomicU64::new(8_192),
+        ..FakeHost::default()
+    };
+    let node = NodeProfile {
+        memory_tier: MemoryTier::T1_16G,
+        total_ram_mb: 8_192,
+        sandbox_cap_ram_mb: 4_096,
+        ..profile()
+    };
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        node.clone(),
+        quick(),
+        &shutdown,
+    );
+    assert_eq!(runner.claim_offer(false).free_ram_mb, 6_827);
+    assert_eq!(
+        center_cap(&node, runner.claim_offer(false).free_ram_mb),
+        4_096
+    );
+    assert!(runner.reserve(4_097).is_none());
+    let full = runner.reserve(4_096).unwrap();
+    assert_eq!(runner.claim_offer(false).free_ram_mb, 0);
+    drop(full);
+
+    let _first = runner.reserve(1_001).unwrap();
+    for free in 0..=8_192u32 {
+        host.free_mb.store(free.into(), Ordering::SeqCst);
+        let claim = runner.claim_offer(false).free_ram_mb;
+        let steady = free * 85 / 100;
+        assert!(claim <= steady);
+        let expected = home_sandbox_cap_mb(8_192, steady).saturating_sub(1_001);
+        assert_eq!(center_cap(&node, claim), expected, "free={free}");
+    }
+    let mut excess_swap = job(1);
+    excess_swap.execution_spec.zram_cap_mb = 1;
+    let control = JobControl::new(Instant::now() + PATIENCE);
+    assert!(matches!(
+        runner.prepare(&excess_swap, &control),
+        Err(DeclineReason::InsufficientMemory)
+    ));
+}
+
+#[test]
+fn a_changed_host_cannot_exceed_or_outgrow_its_registered_budget() {
+    let center = Center::new();
+    let engine = FakeEngine::new(until_cancelled);
+    let shutdown = AtomicBool::new(false);
+    for (total_mb, tier, registered, allowed) in [
+        (7_167, MemoryTier::T1_16G, 8_192, 0),
+        (8_192, MemoryTier::T2_32G, 32_768, 0),
+        (8_192, MemoryTier::T1_16G, 16_384, 4_096),
+        (16_384, MemoryTier::T1_16G, 8_192, 4_096),
+    ] {
+        let host = FakeHost {
+            total_mb: AtomicU64::new(total_mb),
+            free_mb: AtomicU64::new(total_mb),
+            ..FakeHost::default()
+        };
+        let node = NodeProfile {
+            memory_tier: tier,
+            total_ram_mb: registered,
+            sandbox_cap_ram_mb: registered / 2,
+            ..profile()
+        };
+        let runner = Runner::new(
+            center.client(),
+            &engine,
+            &host,
+            node.clone(),
+            quick(),
+            &shutdown,
+        );
+        assert_eq!(
+            center_cap(&node, runner.claim_offer(false).free_ram_mb),
+            allowed
+        );
+        assert!(runner.reserve(allowed + 256).is_none());
+        assert_eq!(runner.reserve(256).is_some(), allowed != 0);
+    }
+}
+
+#[test]
+fn preparation_rechecks_the_tier_and_total_across_slots_before_start() {
+    // 每个任务 3072 MiB。两个槽的累计预留恰好需要 12288 MiB 总量。
+    for (total, free, other_slot, should_start) in [
+        (12_287, 12_287, true, false),
+        (12_288, 12_288, true, true),
+        (7_167, 7_167, false, false), // 单个任务仍放得下，档位已经失效。
+        (16_384, 5_000, true, true),  // 仅可用量波动，留给沙箱启动时收紧。
+    ] {
+        let center = Center::new();
+        let host = Arc::new(FakeHost {
+            total_mb: AtomicU64::new(16_384),
+            free_mb: AtomicU64::new(16_384),
+            ..FakeHost::default()
+        });
+        let changed = Arc::clone(&host);
+        let mut engine = FakeEngine::new(|_, _| passed());
+        engine.prepare = Box::new(move |_| {
+            changed.total_mb.store(total, Ordering::SeqCst);
+            changed.free_mb.store(free, Ordering::SeqCst);
+            Ok(())
+        });
+        let node = NodeProfile {
+            total_ram_mb: 16_384,
+            sandbox_cap_ram_mb: 8_192,
+            memory_tier: MemoryTier::T1_16G,
+            ..profile()
+        };
+        let shutdown = AtomicBool::new(false);
+        let runner = Runner::new(
+            center.client(),
+            &engine,
+            host.as_ref(),
+            node,
+            Settings {
+                slots: 2,
+                ..quick()
+            },
+            &shutdown,
+        );
+        let other = other_slot.then(|| runner.reserve(3_072).unwrap());
+        let mut assignment = job(1);
+        assignment.execution_spec.memory_cap_mb = 3_072;
+        let pending = Pending {
+            assigned: Assigned {
+                assignment,
+                r2_upload: false,
+                deadline: Instant::now() + PATIENCE,
+            },
+            slot: Some(runner.reserve(3_072).unwrap()),
+            _guard: None,
+        };
+        assert_eq!(runner.run_job(pending), should_start, "total={total}");
+        center.with(|inner| {
+            assert_eq!(engine.executed(), inner.starts.len());
+            if should_start {
+                assert_eq!(inner.starts.len(), 1);
+                assert_eq!(inner.submissions.len(), 1);
+                assert!(inner.declines.is_empty());
+            } else {
+                assert!(inner.starts.is_empty());
+                assert!(inner.submissions.is_empty());
+                assert_eq!(inner.declines, [DeclineReason::InsufficientMemory]);
+            }
+        });
+        assert_eq!(engine.live.load(Ordering::SeqCst), 0);
+        drop(other);
+        assert_eq!(lock(&runner.running).memory_mb, 0);
+    }
+}
+
+#[test]
 fn a_cap_derived_from_the_claim_still_fits_when_the_job_arrives() {
     let center = Center::new();
     let engine = FakeEngine::new(until_cancelled);
     let shutdown = AtomicBool::new(false);
     for (total, free, max) in [
+        (7_168, 7_168, None),
+        (8_192, 6_200, Some(3_071)),
+        (16_384, 16_384, None),
         (32_768, 6_200, None),
         (32_768, 30_000, None),
         (32_768, 30_000, Some(8_000)),
@@ -739,7 +1213,7 @@ fn a_cap_derived_from_the_claim_still_fits_when_the_job_arrives() {
     ] {
         let case = format!("total {total}, free {free}, max {max:?}");
         let host = FakeHost {
-            total_mb: total.into(),
+            total_mb: AtomicU64::new(total.into()),
             free_mb: AtomicU64::new(free),
             ..FakeHost::default()
         };
@@ -762,11 +1236,11 @@ fn a_cap_derived_from_the_claim_still_fits_when_the_job_arrives() {
             &shutdown,
         );
         // 第一个任务占用一部分后，第二个槽位的上报值也要对得上。
-        let first = center_cap(&profile, runner.claimable_memory_mb());
+        let first = center_cap(&profile, runner.claim_offer(false).free_ram_mb);
         assert!(first >= 2_048, "{case}: {first}");
         host.free_mb.store(free * 9 / 10, Ordering::SeqCst);
         let half = runner.reserve(first / 2).expect(&case);
-        let second = center_cap(&profile, runner.claimable_memory_mb());
+        let second = center_cap(&profile, runner.claim_offer(false).free_ram_mb);
         host.free_mb.store(free * 8 / 10, Ordering::SeqCst);
         let rest = runner.reserve(second).expect(&case);
         drop((half, rest));
@@ -785,7 +1259,7 @@ fn cumulative_memory_reservation_enforces_60_percent_available_cap() {
     let engine = FakeEngine::new(until_cancelled);
     let shutdown = AtomicBool::new(false);
     let host = FakeHost {
-        total_mb: 32_768,
+        total_mb: AtomicU64::new(32_768),
         free_mb: AtomicU64::new(20_000),
         ..FakeHost::default()
     };
@@ -993,6 +1467,51 @@ fn certificate(len: usize) -> Vec<u8> {
     bytes
 }
 
+fn certificate_submission(len: usize) -> Submission {
+    let bytes = certificate(len);
+    let report = KproofReport {
+        kproof_sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+        kproof_size_bytes: len as u64,
+        encoding: BlobEncoding::Identity,
+        encoded_size_bytes: len as u64,
+    };
+    let chunked = report.is_chunked();
+    let mut submission = Submission::from(EdgeResult::KproofUploaded(report));
+    if chunked {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        submission.chunk_file = Some(file);
+    } else {
+        submission.attachments.push((PART_KPROOF, bytes));
+    }
+    submission
+}
+
+#[test]
+fn certificate_chunks_support_random_access_and_detect_short_reads() {
+    let mut submission = certificate_submission(LARGE);
+    let mut upload = ChunkedUpload::take(&mut submission).unwrap();
+    assert!(submission.attachments.is_empty() && submission.chunk_file.is_none());
+    let mut buffer = Vec::new();
+    for index in [2, 0, 1, 2] {
+        upload.read_chunk(index, &mut buffer).unwrap();
+        assert_eq!(buffer.len() as u64, upload.report.chunk_len(index).unwrap());
+        assert!(buffer.capacity() <= KPROOF_CHUNK_BYTES as usize);
+        let offset = index as usize * KPROOF_CHUNK_BYTES as usize;
+        assert_eq!(buffer[0], (offset / 65_521) as u8);
+    }
+    upload.body.set_len((LARGE - 1) as u64).unwrap();
+    for index in [2, 3] {
+        assert!(matches!(
+            upload.read_chunk(index, &mut buffer),
+            Err(NotSent::Fault(FailureClass::Environment, _))
+        ));
+    }
+    submission.chunk_file = Some(upload.body);
+    assert!(ChunkedUpload::take(&mut submission).is_none());
+    assert!(fault_detail(&submission.result).contains("invalid certificate file"));
+}
+
 /// 让引擎交出一份要分三块的凭证，运行到 `body` 返回。
 fn upload_large(center: &Center, body: impl FnOnce(&AtomicBool)) {
     upload(center, LARGE, body);
@@ -1006,18 +1525,7 @@ fn upload(center: &Center, len: usize, body: impl FnOnce(&AtomicBool)) {
         job.target_payload.target_constants = vec!["t".into()];
         inner.jobs.push_back(job);
     });
-    let mut engine = FakeEngine::new(move |_, _| {
-        let certificate = certificate(len);
-        Submission {
-            result: Box::new(EdgeResult::KproofUploaded(KproofReport {
-                kproof_sha256: hex::encode(sha2::Sha256::digest(&certificate)),
-                kproof_size_bytes: len as u64,
-                encoding: BlobEncoding::Identity,
-                encoded_size_bytes: len as u64,
-            })),
-            attachments: vec![(PART_KPROOF, certificate)],
-        }
-    });
+    let mut engine = FakeEngine::new(move |_, _| certificate_submission(len));
     engine.capabilities.insert("lean4:l1".into());
     // 机器很忙时，退出前上报也要来得及。
     let settings = Settings {
@@ -1032,6 +1540,9 @@ fn upload(center: &Center, len: usize, body: impl FnOnce(&AtomicBool)) {
 fn a_large_certificate_is_sent_in_chunks_and_resumed() {
     let center = Center::new();
     center.with(|inner| {
+        // Even a negotiated R2 grant covers only direct-sized uploads.
+        inner.r2.pin = Some("http://127.0.0.1:1".into());
+        inner.r2.advertise = true;
         inner.lost_replies = HashMap::from([(PATH_KPROOF_CHUNK, 2)]);
         inner.lose_at_submit = 1;
     });
@@ -1043,6 +1554,7 @@ fn a_large_certificate_is_sent_in_chunks_and_resumed() {
             .flat_map(|index| inner.chunks[&index].clone())
             .collect();
         assert!(stored == certificate(LARGE));
+        assert!(inner.r2.tickets.is_empty());
         // 前两次的答复丢了；补发时先问进度，只发缺的第 0 块。
         assert_eq!(
             inner.chunk_requests,
@@ -1607,4 +2119,144 @@ fn custody_answers_come_from_the_file_or_admit_its_absence() {
     assert_eq!(ask(8192, known.clone()), Some(digest(&data[8192..])));
     assert_eq!(ask(10_000, known), None);
     assert_eq!(ask(0, "00".repeat(32)), None);
+}
+
+fn sample_prewarm_pack(id: &str, root_byte: u8) -> PackRef {
+    PackRef {
+        pack_id: id.into(),
+        bao_root: hex::encode([root_byte; 32]),
+        size: 4096,
+        r2_url: format!("https://r2.example/{id}.lcas"),
+        manifest_url: format!("https://r2.example/{id}.ltoc"),
+        manifest_size: 256,
+        outboard_url: format!("https://r2.example/{id}.obao"),
+        dictionary_url: None,
+        p2p_peers: vec![],
+    }
+}
+
+#[test]
+fn idle_worker_prewarms_packs_without_holding_a_job_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let status_file = dir.path().join("status.json");
+    let center = Center::new();
+    center.with(|inner| {
+        inner.prewarm_packs = vec![
+            sample_prewarm_pack("mathlib-0000", 1),
+            sample_prewarm_pack("mathlib-0001", 2),
+        ];
+    });
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = Arc::clone(&seen);
+    let mut engine = FakeEngine::new(|_, _| passed());
+    engine.prewarm = Box::new(move |pack, _cancel| {
+        lock(&seen_ref).push(pack.pack_id.clone());
+        PrewarmOutcome::Downloaded
+    });
+
+    let mut settings = quick();
+    settings.status_file = Some(status_file.clone());
+    drive(&center, &engine, &FakeHost::default(), settings, |_| {
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
+            if lock(&seen).len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&seen).as_slice(), ["mathlib-0000", "mathlib-0001"]);
+        // Wait for one more heartbeat to flush updated prewarm counts into status.json.
+        let hb_before = center.with(|inner| inner.heartbeats.len());
+        center.wait("status refresh after prewarm", |inner| {
+            inner.heartbeats.len() > hb_before
+        });
+    });
+
+    center.with(|inner| {
+        assert!(inner.starts.is_empty());
+        assert!(inner.declines.is_empty());
+    });
+    let status: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
+    assert_eq!(status["prewarm_packs_done"], 2);
+    assert_eq!(status["prewarm_packs_total"], 2);
+}
+
+#[test]
+fn incoming_job_cancels_prewarm_promptly_and_resumes_when_idle() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.prewarm_packs = vec![sample_prewarm_pack("mathlib-0000", 3)];
+    });
+
+    let started_prewarm = Arc::new(AtomicBool::new(false));
+    let cancelled_once = Arc::new(AtomicBool::new(false));
+    let finished_prewarm = Arc::new(AtomicBool::new(false));
+    let (s1, c1, f1) = (
+        Arc::clone(&started_prewarm),
+        Arc::clone(&cancelled_once),
+        Arc::clone(&finished_prewarm),
+    );
+    let mut engine = FakeEngine::new(|_, _| passed());
+    engine.prewarm = Box::new(move |_pack, cancel| {
+        if !c1.load(Ordering::SeqCst) {
+            s1.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::SeqCst) {
+                    c1.store(true, Ordering::SeqCst);
+                    return PrewarmOutcome::Cancelled;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("prewarm was not cancelled when job arrived");
+        }
+        f1.store(true, Ordering::SeqCst);
+        PrewarmOutcome::Downloaded
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        let deadline = Instant::now() + PATIENCE;
+        while !started_prewarm.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "prewarm never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        center.with(|inner| inner.jobs.push_back(job(1)));
+        center.wait("job submitted", |inner| inner.submissions.len() == 1);
+        while !finished_prewarm.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "prewarm never resumed after job");
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert!(cancelled_once.load(Ordering::SeqCst));
+    assert!(finished_prewarm.load(Ordering::SeqCst));
+}
+
+#[test]
+fn prewarm_capacity_exceeded_pauses_without_spinning() {
+    let center = Center::new();
+    center.with(|inner| {
+        inner.prewarm_packs = vec![
+            sample_prewarm_pack("mathlib-0000", 4),
+            sample_prewarm_pack("mathlib-0001", 5),
+        ];
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let mut engine = FakeEngine::new(|_, _| passed());
+    engine.prewarm = Box::new(move |_pack, _cancel| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        PrewarmOutcome::CapacityExceeded
+    });
+
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        let deadline = Instant::now() + PATIENCE;
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
 }

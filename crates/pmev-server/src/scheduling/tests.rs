@@ -51,6 +51,7 @@ struct Node {
     worker_id: String,
     member_id: String,
     tier: MemoryTier,
+    memory_cap_mb: u32,
     environments: Vec<&'static str>,
     trusted: bool,
 }
@@ -60,6 +61,7 @@ fn node(number: u32, tier: MemoryTier) -> Node {
         worker_id: format!("draft-{number:012x}"),
         member_id: format!("member-{number}"),
         tier,
+        memory_cap_mb: 8_192,
         environments: vec!["env-a", "env-b"],
         trusted: false,
     }
@@ -80,7 +82,7 @@ impl Node {
             environment_ids: self.environments.iter().map(|e| (*e).to_owned()).collect(),
             start_ttl_ms: 60_000,
             trusted: self.trusted,
-            memory_cap_mb: 8_192,
+            memory_cap_mb: self.memory_cap_mb,
             request_id: None,
         }
     }
@@ -246,7 +248,7 @@ impl Rig {
                 worker_id: node.worker_id.clone(),
                 trusted: node.trusted,
                 filters: vec![node.filter()],
-                memory_cap_mb: 8_192,
+                memory_cap_mb: node.memory_cap_mb,
                 active_leases: 0,
                 slots: 1,
             })
@@ -290,7 +292,7 @@ impl Rig {
         let held = self.store.find_lease(&lease.lease_id).unwrap().unwrap();
         let report = OomReport {
             trigger: OomTrigger::MemoryMax,
-            peak_rss_mb: 8_192,
+            peak_rss_mb: held.memory_cap_mb,
             peak_zram_mb: 0,
             samples: Vec::new(),
         };
@@ -514,6 +516,42 @@ fn one_report_of_too_little_memory_does_not_keep_a_job_from_equal_nodes() {
     assert_eq!(rig.plan(&others), []);
 }
 
+#[test]
+fn small_t1_leases_raise_the_offer_floor_across_restarts() {
+    let rig = Rig::new();
+    let [a, b, mut c] = [1, 2, 3].map(|n| Node {
+        memory_cap_mb: 4_096,
+        ..node(n, T1)
+    });
+    for worker in [&a, &b, &c] {
+        rig.join(worker);
+    }
+    rig.leaf("r", "env-a");
+    rig.run_out_of_memory(&a, "r");
+    let rig = rig.restart();
+    rig.run_out_of_memory(&b, "r");
+    let rig = rig.restart();
+    let state = rig.store.escalation(LANE, "r").unwrap().unwrap();
+    assert_eq!((state.min_tier, state.preferred_tier), (T1, T2));
+    let job = rig.store.job(LANE, "r").unwrap().unwrap();
+    assert_eq!(
+        (
+            job.schedule.est_peak_ram_mb,
+            job.attempts,
+            job.oom_escalations
+        ),
+        (4_097, 0, 1)
+    );
+    // A split offer is too small both for the router and for a stale named pick.
+    assert!(rig.plan(&[&c]).is_empty());
+    assert!(rig.claim(&c, "r").is_none());
+    // The same node can re-offer all its memory when its other slot is free.
+    c.memory_cap_mb = 8_188;
+    assert_eq!(rig.plan(&[&c]), [(c.worker_id.clone(), "r".into())]);
+    let claimed = rig.claim(&c, "r").unwrap();
+    assert_eq!((claimed.lease.epoch, claimed.lease.attempt), (3, 1));
+}
+
 /// Finding K: two machines of one member claim a job over and over and never start it.
 #[test]
 fn a_member_that_never_starts_does_not_hold_a_job_for_long() {
@@ -614,6 +652,7 @@ fn refused_picks_go_to_somebody_else_first() {
         worker_id: worker_id.clone(),
         lane_id: LANE.into(),
         request_id,
+        is_draft: false,
     });
     assert_eq!(rig.plan(&[first]), []);
     assert_ne!(rig.plan(&[&a, &b])[0].0, worker_id);

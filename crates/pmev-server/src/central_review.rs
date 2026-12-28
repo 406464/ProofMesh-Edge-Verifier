@@ -5,14 +5,14 @@
 //! the attempt in the store before the kernels see the file.
 //!
 //! Nothing here can make up a pass. It takes a [`Review`] that passed, and only a
-//! [`FinalReviewer`] with a compiler and both kernels makes one. An environment without
-//! them leaves its jobs pending.
+//! [`FinalReviewer`] with a trusted statement compiler and official replay makes one.
+//! A configured secondary kernel must agree. Missing pools leave jobs pending.
 
 use crate::config::LaneConfig;
 use crate::edge_api::settle::{is_dag, lane_keys, LaneKeys};
-use crate::internal_api::StatusWaiters;
 use crate::edge_api::{certificate_dir, Center, FinalReview};
 use crate::http_util::{stopped, ApiError, BlockingGate};
+use crate::internal_api::StatusWaiters;
 use crate::metrics::Metrics;
 use crate::now_ms;
 use pmev_arbiter::final_review::{
@@ -21,8 +21,8 @@ use pmev_arbiter::final_review::{
 use pmev_arbiter::kernel_pool::{KernelPool, PoolStatus};
 use pmev_arbiter::official_replay::ReplayPool;
 use pmev_arbiter::receipt_signer::SignerError;
-use pmev_contract::pm_v1::{FailureClass, Outcome};
-use pmev_store::{CentralAttempt, JobLease, PendingVerification, Store, StoreError, Verdict};
+use pmev_contract::pm_v1::{FailureClass, Outcome, Request};
+use pmev_store::{CentralAttempt, JobLease, PendingVerification, Store, StoreError};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,8 @@ impl Attached {
 struct Work {
     lane_id: String,
     environment: String,
+    request: Request,
+    kproof_sha256: String,
     /// Lowercase member id of the worker that delivered the certificate.
     member_id: String,
     lease: JobLease,
@@ -158,7 +160,7 @@ fn is_fast_certificate(item: &PendingVerification) -> bool {
 pub struct CentralReview {
     store: Store,
     certificates: PathBuf,
-    lanes: HashMap<String, LaneKeys>,
+    lanes: HashMap<String, Arc<LaneKeys>>,
     metrics: Arc<Metrics>,
     wake: Arc<Notify>,
     inbox: Arc<Inbox>,
@@ -212,7 +214,10 @@ impl CentralReview {
         Ok(Arc::new(Self {
             store: setup.store,
             certificates: certificate_dir(setup.state_dir),
-            lanes,
+            lanes: lanes
+                .into_iter()
+                .map(|(id, keys)| (id, Arc::new(keys)))
+                .collect(),
             metrics: setup.metrics,
             wake: setup.wake,
             inbox: Arc::default(),
@@ -350,7 +355,8 @@ impl CentralReview {
                     continue;
                 }
                 let member_id = self.resolve_member(&mut member_cache, &item)?;
-                let suspect = self.is_suspect_member(&mut suspect_cache, &member_id, review_now_ms)?;
+                let suspect =
+                    self.is_suspect_member(&mut suspect_cache, &member_id, review_now_ms)?;
                 let queues = eligible
                     .entry(id.clone())
                     .or_default()
@@ -542,11 +548,12 @@ impl CentralReview {
         let Some(sha256) = item.kproof_sha256 else {
             return Ok(false);
         };
+        let request = payload.request.clone();
         let job = ReviewJob {
             payload,
             worker_id: lease.worker_id.clone(),
             kproof_path: self.certificates.join(&sha256),
-            kproof_sha256: sha256,
+            kproof_sha256: sha256.clone(),
         };
         if kernels.service.submit(job).is_err() {
             tracing::error!("a review thread is gone");
@@ -556,6 +563,8 @@ impl CentralReview {
         let work = Work {
             lane_id: item.lane_id,
             environment: environment.to_owned(),
+            request,
+            kproof_sha256: sha256,
             member_id,
             attempt,
             lease,
@@ -593,9 +602,17 @@ impl CentralReview {
     }
 
     fn record(&self, state: &mut State, work: &Work, mut review: Review) -> Result<(), StoreError> {
+        if review.request() != &work.request
+            || review.worker_id() != work.lease.worker_id
+            || review.kproof_sha256() != work.kproof_sha256
+        {
+            return Err(StoreError::StaleLease(
+                "review does not match the assignment",
+            ));
+        }
         let key = (work.lane_id.clone(), work.lease.request_id.clone());
         let Some(refusal) = review.refusal().cloned() else {
-            self.complete(work, &review)?;
+            self.complete(work, review)?;
             state.rejections.remove(&key);
             self.metrics.reviewed("passed");
             return Ok(());
@@ -624,7 +641,7 @@ impl CentralReview {
                         self.wake.notify_waiters();
                         return Ok(());
                     }
-                    self.complete(work, &review)?;
+                    self.complete(work, review)?;
                     state.rejections.remove(&key);
                     self.metrics.reviewed("rejected");
                     return Ok(());
@@ -644,7 +661,7 @@ impl CentralReview {
             return self.reject(work, &refusal.detail);
         }
         if refusal.basis == Basis::Guard && refusal.class == FailureClass::ProofRejected {
-            self.complete(work, &review)?;
+            self.complete(work, review)?;
             state.rejections.remove(&key);
             self.metrics.reviewed("rejected");
             return Ok(());
@@ -692,24 +709,30 @@ impl CentralReview {
         Ok(())
     }
 
-    fn complete(&self, work: &Work, review: &Review) -> Result<(), StoreError> {
+    fn complete(&self, work: &Work, review: Review) -> Result<(), StoreError> {
         let keys = self
             .lanes
             .get(&work.lane_id)
+            .cloned()
             .ok_or(StoreError::Invalid("lane is not configured"))?;
         let lease = work.lease.execution_lease();
-        let canonical = keys.canonical_worker.as_deref().unwrap_or(&lease.worker_id);
-        let signed = review
-            .sign(&keys.signer, &lease, canonical)
-            .map_err(|_| StoreError::Invalid("receipt cannot be signed"))?;
-        keys.signer
-            .persist(&signed)
-            .map_err(|_| StoreError::Invalid("receipt cannot be stored"))?;
-        self.store.complete(
+        // A late review must not overwrite another lease's receipt. Only sign
+        // once the writer has fenced this lease and its exact certificate.
+        self.store.complete_certificate(
             &work.lease.lease_ref(),
             &work.lease.worker_id,
-            Verdict::Signed(signed),
+            &work.kproof_sha256,
             now_ms(),
+            move || {
+                let canonical = keys.canonical_worker.as_deref().unwrap_or(&lease.worker_id);
+                let signed = review
+                    .sign(&keys.signer, &lease, canonical)
+                    .map_err(|_| StoreError::Invalid("receipt cannot be signed"))?;
+                keys.signer
+                    .persist(&signed)
+                    .map_err(|_| StoreError::Invalid("receipt cannot be stored"))?;
+                Ok(signed)
+            },
         )?;
         if let Some(waiters) = self.status_waiters.get() {
             waiters.notify_request(&work.lease.request_id);

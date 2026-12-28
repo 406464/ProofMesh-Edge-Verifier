@@ -16,6 +16,8 @@ mod handle;
 mod limits;
 pub mod p2p_directory;
 mod packs;
+mod private_r2;
+mod r2_upload;
 pub(crate) mod settle;
 pub mod strategy_b;
 mod upload;
@@ -25,6 +27,7 @@ pub use assign::EdgeEnvironment;
 pub use canary::{CanaryDesk, Checkers};
 pub use p2p_directory::P2pDirectory;
 pub use packs::PackIndex;
+pub use private_r2::PrivateR2;
 pub use strategy_b::{ModuleIndexCatalog, StrategyBIndexDoc};
 pub use upload::UploadTimeouts;
 pub use vault::Vault;
@@ -55,13 +58,15 @@ use pmev_cas::fetch_policy::ArtifactFetchPolicy;
 use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
-    ACCEPT_KPROOF_ENCODINGS_VALUE, HEADER_ACCEPT_KPROOF_ENCODING,
     ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
     EdgeMessage, EdgeResult, HeartbeatRequest, HeartbeatResponse, KproofChunkRequest,
     KproofChunkResponse, LeaseRef, OomReport, PackRef, RenewRequest, RenewResponse, StartRequest,
-    StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState, EDGE_PROTOCOL_VERSION,
-    HEARTBEAT_INTERVAL_SECS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
-    PATH_KPROOF_CHUNK, PATH_RENEW, PATH_START, PATH_SUBMIT_RESULT, RENEW_INTERVAL_SECS,
+    StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState,
+    ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_KPROOF_ENCODING,
+    HEADER_KPROOF_UPLOAD, HEADER_PRIVATE_PACKS, HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1,
+    LEGACY_MAX_PREWARM_PACKS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
+    PATH_KPROOF_CHUNK, PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET, PATH_RENEW,
+    PATH_START, PATH_SUBMIT_RESULT, PRIVATE_PACKS_R2_GET_V1, RENEW_INTERVAL_SECS,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES, MAX_KPROOF_BYTES};
 use pmev_contract::pm_v1::{
@@ -182,6 +187,8 @@ const TRACKED_KEYS: usize = 65_536;
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {
     pub bind: SocketAddr,
+    /// Absent by default. Does not alter the Host submission contract.
+    pub r2: Option<PrivateR2>,
     /// By environment id of the Host. Lanes of other environments are not served.
     pub environments: BTreeMap<String, EdgeEnvironment>,
     /// Reverse proxies whose `X-Forwarded-For` is believed.
@@ -197,6 +204,8 @@ pub struct EdgeConfig {
     pub upload_timeouts: UploadTimeouts,
     /// A lease whose upload in chunks gets no new chunk for this long is lost.
     pub upload_stall: Duration,
+    /// Longest time an unstarted lease may be renewed while fetching dependencies.
+    pub max_unstarted: Duration,
     /// Largest certificate taken, unpacked. The final review needs about 1 GB of memory
     /// for one of 58 MB, see decision D42.
     pub max_kproof_bytes: u64,
@@ -216,6 +225,13 @@ impl EdgeConfig {
     /// `None` when `PM_VERIFY_EDGE_BIND` is unset: there is no edge listener then.
     pub(crate) fn load(env: &Env<'_>) -> Result<Option<Self>, ConfigError> {
         let Some(bind) = env.address("PM_VERIFY_EDGE_BIND")? else {
+            if env.flag("PM_VERIFY_R2_UPLOADS_ENABLED")?
+                || !env.list("PM_VERIFY_R2_PACK_IDS")?.is_empty()
+            {
+                return Err(ConfigError::new(
+                    "private R2 delivery requires PM_VERIFY_EDGE_BIND",
+                ));
+            }
             return Ok(None);
         };
         let file = env.required("PM_VERIFY_EDGE_ENVIRONMENTS")?;
@@ -268,9 +284,8 @@ impl EdgeConfig {
                 }
             }
         };
-        let environments = read_environments(Path::new(&file)).map_err(|reason| {
-            ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}"))
-        })?;
+        let environments = read_environments(Path::new(&file))
+            .map_err(|reason| ConfigError::new(format!("PM_VERIFY_EDGE_ENVIRONMENTS {reason}")))?;
         let module_index_paths = env.list("PM_VERIFY_EDGE_MODULE_INDEXES")?;
         let module_indexes = if module_index_paths.is_empty() {
             Arc::new(Vec::new())
@@ -287,8 +302,24 @@ impl EdgeConfig {
             )
         };
         let number = |name, range, default| env.number(name, range, default);
+        let max_unstarted = Duration::from_secs(number(
+            "PM_VERIFY_EDGE_MAX_UNSTARTED_SECS",
+            60..=7_200,
+            600,
+        )?);
+        let r2 = PrivateR2::load(env, &environments, pack_trust.is_some(), max_unstarted)?;
+        if r2
+            .as_ref()
+            .is_some_and(|storage| storage.signer.is_loopback())
+            && !bind.ip().is_loopback()
+        {
+            return Err(ConfigError::new(
+                "a local R2 test endpoint requires a loopback edge listener",
+            ));
+        }
         Ok(Some(Self {
             bind,
+            r2,
             environments,
             trusted_proxies,
             central_members,
@@ -306,6 +337,7 @@ impl EdgeConfig {
                 10..=3_600,
                 300,
             )?),
+            max_unstarted,
             max_kproof_bytes: number(
                 "PM_VERIFY_EDGE_MAX_KPROOF_MIB",
                 1..=MAX_KPROOF_BYTES >> 20,
@@ -672,6 +704,7 @@ struct EdgeLane {
     capability: String,
     environment: String,
     drafts: bool,
+    private_packs: bool,
 }
 
 struct Edge {
@@ -689,6 +722,7 @@ struct Edge {
     uploads: Semaphore,
     /// Workers that send a large part, with their members.
     uploading: Mutex<HashMap<String, String>>,
+    r2_uploads: Option<r2_upload::Uploads>,
     dispatcher: Arc<Dispatcher>,
     scheduler: Arc<Scheduler>,
     packs: Option<Arc<PackIndex>>,
@@ -747,6 +781,7 @@ pub enum EdgeSetupError {
     TrustRoot(TrustRootLedgerError),
     ModuleIndex(String),
     HostClient,
+    ObjectClient,
 }
 
 impl std::fmt::Display for EdgeSetupError {
@@ -757,6 +792,7 @@ impl std::fmt::Display for EdgeSetupError {
             Self::TrustRoot(error) => write!(f, "pack trust root ledger: {error}"),
             Self::ModuleIndex(error) => write!(f, "module index catalog: {error}"),
             Self::HostClient => f.write_str("cannot set up the Host client"),
+            Self::ObjectClient => f.write_str("cannot set up private object transport"),
         }
     }
 }
@@ -789,6 +825,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         .map(|s| Arc::new(s.with_status_waiters(hooks.status_waiters.clone())))
         .map_err(EdgeSetupError::Signer)?;
     let mut served: Vec<EdgeLane> = Vec::new();
+    let private_pack = |pack: &PackRef| {
+        pmev_cas::r2_fetcher::is_presigned_pack(pack)
+            || config.r2.as_ref().is_some_and(|r2| r2.is_private(pack))
+    };
     for lane in lanes {
         if lane.lane.is_build() || !config.environments.contains_key(&lane.environment) {
             // The guard has no rules for module builds, and an unknown environment has
@@ -796,11 +836,20 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             tracing::warn!(lane = %lane.id, "jobs of this lane are not offered to edge nodes");
             continue;
         }
+        // Strategy B can add extension packs after scheduling. Filter the
+        // environment before reserving any lease, including draft/canary work.
+        let environment = &config.environments[&lane.environment];
+        let private_packs = environment
+            .base_packs
+            .iter()
+            .chain(&environment.extension_packs)
+            .any(private_pack);
         served.push(EdgeLane {
             id: lane.id.clone(),
             capability: lane.capability.clone(),
             environment: lane.environment.clone(),
             drafts: lane.lane.is_l1_family(),
+            private_packs,
         });
     }
     // The Host waits for glue jobs, so they go first.
@@ -811,6 +860,10 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         }
     }
     let central = config.central_members.len();
+    metrics.set_r2_enabled(
+        config.r2.as_ref().is_some_and(PrivateR2::serves_packs),
+        config.r2.as_ref().is_some_and(|r2| r2.uploads),
+    );
     metrics.central_members.add(central as u64);
     tracing::info!(
         central,
@@ -818,6 +871,12 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     );
     let mut prewarm: Vec<PackRef> = Vec::new();
     for pack in config.environments.values().flat_map(|e| &e.base_packs) {
+        // Presence on the network is not permission to fetch a private pack.
+        // Older environment files may already carry a signed artifact URL,
+        // even when this server is not set up to issue its own grants.
+        if private_pack(pack) {
+            continue;
+        }
         if prewarm.len() < MAX_PREWARM_PACKS && !prewarm.iter().any(|p| p.pack_id == pack.pack_id) {
             prewarm.push(pack.clone());
         }
@@ -840,12 +899,21 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         .map(|trust| {
             PackIndex::with_rotation(
                 trust,
-                HttpFetcher::new(FetchConfig::default()),
+                HttpFetcher::new(FetchConfig {
+                    allow_loopback_http: config
+                        .r2
+                        .as_ref()
+                        .is_some_and(|r2| r2.serves_packs() && r2.signer.is_loopback()),
+                    ..FetchConfig::default()
+                }),
                 Some(state_dir.join("trust-roots")),
                 config.trust_root_base_url.clone(),
                 Some(metrics.clone()),
             )
-            .map(Arc::new)
+            .map(|mut index| {
+                index.set_r2(config.r2.clone().filter(PrivateR2::serves_packs));
+                Arc::new(index)
+            })
             .map_err(EdgeSetupError::TrustRoot)
         })
         .transpose()?;
@@ -895,6 +963,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     ));
     let settle = hooks.settle.unwrap_or_else(|| Arc::new(Notify::new()));
     let edge = Arc::new(Edge {
+        r2_uploads: r2_upload::Uploads::new(&config, state_dir)?,
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
             .map_err(|_| EdgeSetupError::HostClient)?,
@@ -1016,6 +1085,10 @@ async fn load_packs(
 ) {
     let gate = BlockingGate::new(1, SLOT_WAIT);
     let environments = Arc::new(environments);
+    // A blocking network refresh can outlive the task after shutdown. Let
+    // this task own the database handle until an import actually needs it,
+    // so a pending download cannot keep the old store locked on restart.
+    let store = Arc::new(store);
     let poll_rotations = packs.polls_trust_root();
     let sync_state = Arc::new(Mutex::new((
         packs.trust_root_version(),
@@ -1023,34 +1096,43 @@ async fn load_packs(
         HashSet::<String>::new(),
     )));
     loop {
+        // Dropping a spawn_blocking handle doesn't stop a manifest download or
+        // its retries. Keep the store entirely out of that cancellable phase,
+        // so a dead mirror cannot hold the database lock through a restart.
+        let (index, wanted) = (packs.clone(), environments.clone());
+        let refresh = gate.run(move || Ok::<_, ApiError>(index.refresh(&wanted)));
+        let refreshed = tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            result = refresh => result,
+        };
         let (index, wanted, store_ref, docs, state_ref) = (
             packs.clone(),
             environments.clone(),
-            store.clone(),
+            Arc::downgrade(&store),
             module_indexes.clone(),
             sync_state.clone(),
         );
-        let work = gate.run(move || {
-            let failed = index.refresh(&wanted);
-            let mut guard = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
-            let current_version = index.trust_root_version();
-            if current_version != guard.0 {
-                guard.0 = current_version;
-                guard.1.clear();
-                guard.2.clear();
-            }
-            let (imported_now, pending) = if docs.is_empty() {
-                (0, 0)
-            } else {
-                let (_, ref mut synced, ref mut reconciled) = *guard;
-                sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
-            };
-            Ok::<_, ApiError>((failed, imported_now, pending))
-        });
-        let outcome = tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            outcome = work => outcome,
-        };
+        // Finish any local write transaction before releasing the store.
+        let outcome = gate
+            .run(move || {
+                let failed = refreshed?;
+                let mut guard = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                let current_version = index.trust_root_version();
+                if current_version != guard.0 {
+                    guard.0 = current_version;
+                    guard.1.clear();
+                    guard.2.clear();
+                }
+                let (imported_now, pending) = if docs.is_empty() {
+                    (0, 0)
+                } else {
+                    let store_ref = store_ref.upgrade().ok_or(ApiError::BUSY)?;
+                    let (_, ref mut synced, ref mut reconciled) = *guard;
+                    sync_module_indexes(&index, &store_ref, &wanted, &docs, synced, reconciled)
+                };
+                Ok::<_, ApiError>((failed, imported_now, pending))
+            })
+            .await;
         if let Ok((failed, imported_now, pending)) = outcome {
             if imported_now > 0 {
                 wake.notify_waiters();
@@ -1262,7 +1344,19 @@ fn router(edge: Shared) -> Router {
     let error =
         |status| move || async move { EdgeError::new(status, EdgeErrorCode::InvalidRequest) };
     let no_method = error(StatusCode::METHOD_NOT_ALLOWED);
-    Router::new()
+    let mut routes = Router::new();
+    if edge.r2_uploads.is_some() {
+        routes = routes
+            .route(
+                PATH_KPROOF_UPLOAD_TICKET,
+                post(r2_upload::ticket).fallback(no_method),
+            )
+            .route(
+                PATH_KPROOF_UPLOAD_COMPLETE,
+                post(r2_upload::complete).fallback(no_method),
+            );
+    }
+    routes
         .route(PATH_HEARTBEAT, post(heartbeat).fallback(no_method))
         .route(PATH_CLAIM, post(claim).fallback(no_method))
         .route(PATH_START, post(start).fallback(no_method))
@@ -1283,10 +1377,18 @@ async fn count(State(edge): State<Shared>, request: Request, next: Next) -> Resp
         PATH_RENEW => "renew",
         PATH_DECLINE => "decline",
         PATH_KPROOF_CHUNK => "kproof_chunk",
+        PATH_KPROOF_UPLOAD_TICKET => "kproof_upload_ticket",
+        PATH_KPROOF_UPLOAD_COMPLETE => "kproof_upload_complete",
         PATH_SUBMIT_RESULT => "submit_result",
         _ => "other",
     };
     let response = next.run(request).await;
+    if edge.r2_uploads.is_some()
+        && matches!(endpoint, "kproof_upload_ticket" | "kproof_upload_complete")
+        && !response.status().is_success()
+    {
+        edge.metrics.r2_upload_errors.add(1);
+    }
     edge.metrics
         .request("edge", endpoint, response.status().as_u16());
     response
@@ -1373,10 +1475,12 @@ impl Edge {
         request: &ClaimRequest,
         formal: bool,
         memory_cap_mb: u32,
+        private_packs: bool,
     ) -> Vec<ClaimFilter> {
         let wanted = |name: &str| request.capabilities.contains(name);
         self.lanes
             .iter()
+            .filter(|lane| private_packs || !lane.private_packs)
             .filter(|lane| {
                 let environment = self.config.environments.get(&lane.environment);
                 environment.is_some_and(|e| request.toolchains.contains(&e.toolchain))
@@ -1472,6 +1576,28 @@ fn user_agent_client_version(headers: &HeaderMap) -> Option<String> {
     valid.then(|| token.to_owned())
 }
 
+/// Workers `>= 0.2.1` raise `MAX_PREWARM_PACKS` from 32 to 64 and consume
+/// `prewarm_packs` in the background. Older workers (`0.1.0` / `0.2.0`) reject
+/// heartbeats carrying more than `LEGACY_MAX_PREWARM_PACKS` (32) entries.
+fn supports_extended_prewarm(version: Option<&str>) -> bool {
+    let Some(raw) = version else {
+        return false;
+    };
+    let core = raw.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return false;
+    };
+    let patch = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch) >= (0, 2, 1)
+}
+
 fn heartbeat_answer(
     drain: bool,
     need_profile: bool,
@@ -1533,6 +1659,9 @@ async fn heartbeat(
         edge.metrics.trust_root_status(&worker_id, outdated);
     }
     let ua_client_version = user_agent_client_version(&headers);
+    let prewarm_client_version = ua_client_version
+        .clone()
+        .or_else(|| request.profile.as_ref().map(|p| p.client_version.clone()));
     let (state, advice) = blocking(&edge.writes, move || {
         let result = match request.profile.clone() {
             Some(profile) => {
@@ -1588,12 +1717,18 @@ async fn heartbeat(
     // D37 §4 / Audit HIGH #2: P2P peer lists are handed out ONLY with dispatched
     // ClaimAssignments, never on heartbeat prewarm_packs (prevents IP harvesting
     // and avoids blocking Tokio async threads on Scheduler mutex lookups).
+    let prewarm_cap = if supports_extended_prewarm(prewarm_client_version.as_deref()) {
+        MAX_PREWARM_PACKS
+    } else {
+        LEGACY_MAX_PREWARM_PACKS
+    };
+    let prewarm = &edge.prewarm[..edge.prewarm.len().min(prewarm_cap)];
     let mut response = message(&heartbeat_answer(
         // The only thing a node learns about its standing.
         state == Some(TrustState::Quarantined),
         state.is_none(),
         advice,
-        &edge.prewarm,
+        prewarm,
         min_trust_root_version,
         trust_root_base_url,
     ))?;
@@ -1643,10 +1778,8 @@ async fn claim(
                     .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
             let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
             let slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
-            let in_slow_or_cooldown = invalid > 0
-                || faulty
-                || fault_status.unconfirmed_timeouts > 0
-                || has_recent_faults;
+            let in_slow_or_cooldown =
+                invalid > 0 || faulty || fault_status.unconfirmed_timeouts > 0 || has_recent_faults;
             // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
             // central/small/cooldown) and run 0 extra SQLite queries. Only clean multi-slot
             // untrusted donors reaching the base cap of 4 pay the indexed 24h check (<20 us).
@@ -1695,8 +1828,7 @@ async fn claim(
         // The center spends minutes on each certificate, valid or not.
         (
             FormalLimit::Certificates,
-            invalid >= MAX_INVALID_CERTIFICATES
-                || (!central && pending_certs >= pending_certs_cap),
+            invalid >= MAX_INVALID_CERTIFICATES || (!central && pending_certs >= pending_certs_cap),
         ),
         // The center keeps its own machines in order, and their results are final.
         (FormalLimit::Faults, faulty && !central),
@@ -1716,10 +1848,17 @@ async fn claim(
         return Err(EdgeError::busy(5));
     }
     let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
+    // Capability negotiation only. Authentication and lane permissions still
+    // apply even for workers that explicitly opt in.
+    let private_packs = headers
+        .get_all(HEADER_PRIVATE_PACKS)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .eq([PRIVATE_PACKS_R2_GET_V1.as_bytes()]);
     let demand = Arc::new(Demand {
         trusted: central,
         worker_id: caller.identity.worker_id.clone(),
-        filters: edge.filters(&caller, &request, formal, memory_cap_mb),
+        filters: edge.filters(&caller, &request, formal, memory_cap_mb, private_packs),
         memory_cap_mb,
         active_leases: active,
         slots,
@@ -1758,9 +1897,16 @@ async fn claim(
                 offer.trouble(TROUBLE_PAUSE_MS);
                 return Err(EdgeError::busy(TROUBLE_PAUSE_MS / 1000));
             }
-            Ok(Prepared::Ready(assignment)) => {
+            Ok(Prepared::Ready(assignment, grants)) => {
                 offer.keep();
+                edge.metrics.r2_pack_grants.add(grants);
                 let mut response = answer(StatusCode::OK, assignment);
+                if edge.r2_uploads.is_some() && identity.trusted {
+                    response.headers_mut().insert(
+                        header::HeaderName::from_static(HEADER_KPROOF_UPLOAD),
+                        HeaderValue::from_static(KPROOF_UPLOAD_R2_PUT_V1),
+                    );
+                }
                 response.headers_mut().insert(
                     header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
                     HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
@@ -1774,7 +1920,7 @@ async fn claim(
 }
 
 enum Prepared {
-    Ready(Vec<u8>),
+    Ready(Vec<u8>, u64),
     /// The job can never be handed out.
     Refused(Refusal),
     /// It cannot be read right now.
@@ -1848,6 +1994,19 @@ impl Edge {
                             }
                         }
                     };
+                    // A newly configured private pack might still be loading
+                    // or undergoing trust-root rotation. Wait at the source
+                    // instead of charging repeated download faults to workers.
+                    if let Some(storage) = &edge.config.r2 {
+                        let mut required = environment.base_packs.iter().chain(
+                            extra_plan.iter().flat_map(|plan| plan.precompiled_modules.iter().map(|module| &module.pack))
+                        );
+                        if required.any(|pack| storage.is_private(pack)
+                            && edge.packs.as_ref().and_then(|index| index.manifest(&pack.bao_root)).is_none())
+                        {
+                            return Err(EdgeError::busy(TROUBLE_PAUSE_MS / 1000));
+                        }
+                    }
                     let lane = &claimed.job.lane_id;
                     let handle = edge.handles.seal(lane, &lease.request_id, lease.epoch);
                     // The same input would panic for every node.
@@ -1867,15 +2026,21 @@ impl Edge {
                             now_ms(),
                             |worker, key| edge.scheduler.worker_has_key(worker, key),
                         );
+                        let grants = match &edge.config.r2 {
+                            None => 0,
+                            Some(r2) => r2.grant(&mut assignment.dependency_plan)
+                                .map_err(|_| Refusal::Fault("r2_pack_configuration".into()))?,
+                        };
                         assignment
                             .encode()
+                            .map(|bytes| (bytes, grants))
                             .map_err(|_| Refusal::Fault("assignment_not_encodable".into()))
                     }))
                     .unwrap_or_else(|_| Err(Refusal::Fault("assignment_failed".into())))
                 }
                 None => Err(Refusal::Fault("environment_not_configured".into())),
             };
-            Ok(assembled.map_or_else(Prepared::Refused, Prepared::Ready))
+            Ok(assembled.map_or_else(Prepared::Refused, |(bytes, count)| Prepared::Ready(bytes, count)))
         })
         .await
     }
@@ -2148,22 +2313,13 @@ async fn submit_result(
         }
         Checked::New(submission) => {
             edge.receive_attachments(&caller, &request, upload).await?;
-            let shared = edge.clone();
-            let request_id = submission.lease.request_id.clone();
-            let reply = blocking(&edge.writes, move || {
-                let lease_id = submission.lease.lease_id.clone();
-                let reply = shared.store.submit(*submission, now_ms())?;
-                shared.chunks.forget(&lease_id);
-                Ok(reply)
-            })
-            .await?;
-            if !reply.replayed {
-                edge.announce(&request_id, &reply.outcome);
-                edge.judge.notify_one();
-            }
-            reply
+            edge.commit_submission(*submission).await?
         }
     };
+    submit_response(reply)
+}
+
+fn submit_response(reply: SubmitReply) -> Result<Response, EdgeError> {
     let disposition = reply.outcome.disposition();
     message(&SubmitResultResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
@@ -2179,6 +2335,27 @@ enum Checked {
 }
 
 impl Edge {
+    /// One commit, replay and review path for both attachment transports.
+    async fn commit_submission(
+        self: &Arc<Self>,
+        submission: Submission,
+    ) -> Result<SubmitReply, EdgeError> {
+        let shared = self.clone();
+        let request_id = submission.lease.request_id.clone();
+        let reply = blocking(&self.writes, move || {
+            let lease_id = submission.lease.lease_id.clone();
+            let reply = shared.store.submit(submission, now_ms())?;
+            shared.chunks.forget(&lease_id);
+            Ok(reply)
+        })
+        .await?;
+        if !reply.replayed {
+            self.announce(&request_id, &reply.outcome);
+            self.judge.notify_one();
+        }
+        Ok(reply)
+    }
+
     /// Renew a started or unstarted lease and tell whether it is about to end anyway.
     /// During an upload in chunks only new chunks keep it, see decision D36.
     fn extend(
@@ -2371,6 +2548,14 @@ impl Edge {
             self.receive_part(caller, &request.lease, upload, PartSpec::kproof(report))
                 .await?
         };
+        self.keep_certificate(part, report).await
+    }
+
+    async fn keep_certificate(
+        &self,
+        part: StoredPart,
+        report: &pmev_contract::edge_v2::KproofReport,
+    ) -> Result<(), EdgeError> {
         let limit = self.config.max_kproof_bytes;
         let (vault, report) = (self.vault.clone(), report.clone());
         blocking(&self.writes, move || {
@@ -2418,27 +2603,66 @@ mod adaptive_cap_tests {
     #[test]
     fn adaptive_pending_cert_cap_covers_all_four_quadrants() {
         // Q1: Brand-new Sybil (even claiming 32/44 cores) stays pinned at 4 until >=10 verified.
-        assert_eq!(pending_certificates_cap(16, 0, false, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(4, 0, false, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(16, 0, false, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(4, 0, false, false),
+            BASE_MAX_PENDING_CERTS
+        );
 
         // Q2: Proven clean multi-slot donors scale `clamp(slots * 2, 4, 16)`; small (<4) stay at 4.
-        assert_eq!(pending_certificates_cap(1, 0, true, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(2, 0, true, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(3, 0, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(1, 0, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(2, 0, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(3, 0, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
         assert_eq!(pending_certificates_cap(4, 0, true, false), 8);
         assert_eq!(pending_certificates_cap(6, 0, true, false), 12);
-        assert_eq!(pending_certificates_cap(8, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(16, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(32, 0, true, false), ADAPTIVE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(8, 0, true, false),
+            ADAPTIVE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(16, 0, true, false),
+            ADAPTIVE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(32, 0, true, false),
+            ADAPTIVE_MAX_PENDING_CERTS
+        );
 
         // Q3: First-offense circuit-breaker: a single invalid cert in 24h drops straight back to 4.
-        assert_eq!(pending_certificates_cap(16, 1, true, false), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(8, 2, true, false), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(16, 1, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(8, 2, true, false),
+            BASE_MAX_PENDING_CERTS
+        );
 
         // Q4: Slow-lane or cooldown member (including `has_recent_faults` RT-1 revocation)
         // never gets expanded cap even with 0 invalid certs in 24h.
-        assert_eq!(pending_certificates_cap(16, 0, true, true), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(8, 0, true, true), BASE_MAX_PENDING_CERTS);
-        assert_eq!(pending_certificates_cap(4, 0, true, true), BASE_MAX_PENDING_CERTS);
+        assert_eq!(
+            pending_certificates_cap(16, 0, true, true),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(8, 0, true, true),
+            BASE_MAX_PENDING_CERTS
+        );
+        assert_eq!(
+            pending_certificates_cap(4, 0, true, true),
+            BASE_MAX_PENDING_CERTS
+        );
     }
 }

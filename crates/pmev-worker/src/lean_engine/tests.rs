@@ -282,6 +282,27 @@ fn sandbox_limits_are_reported_by_cause() {
 }
 
 #[test]
+fn signaled_job_drops_its_workspace_before_the_next_lease() {
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |spec, _| {
+            if spec.stdin == b"crash" {
+                fs::write(spec.scratch.join("unfinished.olean"), "partial").unwrap();
+                return report(Termination::Signaled(11), "");
+            }
+            proved()
+        },
+        None,
+        None,
+    );
+    let (class, _) = fault(&run(&engine, &draft("crash")));
+    assert_eq!(class, FailureClass::Environment);
+    assert_eq!(fs::read_dir(bench.jobs()).unwrap().count(), 0);
+    let next = run(&engine, &draft("theorem t : True := trivial"));
+    assert!(matches!(next, EdgeResult::DraftPassed(_)));
+}
+
+#[test]
 fn leftovers_of_a_crash_are_removed_at_startup() {
     let bench = Bench::new();
     let stale = bench.jobs().join("pmev-job-lease-1");
@@ -391,6 +412,7 @@ fn serve_one(mut stream: TcpStream, files: &BTreeMap<&'static str, Vec<u8>>) {
         .map_while(Result::ok)
         .take_while(|line| !line.is_empty())
     {
+        assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
             let (from, to) = value.split_once('-').unwrap();
             range = Some((from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap()));
@@ -398,6 +420,9 @@ fn serve_one(mut stream: TcpStream, files: &BTreeMap<&'static str, Vec<u8>>) {
     }
     let path = first.split(' ').nth(1).unwrap_or_default();
     let (head, body) = match (files.get(path), range) {
+        (None, _) if path == "/manifest?X-Amz-Signature=denied" => {
+            ("403 Forbidden\r\n".to_owned(), &[][..])
+        }
         (None, _) => ("404 Not Found\r\n".to_owned(), &[][..]),
         (Some(body), None) => ("200 OK\r\n".to_owned(), &body[..]),
         (Some(body), Some((from, to))) => (
@@ -502,6 +527,82 @@ fn importing(module: &str, pack: &PackRef) -> ClaimAssignment {
 }
 
 #[test]
+fn private_pack_is_claim_only_and_uses_fresh_urls_after_a_declined_grant() {
+    let mut bytes = vec![0; 40_000];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    bytes[..88].copy_from_slice(&olean(1)[..88]);
+    let pack = make_pack(&[("Dep.A", &bytes)], 1);
+    let base = serve_files(BTreeMap::from([
+        ("/pack?X-Amz-Signature=a%2Fb", pack.lcas),
+        ("/manifest?X-Amz-Signature=b%2Fc", pack.manifest),
+        ("/outboard?X-Amz-Signature=c%2Fd", pack.outboard),
+    ]));
+    let fresh = PackRef {
+        r2_url: format!("{base}/pack?X-Amz-Signature=a%2Fb"),
+        manifest_url: format!("{base}/manifest?X-Amz-Signature=b%2Fc"),
+        outboard_url: format!("{base}/outboard?X-Amz-Signature=c%2Fd"),
+        ..pack.reference
+    };
+    let bench = Bench::new();
+    let engine = bench.engine(|_, _| proved(), None, Some(test_trust()));
+    assert!(matches!(
+        engine.prewarm_pack(&fresh, &Arc::default()),
+        PrewarmOutcome::Skipped
+    ));
+    // The first lease declines before start. No stale URLs are retried on the second lease.
+    let mut denied = fresh.clone();
+    denied.manifest_url = format!("{base}/manifest?X-Amz-Signature=denied");
+    let center = Center::new();
+    center.with(|inner| {
+        inner.jobs.push_back(importing("Dep.A", &denied));
+        let mut retry = importing("Dep.A", &fresh);
+        retry.lease = job(2).lease;
+        inner.jobs.push_back(retry);
+    });
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("freshly granted pack", |s| !s.submissions.is_empty());
+    });
+    center.with(|s| {
+        assert_eq!(s.declines, [DeclineReason::DependencyUnavailable]);
+        assert_eq!(s.starts, [job(2).lease.lease_ref()]);
+        assert!(matches!(
+            s.submissions[0].1.result,
+            EdgeResult::DraftPassed(_)
+        ));
+    });
+    assert_eq!(bench.runs().len(), 1);
+}
+
+#[test]
+fn base_view_key_preserves_private_identity_without_storing_a_grant() {
+    let mut pack = publish(make_pack(&[("Dep.A", &olean(1))], 1));
+    let key = |p: &PackRef| LeanEngine::base_view_key(1, TOOLCHAIN, std::slice::from_ref(p));
+    let public = key(&pack);
+    pack.r2_url.push_str("?X-Amz-Signature=first");
+    let private = key(&pack);
+    assert_ne!(private, public);
+    pack.r2_url = pack.r2_url.replace("first", "second");
+    assert_eq!(key(&pack), private);
+    pack.manifest_size -= 1;
+    assert_ne!(key(&pack), private);
+    pack.manifest_size += 1;
+    pack.dictionary_url = Some("https://example.org/dictionary".into());
+    assert_ne!(key(&pack), private);
+}
+
+#[cfg(unix)]
+#[test]
+fn certificate_output_does_not_follow_links_or_read_special_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::write(&real, KPROOF_MAGIC).unwrap();
+    let link = dir.path().join("link.kproof");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(upload(&link, false, true).is_err());
+    assert!(open_regular_file(dir.path()).is_err());
+}
+
+#[test]
 fn verified_packs_reach_the_library_directory() {
     let (a, b) = (olean(1), olean(2));
     let pack = publish(make_pack(&[("Dep.A", &a), ("Dep.B", &b)], 1));
@@ -530,6 +631,65 @@ fn verified_packs_reach_the_library_directory() {
         let result = *engine.execute(prepared, &job, &control()).result;
         assert!(matches!(result, EdgeResult::DraftPassed(_)), "{result:?}");
     }
+}
+
+#[test]
+fn cached_base_rechecks_requested_modules_and_signed_manifest() {
+    let pack = publish(make_pack(&[("Dep.A", &olean(1))], 1));
+    let root = Hash::from_hex(&pack.bao_root).unwrap();
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(test_trust()));
+    let mut job = importing("Dep.A", &pack);
+    job.dependency_plan.base_packs = vec![pack];
+    let acquire = || engine.prepare(&job, &control()).unwrap().base_view.unwrap();
+    let first = acquire();
+    assert!(Arc::ptr_eq(&first, &acquire()));
+
+    let mut absent = job.clone();
+    absent.dependency_plan.precompiled_modules[0].module = "Dep.Missing".into();
+    assert_eq!(
+        engine.prepare(&absent, &control()).err(),
+        Some(DeclineReason::DependencyUnavailable)
+    );
+
+    let store = engine.store().unwrap();
+    let signed = store.cached_manifest(&root).unwrap();
+    store.cache_manifest(&root, b"damaged").unwrap();
+    let repaired = acquire();
+    assert!(!Arc::ptr_eq(&first, &repaired));
+    assert_eq!(store.cached_manifest(&root).unwrap(), signed);
+    assert!(Arc::ptr_eq(&repaired, &acquire()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_base_rebuilds_on_unlisted_file_or_replaced_link() {
+    let data = olean(1);
+    let pack = publish(make_pack(&[("Dep.A", &data)], 1));
+    let bench = Bench::new();
+    let engine = bench.engine(compile_dependency, None, Some(test_trust()));
+    let mut job = draft("import Dep.A");
+    job.dependency_plan.base_packs = vec![pack];
+    let acquire = || engine.prepare(&job, &control()).unwrap().base_view.unwrap();
+    let first = acquire();
+    let unlisted = "Dep/Other.olean";
+    fs::write(first.workspace.lib_dir().join(unlisted), &data).unwrap();
+    let clean = acquire();
+    assert!(!Arc::ptr_eq(&first, &clean));
+    assert!(!clean.workspace.lib_dir().join(unlisted).exists());
+
+    // Same name, length and number of entries, but no longer the pinned object.
+    let target = "Dep/A.olean";
+    let path = clean.workspace.lib_dir().join(target);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, olean(2)).unwrap();
+    let repaired = acquire();
+    assert!(!Arc::ptr_eq(&clean, &repaired));
+    assert_eq!(
+        fs::read(repaired.workspace.lib_dir().join(target)).unwrap(),
+        data
+    );
+    assert!(Arc::ptr_eq(&repaired, &acquire()));
 }
 
 #[test]
@@ -739,9 +899,21 @@ fn only_the_protocol_limit_makes_a_certificate_too_large() {
     let EdgeResult::KproofUploaded(report) = &*submission.result else {
         panic!("{:?}", submission.result);
     };
-    assert!(report.is_chunked());
-    let digest = hex::encode(Sha256::digest(&submission.attachments[0].1));
-    assert_eq!(digest, report.kproof_sha256);
+    assert!(report.is_chunked() && submission.attachments.is_empty());
+    assert_eq!(report.encoding, BlobEncoding::Identity);
+    let mut file = submission.chunk_file.unwrap();
+    assert_eq!(file.metadata().unwrap().len(), report.encoded_size_bytes);
+    std::io::Seek::rewind(&mut file).unwrap();
+    let mut digest = Sha256::new();
+    let mut block = vec![0; 128 * 1024];
+    loop {
+        let n = file.read(&mut block).unwrap();
+        if n == 0 {
+            break;
+        }
+        digest.update(&block[..n]);
+    }
+    assert_eq!(hex::encode(digest.finalize()), report.kproof_sha256);
     // 超过协议上限的连读都不读。
     let submission = writes(b"KPRF\x01", Some(MAX_KPROOF_BYTES + 1));
     let (class, detail) = fault(&submission.result);
@@ -1533,7 +1705,9 @@ fn canonical_header_enforces_zero_tolerance_and_pch_key_binds_all_d_options() {
         })
     );
     assert_eq!(
-        extract_canonical_header(b"import Init\r\nimport Std\r\n\r\ntheorem t : True := trivial\r\n"),
+        extract_canonical_header(
+            b"import Init\r\nimport Std\r\n\r\ntheorem t : True := trivial\r\n"
+        ),
         Some(CanonicalHeader {
             kind: HeaderKind::Classic,
             text: "import Init\nimport Std\n".to_owned(),
@@ -1650,9 +1824,14 @@ fn canonical_header_enforces_zero_tolerance_and_pch_key_binds_all_d_options() {
     assert_ne!(k1, k_hb, "maxHeartbeats must participate in PCH cache key");
     assert_ne!(k1, k_async, "Elab.async must participate in PCH cache key");
     assert_ne!(k1, k_auto, "autoImplicit must participate in PCH cache key");
-    assert_ne!(k1, k_pack, "base pack bao_root must participate in PCH cache key");
+    assert_ne!(
+        k1, k_pack,
+        "base pack bao_root must participate in PCH cache key"
+    );
 
-    assert!(is_light_submission(b"import Mathlib\ntheorem t : True := trivial\n"));
+    assert!(is_light_submission(
+        b"import Mathlib\ntheorem t : True := trivial\n"
+    ));
     let heavy = (0..6)
         .map(|i| format!("theorem t{i} : True := trivial\n"))
         .collect::<String>();
@@ -1678,7 +1857,11 @@ fn pch_cache_warms_header_only_reuses_snapshot_and_poisons_on_crash() {
                 // Invariant #4: header-only build must NEVER receive user proof body.
                 assert_eq!(spec.stdin, b"import Lean\n");
                 fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"FAKE_OLEAN_V3_SNAP").unwrap();
-                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/toolchain/Lean.olean\n").unwrap();
+                fs::write(
+                    spec.scratch.join(DEPS_OUTPUT_NAME),
+                    b"/toolchain/Lean.olean\n",
+                )
+                .unwrap();
                 let mut r = report(Termination::Exited(0), "");
                 r.outputs = vec![
                     PathBuf::from(SNAP_OUTPUT_NAME),
@@ -1764,7 +1947,10 @@ fn pch_cache_warms_header_only_reuses_snapshot_and_poisons_on_crash() {
 
     // Job 5 (leading comment): zero-tolerance gate skips PCH completely.
     let commented = draft("-- leading comment\nimport Lean\ntheorem t : True := trivial\n");
-    assert!(matches!(run(&engine, &commented), EdgeResult::DraftPassed(_)));
+    assert!(matches!(
+        run(&engine, &commented),
+        EdgeResult::DraftPassed(_)
+    ));
     let runs = bench.runs();
     assert_eq!(runs.len(), 7);
     assert!(!runs[6]
@@ -1846,7 +2032,10 @@ fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
     let runs = bench.runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].stdin, b"module import Lean\n");
-    assert_eq!(runs[1].stdin, b"module import Lean\ntheorem t : True := trivial\n");
+    assert_eq!(
+        runs[1].stdin,
+        b"module import Lean\ntheorem t : True := trivial\n"
+    );
     assert!(runs[1]
         .args
         .iter()
@@ -1863,7 +2052,8 @@ fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
     );
 
     // 3. Native `module\npublic import Lean\n` builds and reuses its own isolated Module PCH.
-    let m1 = draft("module\npublic import Lean\npublic section\ntheorem t : True := trivial\nend\n");
+    let m1 =
+        draft("module\npublic import Lean\npublic section\ntheorem t : True := trivial\nend\n");
     assert!(matches!(run(&engine, &m1), EdgeResult::DraftPassed(_)));
     let runs = bench.runs();
     assert_eq!(runs[2].stdin, b"import Lean\n");
@@ -1898,7 +2088,9 @@ fn module_pch_and_draft_only_t1_gate_never_touches_formal_jobs() {
     // 6. `all_dependencies_are_module` rejects empty slice (zero vacuous truth!) and enforces D7
     //    `.olean` <-> `.olean.private` pairing.
     let store = LocalStore::open(bench.dir.path().join("cas-mod-check"), GIB).unwrap();
-    let f_ol_plain = store.put_bytes(blake3::hash(b"ol-plain"), b"ol-plain").unwrap();
+    let f_ol_plain = store
+        .put_bytes(blake3::hash(b"ol-plain"), b"ol-plain")
+        .unwrap();
     let f_ol_mod = store.put_bytes(blake3::hash(b"ol-mod"), b"ol-mod").unwrap();
     let f_pr_mod = store.put_bytes(blake3::hash(b"pr-mod"), b"pr-mod").unwrap();
     assert!(!all_dependencies_are_module(&[]));
@@ -2027,7 +2219,10 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
     let mod_olean = make_olean_v2(1, true);
     let classic_olean = make_olean_v2(2, false);
     let pack = publish(make_pack(
-        &[("Goldbach.Base", &mod_olean), ("Legacy.Base", &classic_olean)],
+        &[
+            ("Goldbach.Base", &mod_olean),
+            ("Legacy.Base", &classic_olean),
+        ],
         1,
     ));
 
@@ -2040,8 +2235,11 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
                 .any(|a| a.to_string_lossy().starts_with("--incr-header-save="))
             {
                 fs::write(spec.scratch.join(SNAP_OUTPUT_NAME), b"BASE_VIEW_SNAP").unwrap();
-                fs::write(spec.scratch.join(DEPS_OUTPUT_NAME), b"/base/Goldbach/Base.olean\n")
-                    .unwrap();
+                fs::write(
+                    spec.scratch.join(DEPS_OUTPUT_NAME),
+                    b"/base/Goldbach/Base.olean\n",
+                )
+                .unwrap();
                 let mut r = report(Termination::Exited(0), "");
                 r.outputs = vec![
                     PathBuf::from(SNAP_OUTPUT_NAME),
@@ -2097,7 +2295,11 @@ fn trinity_base_view_cache_pch_and_105b_ismodule_probe_end_to_end() {
     let j2 = with_base("import Goldbach.Base\ntheorem t2 : 1 + 1 = 2 := rfl\n");
     assert!(matches!(run(&engine, &j2), EdgeResult::DraftPassed(_)));
     let runs = bench.runs();
-    assert_eq!(runs.len(), 3, "second job must hit warm Module PCH in 1 run");
+    assert_eq!(
+        runs.len(),
+        3,
+        "second job must hit warm Module PCH in 1 run"
+    );
     assert!(runs[2]
         .args
         .iter()

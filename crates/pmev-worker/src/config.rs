@@ -335,7 +335,8 @@ pub struct Config {
     /// 每个任务的 Lean 线程数，缺省为逻辑核数的一半。
     #[serde(default)]
     pub lean_threads: Option<u16>,
-    /// 全部任务合计的内存上限，只能比自动计算的更低。
+    /// 全部任务合计的内存上限，不能突破当前空闲量与主机硬上限。
+    /// Linux 有效内存不超过 8 GiB 时默认 2816 MiB，优先接轻量任务。
     #[serde(default)]
     pub max_memory_mb: Option<u32>,
     #[serde(default = "default_cache_gb")]

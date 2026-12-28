@@ -1,6 +1,10 @@
 //! The edge listener over real HTTP, against a stand-in for the Host.
 
+#[path = "edge_api/canary_inventory.rs"]
+mod canary_inventory;
 mod common;
+#[path = "edge_api/r2.rs"]
+mod r2;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -22,13 +26,12 @@ use pmev_server::edge_api::{
     self, CanaryDesk, EdgeConfig, EdgeEnvironment, EdgeHooks, EdgeSetup, FinalReview, PackIndex,
     UploadTimeouts, Vault,
 };
-use pmev_server::http_util::serve;
+use pmev_server::http_util::{serve, stopped};
 use pmev_server::metrics::Metrics;
 use pmev_server::now_ms;
 use pmev_server::scheduling::fault_rate_exceeded;
 use pmev_store::{
-    JobSchedule, LeaseState, NewJob, ResourceDecision, Store, StoreError, StoreOptions, Verdict,
-    WorkerReport,
+    JobSchedule, LeaseState, NewJob, ResourceDecision, Store, StoreOptions, Verdict, WorkerReport,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -42,6 +45,7 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
+use tokio::task::JoinSet;
 
 const ENVIRONMENT: &str = "env-v1";
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
@@ -94,6 +98,7 @@ struct Rig {
     address: SocketAddr,
     http: reqwest::Client,
     stop: watch::Sender<bool>,
+    tasks: JoinSet<()>,
 }
 
 impl Drop for Rig {
@@ -112,13 +117,21 @@ async fn rig_with(hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig
 
 /// On a state directory that may have been used before.
 async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig {
+    let mut tasks = JoinSet::new();
+    let (stop, shutdown) = watch::channel(false);
     let members = Arc::new(Members::default());
     let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host_origin = format!("http://{}", host.local_addr().unwrap());
     let app = Router::new()
         .route("/api/health", get(health))
         .with_state(members.clone());
-    tokio::spawn(async move { axum::serve(host, app).await.unwrap() });
+    let mut host_shutdown = shutdown.clone();
+    tasks.spawn(async move {
+        axum::serve(host, app)
+            .with_graceful_shutdown(async move { stopped(&mut host_shutdown).await })
+            .await
+            .unwrap()
+    });
 
     let pack = PackRef {
         pack_id: "mathlib-base".into(),
@@ -137,6 +150,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         extension_packs: vec![],
     };
     let mut edge = EdgeConfig {
+        r2: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         environments: BTreeMap::from([(ENVIRONMENT.to_owned(), environment)]),
         trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
@@ -151,6 +165,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         },
         max_kproof_bytes: 64 << 20,
         upload_stall: Duration::from_secs(120),
+        max_unstarted: Duration::from_secs(600),
         pack_trust: None,
         trust_root_base_url: None,
         min_trust_root_version: None,
@@ -158,24 +173,14 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     };
     change(&mut edge);
     let lanes = config(&vars(dir.path())).lanes;
-    // The tasks of an earlier rig may take a moment to let go of the store.
-    let end = Instant::now() + Duration::from_secs(10);
-    let store = loop {
-        // Members that faulted on a job get it back soon.
-        let options = StoreOptions {
-            retry_backoff_ms: 500,
-            max_transient_failures: 2,
-            ..StoreOptions::default()
-        };
-        match Store::open(&dir.path().join("store"), options) {
-            Err(StoreError::AlreadyOpen) if Instant::now() < end => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            opened => break opened.unwrap(),
-        }
+    // Members that faulted on a job get it back soon.
+    let options = StoreOptions {
+        retry_backoff_ms: 500,
+        max_transient_failures: 2,
+        ..StoreOptions::default()
     };
+    let store = Store::open(&dir.path().join("store"), options).unwrap();
     let wake = Arc::new(Notify::new());
-    let (stop, shutdown) = watch::channel(false);
     let limits = edge.connection_limits();
     let metrics = Arc::new(Metrics::default());
     let service = edge_api::build(EdgeSetup {
@@ -193,11 +198,11 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     // The order of `app::start`.
     service.recover.await;
     for task in service.tasks {
-        tokio::spawn(task);
+        tasks.spawn(task);
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(serve(listener, service.router, limits, shutdown));
+    tasks.spawn(serve(listener, service.router, limits, shutdown));
     Rig {
         dir,
         store,
@@ -210,6 +215,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         address,
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         stop,
+        tasks,
     }
 }
 
@@ -218,6 +224,19 @@ fn lean_payload(id: &str, capability: &str, source: &str) -> LeanPayload {
 }
 
 impl Rig {
+    /// Like Server::wait, drain the listener and background tasks before reopening
+    /// the state directory. A leftover Store clone must fail the very first open.
+    async fn shutdown(mut self) {
+        self.stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(task) = self.tasks.join_next().await {
+                task.unwrap();
+            }
+        })
+        .await
+        .expect("edge listener or background task did not stop");
+    }
+
     fn enqueue(&self, id: &str) {
         self.enqueue_as(lean_payload(id, "lean4:l1", GOOD), JobSchedule::default());
     }
@@ -314,13 +333,17 @@ fn refused(answer: &Answer, status: u16, error: &str) {
 }
 
 impl Node<'_> {
-    async fn send(&self, path: &str, content_type: &str, body: Vec<u8>) -> Answer {
-        let response = self
-            .rig
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.rig
             .http
             .post(format!("http://{}{path}", self.rig.address))
             .bearer_auth(&self.token)
             .header("x-forwarded-for", &self.address)
+    }
+
+    async fn send(&self, path: &str, content_type: &str, body: Vec<u8>) -> Answer {
+        let response = self
+            .post(path)
             .header("content-type", content_type)
             .body(body)
             .send()
@@ -1361,7 +1384,7 @@ async fn a_running_job_survives_a_restart_of_the_listener() {
     old.enqueue("r1");
     let lease = node.begin().await;
     let dir = old.dir.clone();
-    drop(old);
+    old.shutdown().await;
     let new = rig_in(dir, EdgeHooks::default(), |_| {}).await;
     let node = new.node(1).await;
     assert_eq!(node.renew(&lease).await.0, 200);
@@ -1423,7 +1446,7 @@ async fn a_large_certificate_arrives_in_any_order_and_across_a_restart() {
     refused(&early, 409, "incomplete_upload");
 
     let dir = old.dir.clone();
-    drop(old);
+    old.shutdown().await;
     let new = rig_in(dir, EdgeHooks::default(), |_| {}).await;
     let node = new.node(1).await;
     assert_eq!(missing(&node.chunk(&lease, &report, None).await), [1]);
@@ -1885,6 +1908,7 @@ async fn only_configured_members_count_as_the_center() {
         detail: "out of memory".into(),
         next: ResourceDecision::Retry {
             min_tier: MemoryTier::T1_16G,
+            min_offer_mb: 0,
             preferred_tier: MemoryTier::T1_16G,
             trusted_only: true,
         },
@@ -2074,7 +2098,10 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..4 {
         let lease = donor.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         syb_leases.push(lease.lease_id);
     }
     assert_eq!(donor.claim_for(1, "lean4:l1").await.0, 204);
@@ -2088,13 +2115,19 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
         rig.enqueue(&format!("warm-{n}"));
         let lease = donor.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
     // Drain the 1 remaining queued job `syb-4` first so the queue is empty and clean.
     let extra = donor.begin().await;
     let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-    assert_eq!(donor.submit(&extra, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+    assert_eq!(
+        donor.submit(&extra, pass, &[(PART_KPROOF, &plain)]).await.0,
+        200
+    );
     settle_passed(&rig, &extra.lease_id);
 
     for n in 0..17 {
@@ -2104,7 +2137,10 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..16 {
         let lease = donor.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            donor.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         burst_leases.push(lease.lease_id);
     }
     assert_eq!(rig.store.pending_certificates("member-1"), Ok(16));
@@ -2113,7 +2149,12 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
 
     // Quadrant 3: First-offense circuit-breaker — rejecting 1 forged cert immediately drops
     // the donor's cap back from 16 to 4 (even after draining pending certs down to 4).
-    let bad = rig.store.find_lease(&burst_leases[0]).unwrap().unwrap().lease;
+    let bad = rig
+        .store
+        .find_lease(&burst_leases[0])
+        .unwrap()
+        .unwrap()
+        .lease;
     rig.store
         .reject_evidence(&bad.lease_ref(), &donor.worker_id, "forged", now_ms())
         .unwrap();
@@ -2135,18 +2176,31 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..2 {
         let lease = cooldown.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            cooldown
+                .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+                .await
+                .0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
     for n in 0..8 {
         rig.enqueue(&format!("cd-ok-{n}"));
         let lease = cooldown.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            cooldown
+                .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+                .await
+                .0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
     assert_eq!(
-        rig.store.has_verified_accepted_certificates("member-2", 0, 10),
+        rig.store
+            .has_verified_accepted_certificates("member-2", 0, 10),
         Ok(true)
     );
     // Inject 1 wall-clock-elapsed unconfirmed timeout (timeout_secs = 1 -> >= 900 ms elapsed).
@@ -2156,7 +2210,12 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     };
     rig.enqueue_as(lean_payload("cd-to", "lean4:l1", GOOD), to_sched);
     let to_lease = cooldown.begin().await;
-    let to_real = rig.store.find_lease(&to_lease.lease_id).unwrap().unwrap().lease;
+    let to_real = rig
+        .store
+        .find_lease(&to_lease.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
     rig.store
         .submit(
             pmev_store::Submission {
@@ -2172,7 +2231,10 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
         )
         .unwrap();
     assert_eq!(
-        rig.store.member_fault_status("member-2", 0, 5).unwrap().unconfirmed_timeouts,
+        rig.store
+            .member_fault_status("member-2", 0, 5)
+            .unwrap()
+            .unconfirmed_timeouts,
         1
     );
     // Cooldown member may upload up to base cap 4, and MUST pause on the 5th.
@@ -2182,7 +2244,13 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     for _ in 0..4 {
         let lease = cooldown.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(cooldown.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            cooldown
+                .submit(&lease, pass, &[(PART_KPROOF, &plain)])
+                .await
+                .0,
+            200
+        );
     }
     assert_eq!(rig.store.pending_certificates("member-2"), Ok(4));
     assert_eq!(
@@ -2373,6 +2441,61 @@ async fn a_node_must_introduce_itself_first() {
 }
 
 #[tokio::test]
+async fn heartbeat_prewarm_packs_respects_legacy_32_cap_and_serves_34_to_modern_workers() {
+    let rig = rig_with(EdgeHooks::default(), |edge| {
+        let env = edge.environments.get_mut(ENVIRONMENT).unwrap();
+        env.base_packs = (0..34)
+            .map(|i| PackRef {
+                pack_id: format!("mathlib-{i:04}"),
+                bao_root: format!("{i:064x}"),
+                size: 4096,
+                r2_url: format!("https://r2.example/mathlib-{i:04}.lcas"),
+                manifest_url: format!("https://r2.example/mathlib-{i:04}.ltoc"),
+                manifest_size: 256,
+                outboard_url: format!("https://r2.example/mathlib-{i:04}.obao"),
+                dictionary_url: None,
+                p2p_peers: vec![],
+            })
+            .collect();
+    })
+    .await;
+
+    // Legacy 0.2.0 worker (profile + no modern User-Agent) must receive <= 32 packs
+    // so older binaries never reject the heartbeat response.
+    let legacy = rig.stranger(101, "draft_verifier");
+    let mut legacy_hb = heartbeat(&legacy.worker_id, true);
+    legacy_hb.profile.as_mut().unwrap().client_version = "0.2.0".into();
+    let legacy_reply = legacy
+        .send(
+            PATH_HEARTBEAT,
+            "application/json",
+            legacy_hb.encode().unwrap(),
+        )
+        .await;
+    assert_eq!(legacy_reply.0, 200);
+    let legacy_decoded = HeartbeatResponse::decode(&legacy_reply.1).unwrap();
+    assert_eq!(legacy_decoded.prewarm_packs.len(), LEGACY_MAX_PREWARM_PACKS);
+
+    // Both sides of a rolling update must get the complete set.
+    for (id, version) in [(102, "0.2.1"), (103, env!("CARGO_PKG_VERSION"))] {
+        let modern = rig.stranger(id, "draft_verifier");
+        let mut modern_hb = heartbeat(&modern.worker_id, true);
+        modern_hb.profile.as_mut().unwrap().client_version = version.into();
+        let modern_reply = modern
+            .send(
+                PATH_HEARTBEAT,
+                "application/json",
+                modern_hb.encode().unwrap(),
+            )
+            .await;
+        assert_eq!(modern_reply.0, 200);
+        let modern_decoded = HeartbeatResponse::decode(&modern_reply.1).unwrap();
+        assert_eq!(modern_decoded.prewarm_packs.len(), 34);
+        assert_eq!(modern_decoded.prewarm_packs[33].pack_id, "mathlib-0033");
+    }
+}
+
+#[tokio::test]
 async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
     use axum::extract::Path as UrlPath;
     use axum::response::IntoResponse;
@@ -2398,16 +2521,29 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
     let v2_doc = sign_trust_root(&make_root(2, &k2), &[k1, k2]).unwrap();
 
     // Local HTTP server serving published `v<N>.pmroot` files.
-    type PublishedRoots = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-    let published: PublishedRoots = Arc::default();
+    #[derive(Default)]
+    struct PublishedRoots {
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        requests: AtomicUsize,
+        polling: Notify,
+        resume: Notify,
+    }
+    let published = Arc::new(PublishedRoots::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/roots", listener.local_addr().unwrap());
     let app = Router::new()
         .route(
             "/roots/{name}",
             get(
-                |State(files): State<PublishedRoots>, UrlPath(name): UrlPath<String>| async move {
-                    match files.lock().unwrap().get(&name).cloned() {
+                |State(roots): State<Arc<PublishedRoots>>, UrlPath(name): UrlPath<String>| async move {
+                    // Hold the first background fetch past shutdown. It must not keep
+                    // the database locked, regardless of network latency or retries.
+                    if roots.requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        roots.polling.notify_one();
+                        roots.resume.notified().await;
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    match roots.files.lock().unwrap().get(&name).cloned() {
                         Some(bytes) => (StatusCode::OK, bytes).into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
@@ -2423,11 +2559,9 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
             c.pack_trust = Some(trust);
             c.trust_root_base_url = Some(url);
             c.min_trust_root_version = Some(1);
-            // Avoid external DNS lookups during pack manifest refresh in isolated tests.
+            // Only the local root publisher participates in this test.
             for env in c.environments.values_mut() {
-                for pack in &mut env.base_packs {
-                    pack.manifest_url = "https://127.0.0.1:9/base.json".into();
-                }
+                env.base_packs.clear();
             }
         }
     };
@@ -2438,6 +2572,9 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
         configure(genesis.clone(), base_url.clone()),
     )
     .await;
+    tokio::time::timeout(Duration::from_secs(5), published.polling.notified())
+        .await
+        .expect("the background trust root poll did not start");
     let node = old.stranger(1, "trusted_verifier");
 
     // First heartbeat without trust_root_version: server announces v1 and base URL,
@@ -2473,6 +2610,7 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
 
     // Publish v2.pmroot and trigger rotation poll on PackIndex (on a blocking thread, as `load_packs` does).
     published
+        .files
         .lock()
         .unwrap()
         .insert("v2.pmroot".into(), v2_doc.clone());
@@ -2507,14 +2645,15 @@ async fn heartbeat_announces_trust_root_rotates_and_persists_across_restart() {
 
     // Restart server from the SAME genesis v1 trust store, with v2.pmroot removed from HTTP
     // so only the persisted `<state_dir>/trust-roots/v2.pmroot` file can restore v2.
-    published.lock().unwrap().clear();
-    drop(old);
+    published.files.lock().unwrap().clear();
+    old.shutdown().await;
     let new = rig_in(
         dir,
         EdgeHooks::default(),
         configure(genesis, base_url.clone()),
     )
     .await;
+    published.resume.notify_one();
     assert_eq!(new.packs.as_ref().unwrap().trust_root_version(), 2);
     let node = new.stranger(1, "trusted_verifier");
     let mut hb2 = heartbeat(&node.worker_id, false);
@@ -2566,7 +2705,10 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
         rig.enqueue(&format!("gh-warm-{n}"));
         let lease = gray.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         settle_passed(&rig, &lease.lease_id);
     }
 
@@ -2587,7 +2729,10 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
     for _ in 0..4 {
         let lease = gray.begin().await;
         let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
-        assert_eq!(gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0, 200);
+        assert_eq!(
+            gray.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
         pend_ids.push(lease.lease_id);
     }
     assert_eq!(rig.store.pending_certificates("member-1"), Ok(4));

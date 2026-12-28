@@ -18,6 +18,21 @@ fn lean_bin() -> PathBuf {
         .into()
 }
 
+// These opt-in tests run real tools outside the worker sandbox. Use the same
+// per-child guard as the pack tests, including for leanchecker on WSL.
+fn lean_command(program: PathBuf) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/scripts/without_core.py");
+        let mut command = Command::new("python3");
+        command.args(["-I", "-S"]).arg(script).arg(program);
+        command
+    }
+    #[cfg(not(target_os = "linux"))]
+    Command::new(program)
+}
+
 fn text(output: &Output) -> String {
     [&output.stdout[..], &output.stderr[..]]
         .map(|bytes| String::from_utf8_lossy(bytes).replace("\r\n", "\n"))
@@ -25,9 +40,13 @@ fn text(output: &Output) -> String {
 }
 
 fn compile(source: &str, library: &Path) -> (bool, String) {
-    let mut child = Command::new(lean_bin())
+    compile_with_limit(source, library, "-M4096")
+}
+
+fn compile_with_limit(source: &str, library: &Path, rss_limit: &str) -> (bool, String) {
+    let mut child = lean_command(lean_bin())
         .args(LEAN_OPTIONS)
-        .args(["-j1", "-M4096", "--stdin"])
+        .args(["-j1", rss_limit, "--stdin"])
         .env("LEAN_PATH", library)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -47,7 +66,7 @@ fn install(library: &Path, module: &str, source: &str) {
     std::fs::create_dir_all(base.parent().unwrap()).unwrap();
     let file = base.with_extension("lean");
     std::fs::write(&file, source).unwrap();
-    let output = Command::new(lean_bin())
+    let output = lean_command(lean_bin())
         .arg("-o")
         .arg(base.with_extension("olean"))
         .arg(&file)
@@ -239,7 +258,7 @@ fn accepted_by_guard_and_lean_but_unsound() {
     let unchecked = guarded(&format!("import Lib.Unchecked\n{goal} := lie\n"), &[goal]);
     assert_eq!(verdict(&unchecked, dir.path()), Ok(()));
     let checker = lean_bin().with_file_name(format!("leanchecker{}", std::env::consts::EXE_SUFFIX));
-    let replay = Command::new(checker)
+    let replay = lean_command(checker)
         .arg("Lib.Unchecked")
         .env("LEAN_PATH", dir.path())
         .output()
@@ -289,7 +308,16 @@ fn lean_reads_code_that_the_old_comment_mask_hid() {
 /// `PMEV_MATHLIB_PATH` is the search path of a built Mathlib v4.36.0 (`fc4f59e5`).
 fn compile_with_mathlib(source: &str) -> (bool, String) {
     let path = std::env::var_os("PMEV_MATHLIB_PATH").expect("PMEV_MATHLIB_PATH");
-    compile(source, Path::new(&path))
+    // On Linux, the Mathlib mappings alone account for about 7 GiB of RSS.
+    // A tool failure must not masquerade as an expected rejection.
+    let rss = if cfg!(target_os = "linux") {
+        "-M8192"
+    } else {
+        "-M4096"
+    };
+    let (ok, text) = compile_with_limit(source, Path::new(&path), rss);
+    assert!(!text.contains("lean::memory_exception"), "{text}");
+    (ok, text)
 }
 
 /// An upgrade that adds a token able to hide code from the text rules fails here.

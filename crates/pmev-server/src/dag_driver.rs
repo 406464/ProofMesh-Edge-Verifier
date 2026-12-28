@@ -318,7 +318,9 @@ impl SandboxDagCompiler {
         let mut args: Vec<OsString> = LEAN_OPTIONS.iter().map(Into::into).collect();
         args.extend([
             "-M".into(),
-            (self.limits.memory_bytes / MIB).to_string().into(),
+            pmev_sandbox::limits::lean_rss_limit_mb(self.limits.memory_bytes / MIB)
+                .to_string()
+                .into(),
             "-j".into(),
             self.limits.threads.to_string().into(),
         ]);
@@ -4869,7 +4871,7 @@ mod tests {
         (dir, Arc::new(install))
     }
 
-    type StepFn = Box<dyn FnMut(&ExecSpec) -> Result<ExecReport, SandboxError> + Send>;
+    type StepFn = Box<dyn FnMut(&ExecSpec, &Limits) -> Result<ExecReport, SandboxError> + Send>;
 
     struct ScriptedRunner {
         steps: Mutex<VecDeque<StepFn>>,
@@ -4887,7 +4889,7 @@ mod tests {
         fn run(
             &self,
             spec: &ExecSpec,
-            _: &Limits,
+            limits: &Limits,
             _: &AtomicBool,
         ) -> Result<ExecReport, SandboxError> {
             let mut step = self
@@ -4896,7 +4898,7 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .expect("unexpected sandbox invocation");
-            step(spec)
+            step(spec, limits)
         }
     }
 
@@ -4914,6 +4916,19 @@ mod tests {
         }
     }
 
+    fn assert_dag_lean_limits(spec: &ExecSpec, limits: &Limits, hard_mb: u64, linux_rss_mb: u64) {
+        let rss = if cfg!(target_os = "linux") {
+            linux_rss_mb
+        } else {
+            hard_mb
+        };
+        let flags = ["-M", &rss.to_string(), "-j", "1"].map(OsString::from);
+        assert!(spec.args[LEAN_OPTIONS.len()..].starts_with(&flags));
+        assert_eq!(spec.args.iter().filter(|arg| *arg == "-M").count(), 1);
+        assert_eq!(limits.memory_bytes, hard_mb * MIB);
+        assert_eq!(limits.swap_bytes, 0);
+    }
+
     #[test]
     fn sandbox_dag_compiler_compiles_definitions_seals_and_classifies_errors() {
         let (_inst_dir, install) = toy_install();
@@ -4926,7 +4941,8 @@ mod tests {
         let olean_2 = fake_olean.clone();
         let runner =
             ScriptedRunner::new(vec![
-                Box::new(move |spec| {
+                Box::new(move |spec, limits| {
+                    assert_dag_lean_limits(spec, limits, 4096, 12_288);
                     // Audit MEDIUM #12: named definitions compile from `-R <src>` `<src>/Big/Defs.lean`.
                     assert!(spec.args.iter().any(|a| a == "-R"));
                     assert!(spec.args.iter().all(|a| a != "--stdin"));
@@ -4937,13 +4953,15 @@ mod tests {
                     fs::write(spec.scratch.join(OLEAN_OUT), &olean_1).unwrap();
                     Ok(report_ok(vec![OLEAN_OUT.into()]))
                 }),
-                Box::new(|spec| {
+                Box::new(|spec, limits| {
                     // Named definitions export under `Big.Defs`, never `_stdin`.
+                    assert_eq!(limits.memory_bytes, 4096 * MIB);
                     assert_eq!(spec.args[0], "Big.Defs");
                     fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_DEFS).unwrap();
                     Ok(report_ok(vec![KPROOF_OUT.into()]))
                 }),
-                Box::new(move |spec| {
+                Box::new(move |spec, limits| {
+                    assert_dag_lean_limits(spec, limits, 4096, 12_288);
                     // Verify upstream `.olean` was staged read-only and added to `LEAN_PATH`.
                     let lean_path = spec.env.get(std::ffi::OsStr::new("LEAN_PATH")).unwrap();
                     let first_dir = std::env::split_paths(lean_path).next().unwrap();
@@ -4953,7 +4971,8 @@ mod tests {
                     fs::write(spec.scratch.join(OLEAN_OUT), &olean_2).unwrap();
                     Ok(report_ok(vec![OLEAN_OUT.into()]))
                 }),
-                Box::new(|spec| {
+                Box::new(|spec, limits| {
+                    assert_eq!(limits.memory_bytes, 4096 * MIB);
                     assert_eq!(spec.args[0], "Big.A");
                     fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_SEAL_A).unwrap();
                     Ok(report_ok(vec![KPROOF_OUT.into()]))
@@ -5011,7 +5030,7 @@ mod tests {
 
         // 2. Strict 3-way error classification: SourceRejected, ResourceLimit, Inconclusive.
         let err_runner = ScriptedRunner::new(vec![
-            Box::new(|_| {
+            Box::new(|_, _| {
                 Ok(ExecReport {
                     termination: Termination::Exited(1),
                     stdout: Captured {
@@ -5027,7 +5046,7 @@ mod tests {
                     outputs: vec![],
                 })
             }),
-            Box::new(|_| {
+            Box::new(|_, _| {
                 Ok(ExecReport {
                     termination: Termination::Killed(KillReason::MemoryLimit),
                     stdout: Captured::default(),
@@ -5040,7 +5059,7 @@ mod tests {
                     outputs: vec![],
                 })
             }),
-            Box::new(|_| {
+            Box::new(|_, _| {
                 Ok(ExecReport {
                     termination: Termination::Exited(1),
                     stdout: Captured {
@@ -5085,5 +5104,47 @@ mod tests {
             err_compiler.compile_definition(req),
             Err(CompileError::Inconclusive(_))
         ));
+    }
+
+    #[test]
+    fn sandbox_dag_compiler_keeps_the_hard_limit_for_stdin_statements() {
+        const SOURCE: &str = "import Init\naxiom statement : True\n";
+        let (_inst_dir, install) = toy_install();
+        let work = tempfile::tempdir().unwrap();
+        let runner = ScriptedRunner::new(vec![
+            Box::new(|spec, limits| {
+                assert_dag_lean_limits(spec, limits, 3072, 11_264);
+                assert!(spec.args.iter().any(|arg| arg == "--stdin"));
+                assert!(spec.args.iter().all(|arg| arg != "-R"));
+                assert_eq!(spec.stdin, SOURCE.as_bytes());
+                fs::write(spec.scratch.join(OLEAN_OUT), b"statement-olean").unwrap();
+                Ok(report_ok(vec![OLEAN_OUT.into()]))
+            }),
+            Box::new(|spec, limits| {
+                assert_eq!(limits.memory_bytes, 3072 * MIB);
+                assert_eq!(spec.args[0], SUBMISSION_MODULE);
+                fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_STATEMENT).unwrap();
+                Ok(report_ok(vec![KPROOF_OUT.into()]))
+            }),
+        ]);
+        let compiler = SandboxDagCompiler::with_runner(
+            BTreeMap::from([("env-dag".into(), install)]),
+            work.path(),
+            CompilerLimits {
+                memory_bytes: 3072 * MIB,
+                ..CompilerLimits::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            Box::new(runner),
+        )
+        .unwrap();
+        let statement = compiler
+            .compile_statement(StatementCompileRequest {
+                environment_id: "env-dag".into(),
+                frozen_source: SOURCE.into(),
+                upstream_olean_dirs: vec![],
+            })
+            .unwrap();
+        assert_eq!(statement, SAMPLE_STATEMENT);
     }
 }

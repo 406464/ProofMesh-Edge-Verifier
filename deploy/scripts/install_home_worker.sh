@@ -18,6 +18,8 @@ RELEASE_URL_AARCH64=""
 RELEASE_SHA256_AARCH64=""
 RELEASE_COMPONENTS_AARCH64=""
 RELEASE_BYTES_AARCH64=""
+# 仅在发布模板中按对应制品的实际依赖填写。自带的 --file / --url 不受此限制。
+readonly MIN_GLIBC_X86_64=""
 
 readonly MAX_BYTES=$((128 * 1024 * 1024))
 readonly MAX_COMPONENT_BYTES=$((512 * 1024 * 1024))
@@ -36,6 +38,11 @@ usage() {
   --component 角色,LEAN版本,SHA256,来源
                      一起安装的附件，来源是本地文件或 https:// 地址；与 --url 或 --file 同用，可重复。
                      正式档任务需要 kproof-export，没有它只接草稿任务
+  --proxy URL        为下载和 systemd 用户服务配置代理，如 http://127.0.0.1:7890
+                     服务使用 pmev-worker.service.d/proxy.conf。请勿传入敏感凭据
+  --server-url URL   首次写入中心边缘地址（HTTPS），须与 --toolchain 同用
+  --toolchain 名称=目录
+                     例如 leanprover/lean4:v4.36.0=/opt/lean。已有配置不会被覆盖
   --no-service       不安装 systemd 用户服务
   --skip-capability-check
                      缺少沙箱所需的系统能力时仍安装；worker 在补齐之前不会执行任务
@@ -63,6 +70,44 @@ have_user_systemd() {
   command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
 }
 
+configure_proxy() {
+  local proxy=$1
+  [[ $proxy =~ ^(https?|socks5h?)://[^[:space:][:cntrl:]]+$ &&
+    $proxy != *\"* && $proxy != *\'* && $proxy != *\\* ]] ||
+    die "--proxy 需要 HTTP、HTTPS 或 SOCKS5 代理地址，不允许空白、引号或反斜线"
+  export HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" https_proxy="$proxy" http_proxy="$proxy"
+  export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,proofmesh.goldbach.tech}"
+}
+
+write_proxy_dropin() (
+  # systemd 会展开 % 说明符。使用私有临时文件，原子替换旧的配置。
+  local dir=$1 proxy=${2//%/%%} tmp
+  [[ ! -L $dir ]] || die "不通过符号链接写入代理配置"
+  mkdir -p -- "$dir"
+  tmp=$(mktemp -- "$dir/.proxy.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  cat >"$tmp" <<EOF
+[Service]
+Environment=HTTPS_PROXY=$proxy
+Environment=HTTP_PROXY=$proxy
+Environment=NO_PROXY=127.0.0.1,localhost,proofmesh.goldbach.tech
+EOF
+  mv -fT -- "$tmp" "$dir/proxy.conf"
+)
+
+check_glibc() {
+  local required=$1 current=""
+  current=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+  current=${current#glibc }
+  if [[ -z $current ]]; then
+    current=$(ldd --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+  fi
+  if [[ ! $current =~ ^[0-9]+\.[0-9]+$ ]] ||
+    [[ $(printf '%s\n' "$required" "$current" | sort -V | head -n 1) != "$required" ]]; then
+    missing "glibc $required 或更新版本（当前 ${current:-未知}）。请使用满足要求的发行版"
+  fi
+}
+
 missing() {
   capabilities_ok=no
   printf '缺少：%s\n' "$*" >&2
@@ -72,6 +117,9 @@ missing() {
 check_capabilities() {
   capabilities_ok=yes
   local release controllers pressure
+  if [[ -n $1 ]]; then
+    check_glibc "$1"
+  fi
   release=$(uname -r)
   if [[ ! $release =~ ^([0-9]+)\.([0-9]+) ]] ||
     ((BASH_REMATCH[1] < 5 || (BASH_REMATCH[1] == 5 && BASH_REMATCH[2] < 14))); then
@@ -123,6 +171,34 @@ namespace_reason() {
   fi
 }
 
+# 只初始化一条本机工具链。版本由 worker 在沙箱内核对，令牌仍由 enroll 保存。
+init_config() (
+  local target=$1 server=$2 name=${3%%=*} root=${3#*=} tmp
+  local dir=${target%/*}
+  [[ ! -L $dir && ! -L $target ]] || die "不通过符号链接初始化配置"
+  if [[ -f $target ]]; then
+    echo "已保留原配置 $target，忽略 --server-url 和 --toolchain。" >&2
+    return
+  fi
+  local https='^https://([a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
+  local loop='^http://(127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
+  [[ $server =~ $https || $server =~ $loop ]] || die "请给出 HTTPS 中心地址，不能包含凭据、查询或片段"
+  local port=${BASH_REMATCH[2]#:}
+  [[ -z $port ]] || ((10#$port > 0 && 10#$port <= 65535)) || die "中心端口无效"
+  [[ $name =~ ^leanprover/lean4:v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-rc[0-9]{1,6})?$ ]] ||
+    die "工具链名称应为 leanprover/lean4:vX.Y.Z 或其 -rcN 版本"
+  [[ $root == /* && ! $root =~ [[:cntrl:]] && -f $root/bin/lean && -x $root/bin/lean ]] ||
+    die "工具链目录应为绝对路径，且包含可执行的 bin/lean"
+  root=${root//\\/\\\\}
+  root=${root//\"/\\\"}
+  mkdir -p -- "$dir"
+  tmp=$(mktemp -- "$dir/.config.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '{"server_url":"%s","toolchains":{"%s":"%s"}}\n' "$server" "$name" "$root" >"$tmp"
+  # 同目录发布，若并发创建了配置，保留对方的版本。
+  ln -T -- "$tmp" "$target" || die "无法新建配置，未覆盖已有文件"
+)
+
 write_unit() {
   cat >"$1" <<'UNIT'
 [Unit]
@@ -133,8 +209,13 @@ StartLimitBurst=10
 
 [Service]
 Type=exec
+# Linux pipes ignore a zero core limit. One byte skips the pipe (including WSL).
+LimitCORE=1
+CoredumpFilter=0x0
 # Cap glibc malloc arenas for the worker daemon; Lean child processes use mimalloc.
 Environment=MALLOC_ARENA_MAX=2
+# 可选。只填允许接收 KProof 的 R2 账户域名，不给 worker 配置 S3 密钥。
+# Environment=PMEV_R2_UPLOAD_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
 ExecStart="%h/.local/share/pmev-worker/bin/pmev-worker" start
 # 自升级和回滚都靠退出后重新拉起来换用磁盘上的程序。
 Restart=always
@@ -253,6 +334,10 @@ uninstall() {
     systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || true
   fi
   rm -f -- "$unit_path"
+  if [[ $1 == yes && ! -L ${unit_path}.d ]]; then
+    rm -f -- "${unit_path}.d/proxy.conf"
+    rmdir -- "${unit_path}.d" 2>/dev/null || true
+  fi
   if have_user_systemd; then
     systemctl --user daemon-reload || true
   fi
@@ -270,10 +355,10 @@ uninstall() {
 
 main() {
   local url="" file="" sha256="" version="" service=yes action=install purge=no check=yes
-  local bytes="" entries=()
+  local bytes="" entries=() server_url="" toolchain="" config_path proxy="" min_glibc=""
   while (($#)); do
     case $1 in
-      --url | --file | --sha256 | --version | --component)
+      --url | --file | --sha256 | --version | --component | --server-url | --toolchain | --proxy)
         (($# >= 2)) || die "$1 缺少参数"
         case $1 in
           --url) url=$2 ;;
@@ -281,6 +366,9 @@ main() {
           --sha256) sha256=$2 ;;
           --version) version=$2 ;;
           --component) entries+=("$2") ;;
+          --server-url) server_url=$2 ;;
+          --toolchain) toolchain=$2 ;;
+          --proxy) configure_proxy "$2"; proxy=$2 ;;
         esac
         shift
         ;;
@@ -307,6 +395,7 @@ main() {
   state_dir=$HOME/.local/state/pmev-worker
   link=$HOME/.local/bin/pmev-worker
   unit_path=$HOME/.config/systemd/user/$SERVICE
+  config_path=$HOME/.config/pmev-worker/config.json
 
   if [[ $action == uninstall ]]; then
     uninstall "$purge"
@@ -321,6 +410,7 @@ main() {
     version=$RELEASE_VERSION
     case $(uname -m) in
       x86_64)
+        min_glibc=$MIN_GLIBC_X86_64
         url=$RELEASE_URL_X86_64 sha256=$RELEASE_SHA256_X86_64 bytes=$RELEASE_BYTES_X86_64
         read -ra entries <<<"$RELEASE_COMPONENTS_X86_64"
         ;;
@@ -335,7 +425,7 @@ main() {
   sha256=${sha256,,}
   [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "需要 64 位十六进制的 --sha256"
 
-  if ! check_capabilities; then
+  if ! check_capabilities "$min_glibc"; then
     [[ $check == no ]] || die "系统能力不足，未安装。补齐后重试，或加 --skip-capability-check 先装上程序"
     echo "已跳过能力检查；补齐之前 worker 不会执行任务。" >&2
   fi
@@ -363,6 +453,10 @@ main() {
   fi
   lock_idle
   sync -- "$candidate"
+  if [[ -n $server_url || -n $toolchain ]]; then
+    [[ -n $server_url && -n $toolchain ]] || die "--server-url 与 --toolchain 须一起提供"
+    init_config "$config_path" "$server_url" "$toolchain"
+  fi
   local old set
   old=$(sha256sum 2>/dev/null <"$program" || true)
   # 先放好附件再换程序：换程序是一次改名，之前的一套始终完整。
@@ -394,18 +488,32 @@ main() {
   echo "已安装 pmev-worker $version：$program"
   echo "节点互传（P2P）默认关闭；在配置中主动开启后，其他成员的节点会看到本机的公网 IP。"
 
+  if [[ ! -f $config_path ]]; then
+    echo "启动前请先创建 $config_path，或重跑本脚本并同时指定 --server-url 与 --toolchain。仅登记令牌无法启动。" >&2
+  fi
   if [[ $service == no ]]; then
     echo "未安装服务。登记后手动运行：systemd-run --user --scope -p Delegate=yes $program start"
   elif have_user_systemd; then
     mkdir -p -- "${unit_path%/*}"
     write_unit "$unit_path"
+    if [[ -n $proxy ]]; then
+      write_proxy_dropin "${unit_path}.d" "$proxy"
+      echo "已为 systemd 服务写入代理配置：${unit_path}.d/proxy.conf"
+    elif [[ -n ${HTTPS_PROXY:-${https_proxy:-}} && ! -f ${unit_path}.d/proxy.conf ]]; then
+      echo "提示：systemd 用户服务不会自动继承终端代理设置。如需配置代理，请使用 --proxy。" >&2
+    fi
     systemctl --user daemon-reload
     systemctl --user enable "$SERVICE"
     # 只重启已在运行的服务；首次安装要先登记。
     systemctl --user try-restart "$SERVICE"
     echo "登记：$program enroll"
+    echo "体检：systemd-run --user --scope -p Delegate=yes -- $program benchmark"
     echo "启动：systemctl --user start $SERVICE"
-    echo "若要在未登录时也运行：loginctl enable-linger"
+    if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+      echo "WSL2 下请保持发行版运行。关闭最后一个会话后，虚拟机可能休眠，节点会离线。"
+    else
+      echo "若要在未登录时也运行：loginctl enable-linger"
+    fi
   else
     echo "没有可用的 systemd 用户实例，未安装服务。启用后重新运行本脚本。"
   fi

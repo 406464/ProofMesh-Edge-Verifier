@@ -367,6 +367,8 @@ pub struct Router {
     index: HashMap<String, u32>,
     /// `rings[t]` holds every node whose tier is at least `t + 1`.
     rings: [Vec<RingPoint>; 4],
+    /// Entries are appended during registration. Only a ring walk needs order.
+    unsorted: [bool; 4],
     load: [TierLoad; 4],
     /// Walk stamps, so that visiting a node twice costs one comparison.
     seen: Vec<u64>,
@@ -399,6 +401,7 @@ impl Router {
             free: Vec::new(),
             index: HashMap::new(),
             rings: Default::default(),
+            unsorted: [false; 4],
             load: Default::default(),
             seen: Vec::new(),
             stamp: 0,
@@ -439,12 +442,14 @@ impl Router {
         let digest = blake3::hash(spec.worker_id.as_bytes());
         let [a, b, c, d, e, f, g, h, ..] = *digest.as_bytes();
         let origin = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
-        for ring in &mut self.rings[..=tier_index(spec.tier)] {
-            ring.extend((0..VNODES).map(|v| RingPoint {
+        // A wave of heartbeats can register thousands of nodes under the same
+        // scheduler lock. Sort once per tier actually used, at the next walk.
+        for t in 0..=tier_index(spec.tier) {
+            self.rings[t].extend((0..VNODES).map(|v| RingPoint {
                 hash: mix64(origin.wrapping_add(v)),
                 node: id,
             }));
-            ring.sort_unstable();
+            self.unsorted[t] = true;
         }
         self.load[tier_index(spec.tier)].slots += u64::from(spec.slots);
         self.index.insert(spec.worker_id.clone(), id);
@@ -463,6 +468,15 @@ impl Router {
     }
 
     pub fn remove(&mut self, worker_id: &str) -> bool {
+        if !self.detach(worker_id) {
+            return false;
+        }
+        self.discard_detached_points();
+        true
+    }
+
+    /// Call discard_detached_points before reusing any freed indices.
+    fn detach(&mut self, worker_id: &str) -> bool {
         // Take the node out of the totals before dropping it.
         self.with_digest(worker_id, |d| *d = NodeDigest::new());
         if !self.mutate(worker_id, |n| n.quarantined = true) {
@@ -471,12 +485,15 @@ impl Router {
         let Some(id) = self.index.remove(worker_id) else {
             return false;
         };
-        for ring in &mut self.rings {
-            ring.retain(|p| p.node != id);
-        }
         self.nodes[id as usize] = None;
         self.free.push(id);
         true
+    }
+
+    fn discard_detached_points(&mut self) {
+        for ring in &mut self.rings {
+            ring.retain(|p| self.nodes[p.node as usize].is_some());
+        }
     }
 
     /// Removes nodes not heard from for more than `max_silence_ms` and returns their IDs.
@@ -488,8 +505,12 @@ impl Router {
             .filter(|n| now_ms.saturating_sub(n.last_seen_ms) > max_silence_ms)
             .map(|n| n.spec.worker_id.clone())
             .collect();
-        for worker in &stale {
-            self.remove(worker);
+        if !stale.is_empty() {
+            for worker in &stale {
+                self.detach(worker);
+            }
+            // Retain is stable. A previously sorted ring stays sorted.
+            self.discard_detached_points();
         }
         stale
     }
@@ -706,6 +727,12 @@ impl Router {
 
     /// Picks a node without changing any load; call [`Router::commit`] once leased.
     pub fn route(&mut self, job: &JobDemand, now_ms: u64) -> Route {
+        // The planner builds these masks from the current claimants. Either
+        // zero makes Node::allowed false in every tier, even for a trusted
+        // node. Avoid a ring walk and a full scan per incompatible job.
+        if job.classes == 0 || job.environments == 0 {
+            return Route::NoCapacity;
+        }
         if job.preferred_tier > job.min_tier {
             let larger = JobDemand {
                 min_tier: job.preferred_tier,
@@ -789,7 +816,12 @@ impl Router {
         busy: &mut Vec<u32>,
     ) {
         self.stamp += 1;
-        let ring = &self.rings[tier_index(job.min_tier)];
+        let tier = tier_index(job.min_tier);
+        if self.unsorted[tier] {
+            self.rings[tier].sort_unstable();
+            self.unsorted[tier] = false;
+        }
+        let ring = &self.rings[tier];
         for anchor in job.closure.anchors {
             let start = ring.partition_point(|p| p.hash < anchor);
             let mut found = 0;

@@ -404,6 +404,28 @@ fn a_single_huge_file_hits_the_file_limit() {
     assert_eq!(killed(&report), Some(KillReason::FileSizeLimit));
 }
 
+fn core_limit() -> (libc::rlim_t, libc::rlim_t) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes a single local rlimit.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+    (limit.rlim_cur, limit.rlim_max)
+}
+
+#[test]
+#[ignore = "run by delegated_suite"]
+fn core_protection_survives_exec_and_is_local_to_the_job() {
+    let before = core_limit();
+    let expected = before.1.min(1);
+    let facts = Job::new("core limits").facts();
+    assert_eq!(facts["core"], format!("{expected},{expected}"));
+    assert_eq!(facts["mask"], "00000000");
+    assert!(facts["reset core"].starts_with("denied"));
+    assert_eq!(core_limit(), before);
+}
+
 #[test]
 #[ignore = "run by delegated_suite"]
 fn timeout_and_cancel_end_the_whole_group() {
@@ -615,6 +637,19 @@ fn probe_child() {
     let var = |name: &str| std::env::var(name).unwrap();
     match probe.as_str() {
         "nothing" => {}
+        "core limits" => {
+            let (soft, hard) = core_limit();
+            fact("core", format!("{soft},{hard}"));
+            let mask = fs::read_to_string("/proc/self/coredump_filter").unwrap();
+            fact("mask", mask.trim());
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: setrlimit reads a single local rlimit.
+            let result = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+            syscall("reset core", result.into());
+        }
         "read" => probe_read(),
         "network" => {
             let limit = Duration::from_secs(1);

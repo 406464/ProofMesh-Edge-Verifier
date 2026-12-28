@@ -67,6 +67,30 @@ fn check_totals(router: &Router) {
 }
 
 #[test]
+fn an_empty_eligibility_mask_skips_all_walks_without_consuming_a_slot() {
+    let mut router = Router::default();
+    add(&mut router, "available", T2, 1);
+    let mut eligible = job(closure(1..3, 2));
+    eligible.preferred_tier = T2;
+    eligible.hold_until_ms = 200;
+    let mut no_class = eligible.clone();
+    no_class.classes = 0;
+    let mut no_environment = eligible.clone();
+    no_environment.environments = 0;
+    no_environment.urgent = true;
+    let before = router.stamp;
+    for request in [&no_class, &no_environment] {
+        assert_eq!(router.route(request, 100), Route::NoCapacity);
+    }
+    assert_eq!(router.stamp, before);
+    let placed = router.route_all(&[no_class, no_environment, eligible], 100);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].0, 2);
+    assert_eq!(placed[0].1.worker_id, "available");
+    check_totals(&router);
+}
+
+#[test]
 fn closures_are_deduplicated_and_validated() {
     let c = Closure::new(&[module(1, 5)], &[module(2, 9), module(1, 5), module(2, 9)]).unwrap();
     assert_eq!(c.total_bytes(), 14 * MIB);
@@ -543,6 +567,47 @@ fn registration_limits_and_removal_keep_state_consistent() {
     assert!(r.is_empty() && r.rings.iter().all(Vec::is_empty));
     assert_eq!(r.route(&job(closure(0..3, 1)), 0), Route::NoCapacity);
     check_totals(&r);
+}
+
+#[test]
+fn batched_joins_and_expiry_preserve_clockwise_placement() {
+    let mut lazy = Router::new();
+    let mut eager = Router::new();
+    for wave in 0..3 {
+        for n in 0..96 {
+            let id = format!("node-{wave}-{n}");
+            for router in [&mut lazy, &mut eager] {
+                add(router, &id, MemoryTier::ALL[n % 4], 2);
+                if n % 3 == 0 {
+                    router.touch(&id, 100);
+                }
+            }
+            for ring in &mut eager.rings {
+                ring.sort_unstable();
+            }
+            eager.unsorted.fill(false);
+        }
+        let expired = lazy.evict_stale(100, 50);
+        assert_eq!(expired.len(), 64);
+        for id in expired {
+            assert!(eager.remove(&id));
+        }
+        check_totals(&lazy);
+        for tier in MemoryTier::ALL.into_iter().rev() {
+            for k in 0..32 {
+                let request = JobDemand {
+                    min_tier: tier,
+                    preferred_tier: tier,
+                    ..job(closure(k..k + 4, 1))
+                };
+                let expected = placed(eager.route(&request, 101));
+                assert_eq!(placed(lazy.route(&request, 101)), expected);
+            }
+            let t = tier_index(tier);
+            assert!(!lazy.unsorted[t]);
+            assert_eq!(lazy.rings[t], eager.rings[t]);
+        }
+    }
 }
 
 #[test]
