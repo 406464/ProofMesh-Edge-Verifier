@@ -40,6 +40,17 @@ fn assert_refused(edge: &[u8], why: &str) {
 }
 
 #[test]
+fn named_statement_never_falls_back_to_a_matching_stdin_abbreviation() {
+    for name in ["Big.A", "Big.B", "Big..A", ""] {
+        assert!(matches!(
+            Frozen::from_module_kproofs(CENTER, &[], &targets(), name),
+            Err(LockError::Unconfirmed(_))
+        ));
+    }
+    assert!(frozen().lock(GOOD).is_ok());
+}
+
+#[test]
 fn adds_a_witness_for_every_target() {
     let locked = frozen().lock(GOOD).unwrap();
     assert_eq!(

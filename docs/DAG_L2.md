@@ -9,14 +9,25 @@
 | --- | --- |
 | 清单校验、拓扑序、就绪推进、失败传播、D39 空 `assumed` 证书核对与根闭包结案、重启恢复 | 已实现并测试（`pmev-scheduler/src/dag_l2.rs`） |
 | 存储层 D39 门禁（`Store::complete` 拦截 `lean4:dag-module` 及普通路径 `lean4:dag-l2` passed、`conclude_dag_module`、`complete_dag_passed`、`open_dags_after`、`job_status`/`lane_stats` 隐藏内部模块） | 已实现并测试（`pmev-store`） |
-| 提交与查询接口、原子入库、重放与冲突 | 已实现并测试（`pmev-server/src/dag_api.rs`），`app.rs` 尚未启停接入 |
+| 提交与查询接口、原子入库、重放与冲突 | 已实现并测试（`pmev-server/src/dag_api.rs`），独立监听，默认关闭 |
 | 中心编译定义模块、生成封口模块、核验完整类型摘要 | 已实现并测试（`pmev-server/src/dag_driver.rs` 的 `SandboxDagCompiler`） |
-| 合成闭包、题面锁与内核复核（支持 D46 官方单内核及可选 `sieve` 双内核） | 已实现并测试（`ArbiterDagClosureReviewer` 接入 `dag_closure`、`Frozen::from_kproofs`、`ReplayPool` 与可选 `KernelPool`） |
+| 合成闭包、题面锁与内核复核（支持 D46 官方单内核及可选 `sieve` 双内核） | 已实现并测试（`ArbiterDagClosureReviewer` 接入 `dag_closure`、`Frozen::from_module_kproofs`、`ReplayPool` 与可选 `KernelPool`） |
 | 崩溃安全自动驱动与 `lean4:dag-l2` 结案签发（含 D29 期限、D33/D40/D41 拒证处理、签出 `passed`/`failed`/`infra_fault`） | 已实现并测试（`DagDriver`）；`edge_api/settle.rs` 的 `Settler` 已显式跳过 `lean4:dag-module` |
-| 向边缘下发中心产物（`DispatchBundle`）、边缘执行 `lean4:dag-module`、`app.rs` 启用开关与 Mathlib 规模实测 | 尚未完成，通道仍保持关闭 |
+| 派单、边缘执行、启动与恢复 | 已接入，WSL2 真实双分支、重启续跑和侧车负例见文末。西邮与 Mathlib 长链待测 |
 
-因此这条通道目前不能启用。配置里写 `lean4:dag-l2` 会被拒绝，中心无法启动；否则任务会被收下却永远没有结论。
-上游 Host 不调用这个接口，原有三个接口的行为不变。
+## 仅在隔离环境启用
+
+默认关闭。原有 Host 三接口不接收 DAG 任务。普通 `PM_VERIFY_CAPABILITY` 和 `PM_VERIFY_LANES` 不得填 DAG 能力。独立入口接受[受控语法 Mode-M](MODE_M.md)，不会运行用户提供的 Lake 项目。
+
+| 变量 | 约束 |
+| --- | --- |
+| `PM_VERIFY_DAG_ENABLED` | 显式设为 `1` 才创建专用监听器 |
+| `PM_VERIFY_DAG_BIND` | 独立回环地址和端口，不能与其他监听器共用 |
+| `PM_VERIFY_DAG_ENVIRONMENT` | 已配置的边缘和中心复核环境，使用同一工具链、受信基座和签名根 |
+| `PM_VERIFY_DAG_WORKER_ID` | 用于根回执的中心身份 |
+| `PM_VERIFY_DAG_SUBMIT_TOKEN`、`PM_VERIFY_DAG_RECEIPT_KEY` | 通过受控渠道分别提供，独立于普通通道，禁止把值放入命令、日志或版本库 |
+
+启动前检查边缘鉴权、签名包、沙箱编译器、官方重放器与已配置的第二内核。中心重读未完成的清单、源码与进度并重新执行准入检查，全部通过才开放端口。上线前还须在隔离实例实测有可接单的模块节点，监听器就绪仅表示中心准备完毕。
 
 ## 请求
 
@@ -100,7 +111,7 @@ DAG 通道有自己的监听端口和提交令牌，提供 `/v1/enqueue-dag`、`
 Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一个文件，就能让下游在错误的环境里通过。所以：
 
 1. 边缘产出的 `.olean` 只作为该模块终审的输入，不交给下游。
-2. 定义模块由中心从冻结源码编译，产物原样供下游导入。
+2. 中心从冻结源码编译定义模块。Worker 按拓扑顺序在本地沙箱重编批准的源码，逐项核对公共 `.olean` 的 BLAKE3 摘要。用户模块出现未绑定的侧车立即拒绝。
 3. 证明模块通过中心终审后，中心另行生成封口模块，其中每个签名只是一条 `axiom`。下游只在编译时导入它，终审时会换回真实证明，见下文。
 
 模块只有在全部上游（含间接）都已封口后才会派发。
@@ -110,7 +121,7 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 冻结的重放工具 `tools/kproof-export/Replay.lean` 拒绝文件里的任何 `axiom` 声明，因此含封口公理的模块文件无法终审。不为此放宽内核工具，改为：
 
 1. 合成器把封口公理换成上游已复核的真实证明，得到“该模块加全部上游”的闭包。
-2. 对这个闭包执行题面锁和双内核。允许的公理仍只有 `propext`、`Classical.choice`、`Quot.sound`，封口集合恒为空。
+2. 对这个闭包执行题面锁和官方内核重放。配置第二内核时还须通过第二内核。允许的公理仍只有 `propext`、`Classical.choice`、`Quot.sound`，封口集合恒为空。
 3. 封口的完整类型仍须与上游终审过的类型一致，不一致就拒绝合成。
 4. 根模块的终审就是整棵树的闭包复核，不另做一次。通过之后才可能签 passed。
 
@@ -148,26 +159,48 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 | 某个模块的证明被拒 | `failed/proof_rejected` |
 | 没有模块被拒，但有模块超时、超限或环境故障 | `infra_fault`，类别取自该模块 |
 | 全部封口，闭包复核出故障 | `infra_fault` |
-| 全部封口，闭包通过 | 由 `DagDriver` 经 `Store::complete_dag_passed` 签发 `passed`（通道待 `app.rs` 接线启用） |
+| 全部封口，闭包通过 | 由 `DagDriver` 经 `Store::complete_dag_passed` 签发 `passed` |
 | 整体期限已到，没有更早的结论 | `infra_fault`；已有模块故障时取其类别，否则为 `timeout` |
 
 出现失败后不再派发新模块，等在途模块结束才下结论；有模块被拒时优先报告被拒。这样结论不取决于各份报告到达的先后。到期后不再等待在途模块。
 
-期限从第一个模块实际开始执行时算起，排队时间不计（D29）。时长由将来的驱动决定，目前没有设定。
+期限从第一个模块实际开始执行时算起，排队时间不计（D29）。时长取自 `PM_VERIFY_JOB_LIMIT_SECS`，默认 86,400 秒。
 
 ## 重启恢复
 
 任务、源码和进度在同一事务里入库。进度以版本号做比较后写入，两个写者不会互相覆盖。读回时重新核对清单摘要、模块数、定理名，以及“已封口的模块其上游都已封口”；任何一项不符都按损坏处理，不会当作已封口。
 
-启动后用 `open_dags` 找回未完成的整体，`Progress::running` 给出要按同一份订单重派的在途模块。整体的结算租约不过期，重复领取时 `epoch` 递增，`attempt` 不变。
+启动后用 `open_dags_after` 分页 找回未完成的整体，`Progress::running` 给出要按同一份订单重派的在途模块。整体的结算租约不过期，重复领取时 `epoch` 递增，`attempt` 不变。
 
-## 启用前还缺什么
+### 作业、版本与租约
 
-已完成的基础设施（`dev` 分支）：D39 存储与调度门禁（`Store::complete` 拒绝 `lean4:dag-module` 与普通路径 `lean4:dag-l2` passed、`conclude_dag_module`、`complete_dag_passed`、空 `assumed` 核对）、`SandboxDagCompiler`（中心编译定义与封口模块并校验类型摘要）、`ArbiterDagClosureReviewer`（全闭包合成、题面锁、支持 D46 官方单内核及可选 `sieve`）、崩溃安全 `DagDriver`（按 `artifacts -> seal -> save_dag -> conclude_dag_module` 落盘并签发 `lean4:dag-l2` 回执），以及 `edge_api/settle.rs` 的 `Settler` 跳过 `lean4:dag-module`。
+- 初次推进时，中心把清单摘要、环境、工具链和有序基座包的 ID、Bao 根与大小绑定到整份 DAG。恢复时如果已有进度却缺少绑定，或同名环境实际换包，启动失败。已完成请求不参与恢复。临时 URL 与对端地址不参与版本判定。
+- 每个模块另存反向索引。中心按父请求、当前进度和全部上游的产物摘要重建派单，核对源码、编译输出、侧车文件集合与摘要。提交人排除在调度时完成，发往节点的载荷不含提交人身份。返回前再次核对租约，过期结果不能覆盖获胜者。
+- Worker 只向具备对应工具链的环境声明模块能力。目标和中心冻结题面都用同一个受信的模块路径编译。Lean 私有声明名含路径分段，题面锁按完整名称匹配，禁止回退至标准输入的私有名。普通单定理路径仍使用原名。
+- 动态扩展包的支持范围见[热注册说明](EXTENSION_REGISTRATION.md)。当前 DAG 使用钉住的基座与批准的模块源码，不动态替换在途依赖。
 
-启用前仍缺以下 4 项：
+## 2026-12-28 隔离回归
 
-1. `edge_api/assign.rs` 接入 `DagDriver` 持久化的 `DispatchBundle`，在派发 `lean4:dag-module` 时把中心定义/封口模块产物随 `ClaimAssignment` 下发给执行方。
-2. `pmev-worker` 支持声明与执行 `lean4:dag-module` 能力，按派单核对上游封口模块摘要后装载/编译并上报 `.kproof`（跨平台 `.olean` 逐字节一致性仍需确认，不一致时由节点自编封口模块）。
-3. `crates/pmev-server/src/app.rs` 与配置加载放开 `lean4:dag-l2` 的显式 opt-in 开关，接入 `dag_api` 路由并拉起 `DagDriver` 后台循环（必须在前两项完成后再做）。
-4. 真实 Mathlib 规模的多模块 DAG 长链实测，评估 D39 闭包重复复核耗时与内存占用，并把实测数据补入本文档。
+WSL2、Lean 4.36.0、真实 Worker、真实中心和官方 `kproof-replay`。测试使用回环身份服务和临时签名根。共享定义 `Big.Defs`，两支 `Big.A`、`Big.B`，汇合到 `Big.Root`。首轮 69.57 秒，加入 19 字段、尝试次数及清单摘要检查后复测 42.79 秒。每轮包含两份 DAG、两次中心启动与一次拒绝启动。第一份签出后，第二份在双分支待执行时停止中心。重启后第一份签名不变，第二份续跑通过。同一父请求只有根签名，六个内部任务无签名，两种状态接口都返回 404。旧节点领取返回 204。改动独立副本的 `Init/Prelude.olean.private` 一个字节后，中心在监听前拒绝启动。
+
+**覆盖边界。** 私有侧车来自已签工具链，未开放用户模块的私有侧车传输或任意 `import all`。此处检验的是基座完整性，不能代替自建私有定义的跨机语义验证。声明复核遵循 D39，要求 `assumed` 为空，内核公理仅允许 `propext`、`Classical.choice`、`Quot.sound`。19 字段的外部回执不包含逐声明清单。
+
+| R20 回归组 | 命名测试数 | 主要检查 |
+| --- | ---: | --- |
+| 同名异型 | 1 | 封口类型与上游定理不一致 |
+| 定义体变更 | 4 | 题面锁、定义来源、闭包与订单 |
+| 漏真实依赖 | 3 | 缺图节点、伪造依赖、缺外部导入 |
+| 替换私有侧车 | 3 | 中心摘要、缺侧车清单和节点本地重编 |
+| 残留封口或额外公理 | 3 | 无对应证明、额外公理和错误模块组合 |
+| 旧租约迟到 | 2 | 过期写回与节点重派 |
+| 两版包混装 | 4 | 跨版本、发布中断、旧租约与回滚 |
+
+Windows 和 WSL2 离线运行均为 7 组 20 项全部通过。下列第一条命令会检查命名测试逐一执行，漏跑、忽略和失败均返回非零。该组包含真实导出的证明夹具，外部内核另由第二、三条命令运行。
+
+```bash
+python3 -B deploy/scripts/check_dag_regressions.py
+cargo test --locked -p pmev-server --test full_chain real_dag_diamond_restart_official_only -- --ignored --nocapture
+cargo test --locked -p pmev-server --test full_chain real_dag_mathlib_chain_official_only -- --ignored --nocapture
+```
+
+真机测试需要 Linux 非特权用户、可委派的 systemd 用户作用域，以及指向测试程序的 `PMEV_TEST_SERVER`、`PMEV_TEST_WORKER`、`PMEV_TEST_LEAN`（工具链目录）、`PMEV_KPROOF_EXPORT`、`PMEV_REPLAY`。第三条另需 `PMEV_MATHLIB_PATH`。它从 `Mathlib.Data.Nat.Prime.Basic` 追踪导入闭包，用 `Nat.prime_two` 证明第一条定理，后九条逐一引用前一条。输出签名包数量、打包时间、含打包的总准备时间、请求至签出时间及每 200 ms 采样的中心、节点和同时进程树 RSS 峰值。共享映射可能重复计数，瞬时峰值可能漏采。已通过链结构与依赖检查，西邮实测数据待填。不得用 Init 小样本推算 Mathlib 性能。

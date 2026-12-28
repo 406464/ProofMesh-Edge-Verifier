@@ -61,6 +61,8 @@ pub struct Frozen {
     /// Names the needed constants take from the base.
     external: HashSet<Digest>,
     targets: Vec<FrozenTarget>,
+    /// Trusted module name used to compile the statement, never supplied by the certificate.
+    module_name: String,
 }
 
 impl Frozen {
@@ -78,7 +80,22 @@ impl Frozen {
         definitions: &[&[u8]],
         targets: &[FrozenTarget],
     ) -> Result<Self, LockError> {
+        Self::from_module_kproofs(statement, definitions, targets, SUBMISSION_MODULE)
+    }
+
+    /// Lock the private abbreviations of one named module. Its name comes from
+    /// the center's compilation plan. No lookup by suffix or fallback to stdin.
+    pub fn from_module_kproofs(
+        statement: &[u8],
+        definitions: &[&[u8]],
+        targets: &[FrozenTarget],
+        module_name: &str,
+    ) -> Result<Self, LockError> {
         let unconfirmed = |why: String| LockError::Unconfirmed(why);
+        if module_name != SUBMISSION_MODULE && !pmev_contract::lane::valid_module_name(module_name)
+        {
+            return Err(unconfirmed("invalid statement module name".into()));
+        }
         if targets.is_empty() {
             return Err(unconfirmed("there are no targets".into()));
         }
@@ -105,7 +122,7 @@ impl Frozen {
 
         let mut pending = Vec::new();
         for target in targets {
-            let name = find_expected(&dags[0], target)
+            let name = find_expected(&dags[0], target, module_name)
                 .ok_or_else(|| unconfirmed(format!("{} is missing", target.expected_type)))?;
             pending.push(digests[0].name(name));
         }
@@ -135,6 +152,7 @@ impl Frozen {
             external,
             declared,
             targets: targets.to_vec(),
+            module_name: module_name.to_owned(),
         })
     }
 
@@ -180,7 +198,7 @@ impl Frozen {
             if !goal.is_theorem() {
                 return Err(refused(format!("{} is not a theorem", target.constant)));
             }
-            let expected = find_expected(&dag, target)
+            let expected = find_expected(&dag, target, &self.module_name)
                 .and_then(declaration)
                 .ok_or_else(|| refused(format!("{} is missing", target.expected_type)))?;
             // Both elaborate the same text, which names its universes.
@@ -276,13 +294,11 @@ fn find_target(dag: &KproofDag<'_>, target: &FrozenTarget) -> Option<u32> {
 }
 
 /// The guard declares it private, and Lean puts the module into private names.
-fn find_expected(dag: &KproofDag<'_>, target: &FrozenTarget) -> Option<u32> {
-    let name = dag.find_name(&[
-        Name::Str(0, "_private"),
-        Name::Str(0, SUBMISSION_MODULE),
-        Name::Num(0, &[0]),
-        Name::Str(0, &target.expected_type),
-    ])?;
+fn find_expected(dag: &KproofDag<'_>, target: &FrozenTarget, module_name: &str) -> Option<u32> {
+    let mut parts = vec![Name::Str(0, "_private")];
+    parts.extend(module_name.split('.').map(|part| Name::Str(0, part)));
+    parts.extend([Name::Num(0, &[0]), Name::Str(0, &target.expected_type)]);
+    let name = dag.find_name(&parts)?;
     let declared = dag.constants().iter().any(|constant| {
         constant.name == name && matches!(constant.kind, ConstantKind::Definition { .. })
     });

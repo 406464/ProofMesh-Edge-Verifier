@@ -133,6 +133,9 @@ pub struct Expectation<'a> {
     pub lean_version: &'a str,
     pub allow_sorry: bool,
     pub targets: &'a [String],
+    /// Only DAG elaboration can use the center's checked upstream theorem seals.
+    /// The center substitutes proofs and independently checks the full closure.
+    pub seals: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug)]
@@ -348,11 +351,9 @@ fn audit(messages: &[Message], want: &Expectation<'_>, redact: &Redactor) -> Ver
     if !complete {
         return Verdict::environment("missing or ambiguous Lean axiom report");
     }
-    if reports
-        .iter()
-        .flat_map(|(_, axioms)| axioms)
-        .any(|axiom| !ALLOWED_AXIOMS.contains(axiom))
-    {
+    if reports.iter().flat_map(|(_, axioms)| axioms).any(|axiom| {
+        !ALLOWED_AXIOMS.contains(axiom) && !want.seals.is_some_and(|names| names.contains(*axiom))
+    }) {
         return Verdict::Rejected(diagnostics(messages, redact));
     }
     Verdict::Passed(passed_text(messages, redact))
@@ -470,6 +471,7 @@ mod tests {
             lean_version: "4.36.0",
             allow_sorry,
             targets: &targets,
+            seals: None,
         };
         classify(report, &want, &Redactor::default())
     }

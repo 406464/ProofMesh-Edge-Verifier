@@ -283,6 +283,55 @@ async fn bad_submissions_are_refused_and_not_stored() {
 }
 
 #[tokio::test]
+async fn mode_m_rejects_untrusted_commands_before_any_job_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path()).await;
+    for (index, command) in [
+        (0, "set_option maxHeartbeats 0"),
+        (0, "#eval 1"),
+        (0, "instance : Inhabited Nat := ⟨0⟩"),
+        (0, "module"),
+        (0, "import all X"),
+        (0, "@[simp] def Big.s : Nat := 1"),
+        (1, "set_option maxHeartbeats 1"),
+    ] {
+        let (mut manifest, mut sources) = manifest();
+        sources[index] = format!("{command}\n{}", sources[index]);
+        manifest["modules"][index]["source_sha256"] = json!(sha(&sources[index]));
+        let answer = rig
+            .host
+            .post("/v1/enqueue-dag", &body_of("mode-m", &manifest, &sources))
+            .await;
+        assert_eq!(
+            (answer.0, &answer.1["error"]),
+            (422, &json!("manifest_rejected"))
+        );
+        assert!(!answer.1.to_string().contains("set_option"));
+    }
+    for name in ["Lake", "Lake.DSL", "all"] {
+        let (mut manifest, sources) = manifest();
+        manifest["modules"][0]["imports"] = json!([name]);
+        let answer = rig
+            .host
+            .post("/v1/enqueue-dag", &body_of("mode-m", &manifest, &sources))
+            .await;
+        assert_eq!(answer.0, 422, "{name}");
+        assert_eq!(answer.1["detail"], "module Big.Defs is outside Mode-M");
+    }
+    let (mut manifest, sources) = manifest();
+    manifest["modules"][1]["signatures"][0] =
+        json!("theorem Big.A.main : True\nset_option pp.all true");
+    let answer = rig
+        .host
+        .post("/v1/enqueue-dag", &body_of("mode-m", &manifest, &sources))
+        .await;
+    assert_eq!(answer.0, 422);
+    assert_eq!(answer.1["detail"], "module Big.A is outside Mode-M");
+    assert_eq!(rig.host.status("mode-m").await.0, 404);
+    assert!(rig.store.open_dags(LANE, 10).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn the_token_comes_first_and_other_interfaces_are_absent() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(dir.path()).await;

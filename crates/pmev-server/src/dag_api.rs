@@ -2,8 +2,11 @@
 //!
 //! A DAG lane has a listener of its own with this router, so nothing here changes the
 //! three interfaces the Host uses. The router only takes orders in and reports on them.
-//! `app` does not start it: without the center's sealing and closure review an accepted
-//! DAG would wait forever, so the configuration refuses the lane until they exist.
+//! `app` mounts it only after the opt-in driver has verified its environment,
+//! prepared the central kernels and checked pending work for recovery.
+
+#[path = "mode_m.rs"]
+pub(crate) mod mode_m;
 
 use crate::config::LaneConfig;
 use crate::http_util::{json, parse_json, raw_json, read_body, ApiError, TokenDigest};
@@ -20,7 +23,7 @@ use axum::Router;
 use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{is_valid_identifier, EnqueueAck, LeanPayload, Request, StatusRequest};
 use pmev_scheduler::dag_l2::{
-    ManifestError, Plan, Progress, DAG_CAPABILITY, MAX_MANIFEST_BYTES, MAX_TOTAL_SOURCE_BYTES,
+    Plan, Progress, DAG_CAPABILITY, MAX_MANIFEST_BYTES, MAX_TOTAL_SOURCE_BYTES,
 };
 use pmev_store::{JobSchedule, NewDag, NewJob, Store};
 use serde::{Deserialize, Serialize};
@@ -95,7 +98,7 @@ impl DagLane {
     }
 
     /// Blocking. The inner error is about the manifest or its sources.
-    fn enqueue(&self, bytes: &[u8]) -> Result<Result<EnqueueAck, ManifestError>, ApiError> {
+    fn enqueue(&self, bytes: &[u8]) -> Result<Result<EnqueueAck, String>, ApiError> {
         let submission: Submission = parse_json(bytes)?;
         let request = submission.request;
         request.validate().map_err(|_| ApiError::INVALID)?;
@@ -106,8 +109,11 @@ impl DagLane {
             .and_then(|plan| plan.check_sources(&submission.sources).map(|()| plan))
         {
             Ok(plan) => plan,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => return Ok(Err(error.to_string())),
         };
+        if let Err(detail) = mode_m::check(&plan, &submission.sources) {
+            return Ok(Err(detail));
+        }
         let envelope = serde_json::to_string(&request).map_err(|_| ApiError::INTERNAL)?;
         let root = plan.root();
         let payload = LeanPayload {
@@ -193,7 +199,7 @@ async fn enqueue_dag(State(lane): State<Lane>, body: Body) -> Result<Response, A
             StatusCode::UNPROCESSABLE_ENTITY,
             &Refusal {
                 error: "manifest_rejected",
-                detail: error.to_string(),
+                detail: error,
             },
         ),
     })

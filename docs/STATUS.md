@@ -1,10 +1,35 @@
 # 当前状态
 
-2026-12-28 的 [0.4.0 交接总览](handoff-040/README.md) 汇总了[工作报告](handoff-040/PROGRESS.md)、[值班手册](handoff-040/HANDOFF.md)、[实施路线图](handoff-040/ROADMAP.md)和[执行台账](handoff-040/BACKLOG.md)。按交接采样时刻，连续三数首轮四项与修订三项均已通过，一项缺依赖反例等待独立确认。保留主站原路由和稳定更新源。
+2026-12-28 的 [0.4.0 交接总览](handoff-040/README.md) 和[阶段 A 对账单](handoff-040/PILOT_A.md)记录了存量反例的两票拒绝、独立成员直传和同机双成员租约接管。仍缺两节点 D59 生效证明、凭据轮换、新样本的桶对象独立回读摘要及西邮退版验签计时。保留主站原路由、0.3.0 稳定更新源与公网试点 DAG 关闭状态。
 
 2026-12-27 补充了[家用节点隔离内测](HOME_BENCHMARKS.md)。**仍不可直接生产切流。** 2026-12-26 的 `dev` Wave 4 结论仍适用。D46 官方单内核模式可进入正式密钥和主机准备与 M7 影子双跑，外部生产设施与真实线上流量的整体验收尚未完成。
 
 标记：“lead 复测”指 lead 自己跑过；其余结果来自各模块负责人的报告。合并后的整仓测试结果见 [HANDOVER.md](HANDOVER.md) 第 2 节。
+
+## 2026-12-28 二阶段续测
+
+基线 `d8352518`，以下均为当前开发分支结果。生产路由、常驻试点、稳定更新源未变更。
+
+- **接管和回退。** 西邮只读抽查四份 19 字段签名载荷，新增两份正例摘要与留档一致。本机另做[独立接管与退版测试](handoff-040/PILOT_A.md)，旧租约迟到 POST 返回 409，基线程序读取新副本并验签成功。
+- **模块执行。** [DAG](DAG_L2.md) 默认关闭。WSL2 真实 Lean、Worker、中心与官方内核测试通过，重启续跑保留已签回执。Windows 和 Linux 各通过 DAG API 8 项、驱动 14 项、通知 4 项、影子 15 项。七组负例两端各 20/20，无漏跑。真实 Mathlib 链的结构检查通过，性能数据尚缺。
+- **工具与扩展。** [Mode-M](MODE_M.md) 限制外部导入、定义可见性和允许的签名。[leanchecker](LEANCHECKER_PROBE.md) 记录了三目标异常和逐模块执行规程。[R23 热注册](EXTENSION_REGISTRATION.md) 通过 5 项单元和 1 项 HTTP 测试，未测试远端旧对象回收。
+- **影子观察。** [西邮只读快照](M7_SHADOW.md)中的 4 条旧差异仍需复核。已有观察服务和独立影子代理的账本格式不同。未启动生产 72 小时窗口。
+- **当前构建。** Windows Worker 208 通过、6 忽略。Windows 和 Linux 工作区 Clippy、分层检查通过，Windows 工作区格式与差异检查通过。Linux 使用锁定依赖离线复测，沙箱包 42 通过、19 忽略，其他包合计 1,177 通过、47 忽略。下方保留此前轮次的背景记录。
+- **Linux 压力用例。** 初跑 `sustained_pressure_is_reported_as_such` 触发 `WallTimeout`。WSL2 的 ext4 复查发现 4 KiB 随机读期间内存记账未触及 64 MiB 上限，PSI 持续为零。只改测试负载，保留 40 MiB 常驻集，八个线程分段顺序读原 200 MiB 文件。实测 PSI 超过阈值，3.013 秒触发 `MemoryPressure`。生产代码、64 MiB 上限、压力阈值、持续时间和断言均未改。压力文件需放在磁盘文件系统，内存盘文件无法按同样方式回收。
+- **最新 musl 与 Host。** 重新核对本机缓存，独立临时 sysroot 和构建目录，未安装系统包。musl Worker 默认 219 通过、7 忽略。单独复测真实 DAG 模块时，首次未提供 `PMEV_TEST_EXPORT` 导致夹具初始化失败。指定导出器并在 `Delegate=yes` 用户作用域执行后 1/1 通过（4.74 秒）。`tools/host-e2e` 使用固定提交 `c89f5674`，回调 1/1、客户端 8/8、计划文件 1/1，合计 10/10。另跑 `test_audit_m7.py`，两端各 4/4。
+
+## musl 边缘执行复测（2026-12-28）
+
+WSL2 x86-64，Rust 1.101.0，临时使用与工具链清单摘要相符的目标标准库和与 Ubuntu 索引摘要相符的 musl 开发文件。独立目标目录、离线锁定构建，未安装系统包或发布制品。
+
+- `cargo test --locked --offline -p pmev-worker --target x86_64-unknown-linux-musl --no-fail-fast` 通过 217 项、失败 0 项、默认忽略 7 项。另按发布手册执行 `cargo build --release --locked --offline -p pmev-worker --target x86_64-unknown-linux-musl`，49.92 秒完成。`file` 识别为 static PIE，`readelf -d` 未发现动态依赖。
+- 单独运行上述忽略项中的 `real_dag_seal_recompiled_and_named_certificate_uploaded`。夹具放在 `/dev/shm` 时沙箱按规则拒绝暴露 `/dev`。把夹具移至用户运行目录并在 `Delegate=yes` 的用户 scope 内原样复跑，1/1 通过（2.69 秒）。使用真实 Lean 4.36.0 和 kproof-export，重编上游封口，核对提交唯一性、证书 SHA-256、模块 `Big.Root` 和目标声明 `t`。
+- 此项使用模拟中心，不涵盖真实中心重放、私有侧车跨机绑定或唯一根回执。其余 6 项在本轮 musl 验证中未执行，含另 3 项真实工具测试、2 项传输压测与 1 项发布工具兼容性测试。
+
+## Host 兼容与 M7 对账复测（2026-12-28）
+
+- WSL2、Rust 1.101.0，使用 [Host 独立工程](HOST_E2E.md)的锁定依赖和真实 Host 4.3.1（`c89f5674`）。默认磁盘临时目录下第一轮 7/10，客户端三例返回 `ServiceUnavailable`，同机另观察到 SQLite 测试进程等待文件系统日志提交。把 `TMPDIR` 指向专属 tmpfs 目录后，原编译产物按默认并发复跑 **10/10**。再运行 `cargo test --locked --offline --no-fail-fast` 仍为 **10/10**，回调 1/1（11.06 秒）、客户端 8/8（4.84 秒）、Unix 计划文件 1/1（0.04 秒）。未更改测试断言。该结果覆盖回环接口，未经过真实 Lean 终审或生产网络。
+- [影子对账脚本](../deploy/scripts/audit_m7.py)读取专属账本并对照 Host 计数。Python 编译检查通过；基于实际 `shadow.rs` 表结构的合成测试 Windows、WSL2 各 4/4，包含未决、漏比、分歧、机器故障及重复提交去重。WSL2 使用 tmpfs 临时目录。尚未在西邮执行[现场演练](M7_SHADOW.md)，未启动真实 72 小时双跑。
 
 ## Linux 和 WSL2 转储保护（2026-12-28，北京时间）
 
@@ -115,8 +140,8 @@
 | M3 沙箱与客户端 | Linux 逃逸与资源测试在 WSL2 上通过；草稿档在 Windows 与 Linux 上用真实沙箱和 Lean 跑通；自升级器与签名工具完成，worker 与导出程序在同一份签名清单里一起升级和回滚；`dev` 补齐进程级并发内存预算（O3）、Linux `pmev-jobs` 父 cgroup（O4.4）与 Windows PowerShell 5.1 安装脚本 `deploy/scripts/install_home_worker.ps1`（PS 5.1 端到端通过） | 16 GB 机器投喂 50 GB 毒单；真实 zram；原生 Ubuntu 24.04（AppArmor） |
 | M4 分发 | 全量 Mathlib 11,710 个模块重定位往返一致，x86_64 Linux 上官方 Lean 加载无冲突；基座包离线多人签名完成（见 `deploy/release/BASE_PACKS.md`）；`dev` 已完成 O1 信任根自动轮转与防扣留双端接线（共享 `TrustRootLedger`、`HttpFetcher::rotate_ledger`、worker fail-closed）、`xtask gen-config`、D38 策略 B 离线索引器 `xtask index-modules` + 存储与 server 依赖规划接线（默认安全门控 `allow_source_compile = false`，仅下发预编译扩展包）及 D37 可选 P2P 双端接线（默认关闭，仅领单按确定性桶下发对端、防 IP 抓取与客户端公网单播 SSRF 过滤，见 D45） | 39-bit ARM64；GRH、BSD 等扩展包；R2 上传；worker 侧 D20 编译前重定位与 D38 §2/§3 三件套完备性及单模块回落打包后再放开策略 B 源码编译；P2P“100 台各拉 1 GB 且中心零出网”规模实测 |
 | M5 调度与金丝雀 | 调度算法、金丝雀、持有挑战写完，调度已接入 server（见 `docs/SCHEDULING.md`）；`dev` 已动态挂载真实 `CenterCanaryChecker`（`pmev_canary_checker_attached=1`，防误杀策略见 D44），并在非 root `Ubuntu` 实机通过**真实 Lean `relation_flip` 坏证明触发 `/internal/verifiers/quarantine` 回调与 `403 worker_quarantined` 拦截的端到端测试**（`redteam_e2e`）；`edge_api` 在独立网络命名空间连跑 20/20 全过 | 空闲物理机重测派单耗时；真实多机的亲和命中率；用真实下发消息做黑盒区分测试 |
-| M6 超大证明 | 升档逻辑写完，模拟测试通过；`/v1/enqueue-dag` 的提交、校验、推进与恢复写完，通道默认关闭；`dev` 已补齐 D39 存储与调度安全门禁（`conclude_dag_module`、`complete_dag_passed`、空 `assumed` 校验与根闭包直结），并完成中心封口编译器 `SandboxDagCompiler`、D39 全闭包复核器 `ArbiterDagClosureReviewer` 与崩溃安全自动驱动 `DagDriver`（含 D33/D40/D41 防单节点伪造/DoS 确认与游标分页，12 项端到端集成测试通过，见 D45） | `app.rs` 通道可选启停接线与 `assign.rs` 读取下发 `DispatchBundle`；真实 Lean 多模块 DAG 端到端复验；分块上传与中心复核；79.2 GiB 证明实测；20 台 16 GB 节点实测 |
-| M7 切流 | 影子双跑工具写完，对假上游测试通过 | 接真实旧 verifier 与线上流量；三个切流阶段 |
+| M6 超大证明 | 升档逻辑写完，模拟测试通过；`/v1/enqueue-dag` 的提交、校验、推进与恢复写完，通道默认关闭；`dev` 已补齐 D39 存储与调度安全门禁（`conclude_dag_module`、`complete_dag_passed`、空 `assumed` 校验与根闭包直结），并完成中心封口编译器 `SandboxDagCompiler`、D39 全闭包复核器 `ArbiterDagClosureReviewer` 与崩溃安全自动驱动 `DagDriver`（含 D33/D40/D41 防单节点伪造/DoS 确认与游标分页，12 项端到端集成测试通过，见 D45） | 西邮隔离环境复测 [DAG 独立入口](DAG_L2.md)与 Mathlib 长链；分块上传与中心复核；79.2 GiB 证明实测；20 台 16 GB 节点实测 |
+| M7 切流 | 已有假上游测试，补充[隔离演练与 72 小时对账手册](M7_SHADOW.md) | 西邮隔离复测、真实旧验证器与线上流量、分阶段切流和回退 |
 
 ## 明确没有达到的指标
 

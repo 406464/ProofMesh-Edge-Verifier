@@ -971,7 +971,7 @@ fn resolve_pack_and_manifest<'a>(
 
 type OwnedOrBorrowedEntry = ModuleEntry;
 
-fn verify_d7_manifest_entry(entry: &ModuleEntry) -> Result<String, StrategyBError> {
+pub(super) fn verify_d7_manifest_entry(entry: &ModuleEntry) -> Result<String, StrategyBError> {
     let has = |kind| entry.files.iter().any(|f| f.kind == kind);
     let expected_sidecars = match entry.layout {
         ModuleLayout::Plain => (false, false),
@@ -992,7 +992,7 @@ fn verify_d7_manifest_entry(entry: &ModuleEntry) -> Result<String, StrategyBErro
     Ok(olean.hash.to_hex().to_string())
 }
 
-fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StrategyBError> {
+pub(super) fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StrategyBError> {
     let io_err = |msg: &str| StrategyBError::DependencyUnavailable(msg.to_owned());
     #[cfg(unix)]
     let file = {

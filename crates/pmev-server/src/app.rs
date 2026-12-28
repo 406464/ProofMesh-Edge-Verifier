@@ -7,6 +7,8 @@ use crate::callback::{run_outbox, QuarantineClient};
 use crate::central_review::{CentralReview, CentralReviewSetup};
 use crate::central_setup::{self, CentralSetup};
 use crate::config::{ConfigError, ConnectionLimits, LaneConfig, ServerConfig};
+use crate::dag_api::{self, DagLane};
+use crate::dag_driver::{DagDriver, DagDriverConfig};
 use crate::edge_api::{self, EdgeHooks, EdgeSetup, EdgeSetupError};
 use crate::http_util::{serve, stopped, BlockingGate};
 use crate::internal_api::{self, store_error, LaneState, StatusWaiters, StoreGates};
@@ -14,11 +16,14 @@ use crate::metrics::Metrics;
 use crate::now_ms;
 use axum::Router;
 use pmev_arbiter::receipt_signer::{ReceiptKey, ReceiptSigner, SignerError};
+use pmev_contract::lane::LeanLane;
+use pmev_scheduler::dag_l2::MODULE_CAPABILITY;
 use pmev_store::{Store, StoreOptions};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
@@ -39,6 +44,7 @@ pub enum StartError {
     Signer(String, SignerError),
     Bind(String, std::io::Error),
     Edge(EdgeSetupError),
+    Dag(String),
     Callback,
 }
 
@@ -50,6 +56,7 @@ impl fmt::Display for StartError {
             Self::Signer(lane, error) => write!(f, "receipt keys of lane {lane}: {error}"),
             Self::Bind(name, error) => write!(f, "cannot listen for {name}: {error}"),
             Self::Edge(error) => write!(f, "edge listener: {error}"),
+            Self::Dag(error) => write!(f, "DAG setup: {error}"),
             Self::Callback => f.write_str("cannot set up the Host callback client"),
         }
     }
@@ -133,8 +140,9 @@ pub async fn start(
     config: ServerConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Server, StartError> {
+    config.check_dag().map_err(StartError::Config)?;
     let mut signers = Vec::new();
-    for lane in &config.lanes {
+    for lane in config.lanes.iter().chain(&config.dag) {
         // Unusable keys must stop the start, not the first verdict.
         let signer = lane_signer(&config.state_dir, lane)
             .map_err(|error| StartError::Signer(lane.id.clone(), error))?;
@@ -161,6 +169,108 @@ pub async fn start(
         store: store.clone(),
         tasks: JoinSet::new(),
         shutdown: shutdown.clone(),
+    };
+
+    let edge_ready = if let (Some(edge), Some(callback)) = (&config.edge, &config.callback) {
+        let central = CentralReview::new(CentralReviewSetup {
+            store: store.clone(),
+            state_dir: &config.state_dir,
+            lanes: &config.lanes,
+            metrics: metrics.clone(),
+            wake: wake.clone(),
+        })
+        .map_err(|error| StartError::Signer("of the central review".into(), error))?;
+        central.attach_status_waiters(status_waiters.clone());
+        // The driver persists internal jobs in its own lane. Offer only the module
+        // capability there, never the aggregate or the DAG listener's submission API.
+        let mut edge_lanes = config.lanes.clone();
+        let dag_slot = config.dag.as_ref().map(|lane| {
+            edge_lanes.push(LaneConfig {
+                capability: MODULE_CAPABILITY.into(),
+                lane: LeanLane::DagModule,
+                ..lane.clone()
+            });
+            Arc::new(OnceLock::new())
+        });
+        let service = edge_api::build(EdgeSetup {
+            config: edge.clone(),
+            state_dir: &config.state_dir,
+            lanes: &edge_lanes,
+            host_origin: &callback.origin,
+            store: store.clone(),
+            metrics: metrics.clone(),
+            wake: wake.clone(),
+            hooks: EdgeHooks {
+                dag_driver: dag_slot.clone(),
+                review: Some(central.clone()),
+                settle: settle.clone(),
+                status_waiters: Some(status_waiters.clone()),
+                ..EdgeHooks::default()
+            },
+            shutdown: shutdown.clone(),
+        })
+        .map_err(StartError::Edge)?;
+        let mut setup = config.central.as_ref().map(|environments| CentralSetup {
+            config: environments.clone(),
+            edge: edge.clone(),
+            state_dir: config.state_dir.clone(),
+            metrics: metrics.clone(),
+            central: central.clone(),
+            canaries: service.canaries.clone(),
+            packs: service.packs.clone(),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        // Complete all fallible DAG preparation before binding even the Host listeners.
+        if let (Some(lane), Some(slot)) = (&config.dag, &dag_slot) {
+            let setup = setup
+                .as_mut()
+                .ok_or_else(|| StartError::Dag("missing central review".into()))?;
+            let review = central_setup::prepare_dag(
+                setup,
+                &lane.environment,
+                stop.clone(),
+                shutdown.clone(),
+            )
+            .await
+            .map_err(StartError::Dag)?;
+            let signer = lane_signer(&config.state_dir, lane)
+                .map_err(|error| StartError::Signer(lane.id.clone(), error))?;
+            let mut cfg = DagDriverConfig::new(&lane.id, &lane.environment);
+            cfg.canonical_worker_id = lane
+                .canonical_worker_id
+                .clone()
+                .ok_or_else(|| StartError::Dag("missing canonical worker".into()))?;
+            cfg.deadline_ms = u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX);
+            cfg.central_members = edge.central_members.clone();
+            cfg.dispatch_scope = Some(edge.environments[&lane.environment].dag_scope());
+            let scheduler = service.scheduler.clone();
+            let driver = DagDriver::new(
+                cfg,
+                store.clone(),
+                signer,
+                config.state_dir.clone(),
+                review.compiler,
+                review.reviewer,
+                metrics.clone(),
+                wake.clone(),
+            )
+            .map_err(|err| StartError::Dag(err.to_string()))?
+            .with_center_can_run(Arc::new(move |env, tier| {
+                scheduler.center_can_run(env, tier)
+            }));
+            let driver = tokio::task::spawn_blocking(move || {
+                driver.check_recovery()?;
+                Ok::<_, crate::dag_driver::DagDriverError>(Arc::new(driver))
+            })
+            .await
+            .map_err(|_| StartError::Dag("DAG recovery aborted".into()))?
+            .map_err(|err| StartError::Dag(err.to_string()))?;
+            slot.set(driver)
+                .map_err(|_| StartError::Dag("duplicate DAG driver".into()))?;
+        }
+        Some((edge, service, central, setup, stop, dag_slot))
+    } else {
+        None
     };
 
     for lane in &config.lanes {
@@ -203,33 +313,7 @@ pub async fn start(
             .await?;
     }
 
-    if let (Some(edge), Some(callback)) = (&config.edge, &config.callback) {
-        let central = CentralReview::new(CentralReviewSetup {
-            store: store.clone(),
-            state_dir: &config.state_dir,
-            lanes: &config.lanes,
-            metrics: metrics.clone(),
-            wake: wake.clone(),
-        })
-        .map_err(|error| StartError::Signer("of the central review".into(), error))?;
-        central.attach_status_waiters(status_waiters.clone());
-        let service = edge_api::build(EdgeSetup {
-            config: edge.clone(),
-            state_dir: &config.state_dir,
-            lanes: &config.lanes,
-            host_origin: &callback.origin,
-            store: store.clone(),
-            metrics: metrics.clone(),
-            wake: wake.clone(),
-            hooks: EdgeHooks {
-                review: Some(central.clone()),
-                settle,
-                status_waiters: Some(status_waiters.clone()),
-                ..EdgeHooks::default()
-            },
-            shutdown: shutdown.clone(),
-        })
-        .map_err(StartError::Edge)?;
+    if let Some((edge, service, central, setup, stop, dag_slot)) = edge_ready {
         // Finish what nodes have already delivered before anything can expire or be
         // handed out again (D32). Meanwhile the Host can submit and ask for its jobs.
         service.recover.await;
@@ -237,24 +321,30 @@ pub async fn start(
             server.tasks.spawn(task);
         }
         server.tasks.spawn(central.clone().run(shutdown.clone()));
-        match &config.central {
-            Some(environments) => {
-                let setup = CentralSetup {
-                    config: environments.clone(),
-                    edge: edge.clone(),
-                    state_dir: config.state_dir.clone(),
-                    metrics: metrics.clone(),
-                    central,
-                    canaries: service.canaries,
-                    packs: service.packs,
-                };
-                server
-                    .tasks
-                    .spawn(central_setup::run(setup, shutdown.clone()));
+        match setup {
+            Some(setup) => {
+                server.tasks.spawn(central_setup::run_with_stop(setup, shutdown.clone(), stop));
             }
             None => tracing::error!(
                 "PM_VERIFY_CENTRAL_REVIEW is not set; delivered proofs wait and nothing is signed as passed"
             ),
+        }
+        if let (Some(lane), Some(slot)) = (&config.dag, dag_slot) {
+            let driver = slot
+                .get()
+                .ok_or_else(|| StartError::Dag("missing DAG driver".into()))?;
+            let state = DagLane::new(
+                lane,
+                store.clone(),
+                gates.clone(),
+                config.limits.body_timeout,
+                metrics.clone(),
+            )
+            .ok_or_else(|| StartError::Dag("invalid DAG lane".into()))?;
+            server.tasks.spawn(driver.clone().run(shutdown.clone()));
+            server
+                .listen(&lane.id, lane.bind, dag_api::router(state), config.limits)
+                .await?;
         }
         server
             .listen("edge", edge.bind, service.router, edge.connection_limits())

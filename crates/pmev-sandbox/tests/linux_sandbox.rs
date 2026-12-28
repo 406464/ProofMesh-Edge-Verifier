@@ -696,21 +696,28 @@ fn probe_child() {
             }
         }
         "thrash" => {
-            // Random reads over more than fits make the kernel evict pages still in use.
-            let pages = fs::metadata(var("BIG")).unwrap().len() / 4096;
-            let threads: Vec<std::thread::JoinHandle<()>> = (1..=16u64)
-                .map(|mut state| {
+            // Keep 40 MiB resident under the 64 MiB limit. With 4 KiB
+            // random reads a slow virtual disk can spend the entire test
+            // waiting on I/O without ever charging enough cache to reclaim.
+            // Use disjoint sequential streams so readahead fills the rest.
+            let resident = vec![1u8; 40 * MIB as usize];
+            let bytes = fs::metadata(var("BIG")).unwrap().len();
+            const STREAMS: u64 = 8;
+            let span = bytes / STREAMS;
+            let threads: Vec<std::thread::JoinHandle<()>> = (0..STREAMS)
+                .map(|i| {
                     std::thread::spawn(move || {
                         let file = fs::File::open(var("BIG")).unwrap();
-                        let mut page = [0u8; 4096];
+                        let mut block = vec![0u8; 128 * 1024];
+                        let mut offset = 0;
                         loop {
-                            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                            let at = (state >> 33) % pages * 4096;
-                            file.read_exact_at(&mut page, at).unwrap();
+                            file.read_exact_at(&mut block, i * span + offset).unwrap();
+                            offset = (offset + block.len() as u64) % span;
                         }
                     })
                 })
                 .collect();
+            std::hint::black_box(&resident);
             for thread in threads {
                 thread.join().unwrap();
             }

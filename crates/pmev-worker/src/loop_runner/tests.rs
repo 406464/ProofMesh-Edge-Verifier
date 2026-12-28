@@ -1436,6 +1436,56 @@ fn cancel_and_stale_lease_stop_the_job_and_discard_its_result() {
 }
 
 #[test]
+fn stale_dag_execution_discards_its_certificate_before_redispatch() {
+    let center = Center::new();
+    let mut module = job(1);
+    module.execution_spec.capability = "lean4:dag-module".into();
+    module.execution_spec.delivery_mode = DeliveryMode::KproofUploadUnder16Mb;
+    module.execution_spec.max_heartbeats = 400_000;
+    module.target_payload.target_module = Some("Big.Root".into());
+    module.target_payload.target_constants = vec!["Big.t".into()];
+    let old = module.lease.lease_id.clone();
+    center.with(|inner| inner.jobs.push_back(module.clone()));
+    module.lease.lease_id = "lease-0000000000000002".into();
+    let fresh = module.lease.lease_id.clone();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&aborted);
+    let mut engine = FakeEngine::new(move |job, control| {
+        if job.lease.lease_id == old {
+            let _ = until_cancelled(job, control);
+            seen.store(
+                control.stop_reason() == Some(Stop::LeaseLost),
+                Ordering::SeqCst,
+            );
+        }
+        // The exporter may finish just as the lease expires.
+        certificate_submission(64)
+    });
+    engine.capabilities.insert("lean4:dag-module".into());
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("first DAG start", |inner| !inner.starts.is_empty());
+        center.with(|inner| {
+            inner.refuse.insert(PATH_RENEW, EdgeErrorCode::StaleLease);
+        });
+        wait_until("stale lease", PATIENCE, || aborted.load(Ordering::SeqCst));
+        center.with(|inner| {
+            inner.refuse.remove(PATH_RENEW);
+            inner.jobs.push_back(module);
+        });
+        center.wait("new lease upload", |inner| !inner.submissions.is_empty());
+    });
+    assert_eq!(engine.executed(), 2);
+    center.with(|inner| {
+        assert_eq!(inner.submissions.len(), 1);
+        assert_eq!(inner.submissions[0].1.lease.lease_id, fresh);
+        assert!(matches!(
+            inner.submissions[0].1.result,
+            EdgeResult::KproofUploaded(_)
+        ));
+    });
+}
+
+#[test]
 fn a_stale_lease_at_start_runs_nothing() {
     let center = Center::new();
     center.with(|inner| {
