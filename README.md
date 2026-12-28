@@ -10,7 +10,7 @@ ProofMesh 的下一代证明验证服务。边缘节点编译证明，中心锁�
 - 家用机预算、真实证明与集群内测：[docs/HOME_BENCHMARKS.md](docs/HOME_BENCHMARKS.md)
 - 试点手册见 [私有 R2 分发、证明直传与回滚](docs/PRIVATE_R2.md) 和 [边缘节点运行快照](docs/EDGE_HEALTH.md)。两项传输功能默认关闭。
 - [新成员加入试点](docs/PILOT_ACCOUNT.md) 介绍角色授权与节点登记。[连续三数小题](deploy/pilot/consecutive/README.md) 演示拆题、验签、重试与局部修订。
-- [BSD 社区路线图](docs/BSD_COMMUNITY_ROADMAP.md) 说明如何从双机试点逐步走向开放拆题、模块协作与整题核验。
+- [BSD 社区路线图](docs/BSD_COMMUNITY_ROADMAP.md) · [12 月 29 日进度与下一轮验收](docs/handoff-040/ROADMAP_20261229.md)，含 32 项任务和首批 9 个模块的验证计划。
 
 ```
 cargo check --workspace --all-targets
