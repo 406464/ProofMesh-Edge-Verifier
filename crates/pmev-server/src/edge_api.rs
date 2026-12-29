@@ -961,7 +961,8 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let references = packs
         .is_some()
         .then(|| state_dir.join("edge").join("custody"));
-    let scheduler = Arc::new(new_scheduler(&store, &environments, references));
+    let scheduler =
+        Arc::new(new_scheduler(&store, &environments, references).with_metrics(metrics.clone()));
     if let Some(review) = &hooks.review {
         let scheduler = scheduler.clone();
         review.know_center(Center {
@@ -1981,6 +1982,11 @@ async fn claim(
         // The next heartbeat brings the new profile.
         return Err(EdgeError::busy(5));
     }
+    // The validated profile only bounds a future idle offer. The scheduler
+    // narrows this ceiling with observed Whole probes for Split placement.
+    let idle_cap_mb = profile
+        .sandbox_cap_ram_mb
+        .min(profile.memory_tier.sandbox_ram_mb());
     let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
     // Capability negotiation only. Authentication and lane permissions still
     // apply even for workers that explicitly opt in.
@@ -2007,6 +2013,7 @@ async fn claim(
         worker_id: caller.identity.worker_id.clone(),
         filters: edge.filters(&caller, &request, formal, memory_cap_mb, private_packs),
         memory_cap_mb,
+        idle_cap_mb,
         active_leases: active,
         slots,
     });

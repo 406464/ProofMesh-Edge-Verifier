@@ -1,5 +1,17 @@
 # 当前状态
 
+## PR-S4 二轮修正（2026-12-30）
+
+本地 Linux 上，`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings` 和 `cargo test --locked -p pmev-store -p pmev-server` 通过。服务端 348 项通过、20 项默认忽略，存储层 189 项通过，合计 0 项失败。临时 SQLite 库实读 `user_version = 7`，本轮未改表结构、迁移或协议。
+
+回环 HTTP 测试通过 `/v1/enqueue-lean` 提交全部任务。300 秒作业持有 120 秒租约时，180 秒叶子能回填，另一份 300 秒作业在续租前后都不能回填。另用两台模拟 T2 节点分别探测 13,260 MiB 的整额额度，面对 15,360 MiB 作业各连续两轮填满四个分槽，整额报价升到 15,360 MiB 后立即领到该作业。Host 身份和领单客户端为模拟，使用真实中心与 SQLite，分槽测试通过暂缓作业释放租约。未测物理机、真实 Lean 耗时或旧二进制退版。全工作区测试数据见下方初版记录。
+
+## PR-S4 边缘调度初版（2026-12-30）
+
+本地 Linux 上，`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo run --locked -p xtask -- check-layers` 均通过。`cargo test --workspace --locked` 共 1,284 项通过，0 项失败，69 项默认忽略。其中 `pmev-store` 189 项通过，`pmev-server` 345 项通过、20 项忽略。临时库实读 `user_version = 7`，未修改建表或迁移文件。
+
+回环 HTTP 和真实 SQLite 验证了 90 秒预留窗口允许 30 秒任务回填、阻止 180 秒任务、低档节点接手和排空后高档领取，也检查了三个 Prometheus 计数器及旧协议 16 槽派发。测试使用模拟 Host 身份和领单客户端，主动归还租约模拟任务结束。精确时间边界、续租和衰减使用可控时钟。未做物理节点压力测试、真实 Lean 耗时测试、旧二进制同库切换或生产切流。调度规则见 [D65](DECISIONS.md#d65-边缘领单的等待时间公平份额与高档内存预留pr-s4)。
+
 ## Issue #44 中心同库退版（2026-12-29）
 
 Linux 本地用独立编译的中心二进制和临时 SQLite 库复现了 `v0.4.0 → 60e85d8 → v0.4.0` 的版本拒绝。修复后，以 `v0.4.0`、`79759e6`、已带 008 的 `60e85d8` 分别作为旧中心，默认配置和 `PM_VERIFY_RESOURCE_BACKOFF_SECS=0` 下的 `upgrade_and_rollback_preserve_votes_receipts_and_queued_work` 共 6 次均通过。旧中心首票、新中心第二票、原签名回执和排队任务在同库切换中保持可用。
