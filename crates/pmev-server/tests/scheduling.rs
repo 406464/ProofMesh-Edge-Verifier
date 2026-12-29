@@ -275,6 +275,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         metrics: Arc::new(Metrics::default()),
         wake: wake.clone(),
         hooks: EdgeHooks::default(),
+        capacity_reports: Default::default(),
         shutdown: shutdown.clone(),
     })
     .unwrap();

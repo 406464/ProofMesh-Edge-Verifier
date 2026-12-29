@@ -218,6 +218,22 @@ impl Metrics {
         }
     }
 
+    /// A recent formal admission limit also bounds the capacity reported to
+    /// the Host. Draft work remains available when the member can still run it.
+    pub fn formal_limited(&self, member_id: &str) -> bool {
+        let members = self
+            .formal_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        [FormalLimit::Certificates, FormalLimit::Faults]
+            .into_iter()
+            .any(|reason| {
+                members
+                    .get(&(reason, member_id.to_owned()))
+                    .is_some_and(|seen| seen.elapsed() < NODE_SEEN)
+            })
+    }
+
     /// Whether certificates of the environment can be reviewed.
     pub fn central_review(&self, environment: &str, attached: bool) {
         let mut central = self.central.lock().unwrap_or_else(PoisonError::into_inner);

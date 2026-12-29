@@ -349,6 +349,8 @@ pub trait JobEngine: Sync {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Configured ceiling before runtime CPU and center limits.
+    pub configured_slots: u16,
     pub slots: u16,
     pub claim_wait_secs: u8,
     /// 全部任务合计的内存上限，由配置给出，只会比自动计算的更低。
@@ -368,6 +370,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            configured_slots: 0,
             slots: 1,
             claim_wait_secs: MAX_CLAIM_WAIT_SECS,
             max_memory_mb: None,
@@ -430,6 +433,8 @@ struct Running {
 struct ClaimOffer {
     cap_mb: u32,
     free_ram_mb: u32,
+    active_slots: u16,
+    available_slots: u16,
     /// 包括另一槽位尚在执行时，拆分节点用剩余预算发出的报价。
     split: bool,
 }
@@ -470,9 +475,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         engine: &'a E,
         host: &'a dyn HostProbe,
         profile: NodeProfile,
-        settings: Settings,
+        mut settings: Settings,
         shutdown: &'a AtomicBool,
     ) -> Self {
+        settings.configured_slots = settings.configured_slots.max(settings.slots);
+        settings.slots = settings.slots.min(profile.cpu_logical_cores.max(1)).max(1);
         Self {
             client,
             engine,
@@ -571,18 +578,19 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let mut answered_early = false;
         let mut confirmed = false;
         while !self.stopping() {
+            let capacity = self.capacity_report();
             let request = HeartbeatRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),
                 free_ram_mb: self.free_memory_mb(),
-                sandbox_slots_free: self.free_slots(),
+                sandbox_slots_free: capacity.available_slots,
                 p2p: self.engine.p2p_status(),
                 cache: cache.next(self.engine.store()),
                 profile: send_profile.then(|| self.profile.clone()),
                 custody_response: custody.clone(),
                 trust_root_version: self.engine.trust_root_version(),
             };
-            let wait = match self.client.heartbeat(&request) {
+            let wait = match self.client.heartbeat(&request, &capacity) {
                 Ok(mut reply) => {
                     backoff.reset();
                     cache.acknowledged(reply.need_baseline);
@@ -723,9 +731,13 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     /// 空闲内存复核；长轮询期间空闲内存常会少一些，所以先留出余量，否则领到的任务都得拒掉。
     fn claim_offer(&self, whole: bool) -> ClaimOffer {
         let Some(host) = self.memory_for_jobs() else {
-            return ClaimOffer::default();
+            return ClaimOffer {
+                active_slots: lock(&self.running).jobs,
+                ..ClaimOffer::default()
+            };
         };
         let running = lock(&self.running);
+        let active_slots = running.jobs;
         let total = to_mb(host.total_bytes);
         // 商不超过原值，转换不会失败。
         let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
@@ -734,7 +746,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let room = budget.saturating_sub(running.memory_mb);
         if self.settings.slots > 1 && running.jobs > 0 && room < HOME_LEAF_ESTIMATE_MB {
             // 其余槽位暂时让出，避免持有领单权等待一次不能接普通任务的长轮询。
-            return ClaimOffer::default();
+            return ClaimOffer {
+                active_slots,
+                ..ClaimOffer::default()
+            };
         }
         let remaining = self.settings.slots.saturating_sub(running.jobs);
         let parts = u32::from(remaining).min(room / HOME_LEAF_ESTIMATE_MB);
@@ -764,6 +779,14 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         ClaimOffer {
             cap_mb,
             free_ram_mb,
+            active_slots,
+            available_slots: if can_split && parts > 0 {
+                u16::try_from(parts).unwrap_or(u16::MAX)
+            } else if full_cap >= MIN_ASSIGNMENT_MB {
+                1
+            } else {
+                0
+            },
             split: can_split && cap_mb < budget.min(tier_cap),
         }
     }
@@ -776,6 +799,45 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             return 0;
         }
         self.settings.slots.saturating_sub(lock(&self.running).jobs)
+    }
+
+    fn capacity_report(&self) -> CapacityReport {
+        let capabilities = self.engine.capabilities();
+        let toolchains = self.engine.toolchains();
+        let offer = self.claim_offer(false);
+        let available_slots = self.free_slots().min(offer.available_slots);
+        let capacity_reason = if capabilities.is_empty() || toolchains.is_empty() {
+            "no_capability"
+        } else if self.paused.load(Ordering::SeqCst) {
+            "paused"
+        } else if self.draining.load(Ordering::SeqCst) {
+            "draining"
+        } else if self.trust_root_outdated.load(Ordering::SeqCst) {
+            "trust_root"
+        } else if self.host_hold().is_some() {
+            "host_busy"
+        } else if offer.cap_mb < MIN_ASSIGNMENT_MB {
+            "insufficient_memory"
+        } else if available_slots == 0 {
+            "slots_busy"
+        } else {
+            "ok"
+        };
+        let effective_slots = self.settings.slots.max(1);
+        CapacityReport {
+            configured_slots: self.settings.configured_slots.max(effective_slots),
+            effective_slots,
+            active_slots: offer.active_slots,
+            available_slots: if capacity_reason == "ok" {
+                available_slots
+            } else {
+                0
+            },
+            capabilities,
+            toolchains,
+            private_packs: true,
+            capacity_reason: capacity_reason.into(),
+        }
     }
 
     /// 供 `status` 子命令读取。写失败不影响运行。

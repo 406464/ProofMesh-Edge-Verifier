@@ -60,13 +60,30 @@ pub struct HostStats {
     pub busy_slots: u64,
     pub total_slots: u64,
     pub workers: Vec<HostWorker>,
+    /// Complete online-worker load used to aggregate leased capacity before
+    /// the bounded worker-detail sample is truncated.
+    pub capacity_workers: Vec<HostCapacityWorker>,
 }
 
 /// Only the owner lane reports the worker's identity and global load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorker {
     pub record: WorkerRecord,
+    /// All active leases, including canary and DAG work that stays out of the
+    /// public busy-slot total but still consumes a node slot.
+    pub active_lease_count: u64,
     pub active_jobs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCapacityWorker {
+    pub worker_id: String,
+    pub member_id: String,
+    pub cpu_logical_cores: u16,
+    pub active_lease_count: u64,
+    pub active_jobs: u64,
+    pub ready: bool,
+    pub owned: bool,
 }
 
 /// Reputation of a worker, as the scheduler sees and changes it.
@@ -167,6 +184,7 @@ const HOST_WORKER_LOAD: &str = "
            COALESCE(MIN(j.lane_id), ?4) = ?1 AS owned,
            w.last_seen_at_ms >= ?6 AND w.trust_state IN ('active', 'high_trust') AS ready,
            w.trust_state = 'quarantined' AS quarantined,
+           COUNT(l.job_id) AS active_lease_count,
            COUNT(j.job_id) AS active_jobs, COUNT(*) FILTER (WHERE j.lane_id = ?1) AS active_here
     FROM workers w
     LEFT JOIN job_leases l ON l.worker_id = w.worker_id AND l.released_at_ms IS NULL
@@ -496,6 +514,7 @@ impl Store {
                         busy_slots,
                         total_slots: busy_slots + uint(r.get(4)?),
                         workers: Vec::new(),
+                        capacity_workers: Vec::new(),
                     })
                 },
             )?;
@@ -504,7 +523,7 @@ impl Store {
                      {HOST_WORKER_LOAD}
                      HAVING owned ORDER BY seen_at DESC, worker_rowid DESC LIMIT ?7
                  )
-                 SELECT {WORKER_COLUMNS}, active_jobs
+                 SELECT {WORKER_COLUMNS}, active_lease_count, active_jobs
                  FROM recent JOIN workers ON workers.rowid = recent.worker_rowid
                  ORDER BY seen_at DESC, worker_rowid DESC"
             ))?;
@@ -520,7 +539,36 @@ impl Store {
             while let Some(r) = rows.next()? {
                 stats.workers.push(HostWorker {
                     record: worker_record(r)?,
+                    active_lease_count: uint(r.get("active_lease_count")?),
                     active_jobs: uint(r.get("active_jobs")?),
+                });
+            }
+            let mut stmt = conn.prepare_cached(&format!(
+                "WITH pool AS ({HOST_WORKER_LOAD})
+                 SELECT w.worker_id, w.member_id, w.cpu_logical_cores, pool.active_lease_count,
+                        pool.active_jobs, pool.ready, pool.owned
+                 FROM pool JOIN workers w ON w.rowid = pool.worker_rowid
+                 WHERE pool.seen_at >= ?6
+                 ORDER BY pool.seen_at DESC, pool.worker_rowid DESC"
+            ))?;
+            let mut rows = stmt.query(params![
+                lane_id,
+                now,
+                DAG_MODULE_CAPABILITY,
+                idle_lane,
+                since,
+                online
+            ])?;
+            while let Some(r) = rows.next()? {
+                stats.capacity_workers.push(HostCapacityWorker {
+                    worker_id: r.get("worker_id")?,
+                    member_id: r.get("member_id")?,
+                    cpu_logical_cores: u16::try_from(small(r.get("cpu_logical_cores")?))
+                        .unwrap_or(u16::MAX),
+                    active_lease_count: uint(r.get("active_lease_count")?),
+                    active_jobs: uint(r.get("active_jobs")?),
+                    ready: r.get("ready")?,
+                    owned: r.get("owned")?,
                 });
             }
             Ok(stats)
