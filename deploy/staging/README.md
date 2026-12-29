@@ -7,14 +7,36 @@
 1. 核对该机确为 staging。按 Host 和 Verifier 的接收端默认值，Host 在回环 8788，旧 PMV 在 8791，原 Worker 入口 8792 不动。实际端口和同机关系须现场确认。跨机时先提供经认证的私网隧道，把这两个服务映射到相应回环端口，并让 Host 能通过回环隧道访问本机 18781。禁止公开内部端口或借用生产转发。
 2. 创建无登录的系统用户 `pmev-staging-server`、`pmev-staging-shadow`。root 创建 `/opt/pmev-staging` 与 `/etc/pmev-staging`（0755），将审查过的 `templates/*.service` 安装到 `/etc/systemd/system/` 并执行 `systemctl daemon-reload`。两个服务使用独立的 0700 StateDirectory。将两份 `*.env.example` 放入上述配置目录，分别另存为 root 0600 的 `server.env` 和 `shadow.env`，只填模板列出的非空值，不加引号和空格。将组织的 staging HTTPS origin 单独写入 `/etc/pmev-staging/origin`，不得有路径或末尾斜线。
 3. 使用 staging 旧 L1 的环境 ID、提交令牌和验签密钥列表。新建候选提交令牌和回执密钥，两份配置中的候选值应一致。为必填的回调令牌另生成独立随机值，**不赋予 Host 权限**。服务固定 `PM_VERIFY_HOLD_QUARANTINE_NOTICES=1`，不要将候选状态目录用于正式结算或补发。指定独立 staging 受信成员 ID，使用自己的 Worker 身份和版本，不能与旧池共用。
-4. 预装与环境匹配的 Lean、导出器、回放内核、签名包与清单。按 [服务端示例](../pmev-server.env.example) 和 [终审配置](../central.json.example) 准备候选服务可读的 `environments.json`、`pack-trust.json`、`central.json`，路径均在上述配置目录。使用 staging 独立路径、可信摘要及实际资源限额。检查非 root 沙箱、cgroup v2 委托和终审启动。候选内部接口为 19791，独立 Worker 通过本机或受保护隧道访问 19792。先启动该 Worker 等待重连。包只更新两个服务端程序，无 Worker、私钥、Lean 库、DAG 或私有 R2 配置。
+4. 预装与环境匹配的 Lean、导出器、回放内核、签名包与清单。按 [服务端示例](../pmev-server.env.example) 和 [终审配置](../central.json.example) 准备候选服务可读的 `environments.json`、`pack-trust.json`、`central.json`，路径均在上述配置目录。使用 staging 独立路径、可信摘要及实际资源限额。检查非 root 沙箱、cgroup v2 委托和终审启动。候选内部接口为 19791，独立 Worker 通过本机或受保护隧道访问 19792。包只更新两个服务端程序，不含 Worker、私钥或 Lean 库，不启用 DAG 或私有 R2。
 
 ## 人工验收与自动更新
 
 将本目录 `receive.py` 安装为 root 所有、0755 的 `/usr/local/sbin/pmev-staging-receive`（Python 3.11+）。旧 PMV 的 forced command 不接受本包。首次用已审查的 **dev** 制品在 staging 主机本地操作，核实 SHA 与构建来源，先保持 Host 直连旧 PMV。
 
+新 Worker 首次心跳是 `PROBING`，空队列不会派金丝雀。全新安装时先用同一份已校验制品只启动候选服务。以下命令在管理员控制的目录执行，`DEV_SHA` 是该制品的完整 dev 提交号。
+
 ```bash
+set -euo pipefail
 sha256sum -c pmev-staging.tar.gz.sha256
+/usr/local/sbin/pmev-staging-receive --check "$DEV_SHA" pmev-staging.tar.gz
+sudo mkdir -m 0755 /opt/pmev-staging/bootstrap
+sudo mkdir -m 0755 /opt/pmev-staging/bootstrap/bin
+tar -xOzf pmev-staging.tar.gz bin/pmev-server | sudo install -m 0755 /dev/stdin /opt/pmev-staging/bootstrap/bin/pmev-server
+sudo ln -sT bootstrap /opt/pmev-staging/current
+sudo systemctl start pmev-staging-server
+```
+
+启动独立 Worker，等待终审和金丝雀库存就绪。通过候选端 19791 的 `/v1/enqueue-lean` 送入受控 staging L1 测试任务，直到金丝雀考核通过且候选 `/v1/stats` 对应成员显示 `ready=true`。不要修改信誉库。仅首次预热完成后停止候选并移除临时链接，保留 StateDirectory。
+
+```bash
+sudo systemctl stop pmev-staging-server
+test "$(readlink /opt/pmev-staging/current)" = bootstrap && \
+  sudo unlink /opt/pmev-staging/current
+```
+
+随后使用接收端安装完整制品：
+
+```bash
 digest=$(sha256sum pmev-staging.tar.gz | cut -d' ' -f1)
 sudo env SSH_ORIGINAL_COMMAND="$DEV_SHA $digest $PROOFMESH_STAGING_ORIGIN" \
   /usr/local/sbin/pmev-staging-receive < pmev-staging.tar.gz
