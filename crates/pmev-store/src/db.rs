@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("005_anti_forged_cert_flood.sql"),
     include_str!("006_index_pruning.sql"),
     include_str!("007_worker_client_version.sql"),
+    include_str!("008_resource_backoff.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WRITE_QUEUE: usize = 8_192;
@@ -90,6 +91,11 @@ pub struct StoreOptions {
     /// as a trusted wall-clock `Timeout` is demoted to background priority (`0`) and a single
     /// attempt instead of amplifying full retry loops (`0` disables demotion; max 24h).
     pub repeat_timeout_window_ms: u64,
+    /// Maximum wait for fresh formal requests after repeated trusted resource faults.
+    /// Zero bypasses cross-request backoff. At most 24 hours.
+    pub resource_backoff_ms: u64,
+    /// Generation of the deployed toolchains and pack roots.
+    pub resource_runtime: [u8; 32],
 }
 
 impl Default for StoreOptions {
@@ -107,6 +113,8 @@ impl Default for StoreOptions {
             max_trusted_timeout_attempts: 1,
             max_untrusted_timeout_attempts: 1,
             repeat_timeout_window_ms: 15 * 60 * 1_000,
+            resource_backoff_ms: 15 * 60 * 1_000,
+            resource_runtime: [0; 32],
         }
     }
 }
@@ -118,7 +126,14 @@ pub struct Store {
     pub(crate) inner: Arc<Inner>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ResourcePolicy {
+    pub window_ms: i64,
+    pub runtime: [u8; 32],
+}
+
 pub(crate) struct Inner {
+    pub resources: ResourcePolicy,
     readers: ReaderPool,
     pub payloads: PayloadStore,
     // Dropped before `writer` so the background checkpoint connection closes cleanly
@@ -225,6 +240,9 @@ impl Store {
         if !(1..=MAX_ATTEMPTS_LIMIT).contains(&options.max_untrusted_timeout_attempts) {
             return Err(StoreError::Invalid("max_untrusted_timeout_attempts"));
         }
+        if options.resource_backoff_ms > 86_400_000 {
+            return Err(StoreError::Invalid("resource_backoff_ms"));
+        }
         if options.repeat_timeout_window_ms > 86_400_000 {
             return Err(StoreError::Invalid("repeat_timeout_window_ms"));
         }
@@ -297,6 +315,10 @@ impl Store {
         let writer = Writer::spawn(conn, lock, ctx, checkpointer.signal())?;
         Ok(Self {
             inner: Arc::new(Inner {
+                resources: ResourcePolicy {
+                    window_ms: options.resource_backoff_ms as i64,
+                    runtime: options.resource_runtime,
+                },
                 readers,
                 payloads,
                 checkpointer,
