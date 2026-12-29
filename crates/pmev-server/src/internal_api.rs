@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use pmev_arbiter::guard_v2::{guard, GuardInput, GuardRejection};
-use pmev_contract::edge_v2::TrustState;
+use pmev_contract::edge_v2::{CapacityReport, TrustState};
 use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{
     is_valid_identifier, sanitize_detail, EnqueueAck, EnqueueStatus, FailureClass, JobState,
@@ -140,6 +140,70 @@ impl Default for StoreGates {
             reads: BlockingGate::new(8, Duration::from_secs(2)),
             writes: BlockingGate::new(16, Duration::from_secs(5)),
         }
+    }
+}
+
+/// Fresh node capacity is deliberately held only in memory. A restart or a
+/// missed heartbeat makes it unknown until a new negotiated report arrives.
+#[derive(Debug, Clone)]
+pub struct ReportedCapacity {
+    pub report: CapacityReport,
+    pub effective_kinds: Vec<String>,
+    pub trusted: bool,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct CapacityReports {
+    entries: Arc<Mutex<HashMap<String, ReportedCapacity>>>,
+}
+
+impl CapacityReports {
+    const LEASE_MS: u64 = 30_000;
+
+    pub fn report(
+        &self,
+        worker_id: &str,
+        report: CapacityReport,
+        effective_kinds: Vec<String>,
+        trusted: bool,
+        now_ms: u64,
+    ) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.insert(
+            worker_id.to_owned(),
+            ReportedCapacity {
+                report,
+                effective_kinds,
+                trusted,
+                expires_at_ms: now_ms.saturating_add(Self::LEASE_MS),
+            },
+        );
+    }
+
+    pub fn clear(&self, worker_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(worker_id);
+    }
+
+    pub fn get(&self, worker_id: &str, now_ms: u64) -> Option<ReportedCapacity> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries
+            .get(worker_id)
+            .is_some_and(|entry| entry.expires_at_ms <= now_ms)
+        {
+            entries.remove(worker_id);
+            return None;
+        }
+        entries.get(worker_id).cloned()
+    }
+
+    pub fn snapshot(&self, now_ms: u64) -> HashMap<String, ReportedCapacity> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, entry| entry.expires_at_ms > now_ms);
+        entries.clone()
     }
 }
 
@@ -673,12 +737,27 @@ struct WorkerRow {
     ready: bool,
     probe_pending: bool,
     trusted: bool,
+    mathlib: bool,
     participant_shared_drafts: bool,
     capability: String,
     environment_id: String,
     active_jobs: u64,
-    max_concurrency: u64,
-    available_slots: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured_slots: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_concurrency: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_slots: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_trusted_slots: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_draft_slots: Option<u64>,
+    effective_kinds: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity_expires_at: Option<u64>,
+    jobs_reported: bool,
     canary_passed: u64,
     canary_failed: u64,
     quarantined: bool,
@@ -695,10 +774,21 @@ struct StatsAnswer {
     quarantined_workers: u64,
     busy_slots: u64,
     total_slots: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_concurrency: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_slots: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_trusted_slots: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_draft_slots: Option<u64>,
+    capacity_partial: bool,
     queued_jobs: u64,
     queued_trusted_jobs: u64,
     queued_draft_jobs: u64,
     leased_jobs: u64,
+    jobs_reported: bool,
+    workers_truncated: bool,
     workers: Vec<WorkerRow>,
 }
 
@@ -720,7 +810,8 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
                     MAX_LISTED_WORKERS,
                 )
                 .map_err(store_error)?;
-            encode_stats(stats_answer(&reader, stats, now))
+            let capacities = reader.metrics.capacity_reports().snapshot(now);
+            encode_stats(stats_answer(&reader, stats, now, &capacities))
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
@@ -728,35 +819,138 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
 
 /// Only the detail list is sampled. Keep full-window counts through both
 /// the SQL row limit and the response byte limit.
-fn stats_answer(lane: &LaneState, stats: HostStats, now: u64) -> StatsAnswer {
-    let mut rows: Vec<_> = stats
-        .workers
-        .into_iter()
-        .map(|worker| worker_row(lane, worker.record, worker.active_jobs, now))
-        .collect();
+fn stats_answer(
+    lane: &LaneState,
+    stats: HostStats,
+    now: u64,
+    capacities: &HashMap<String, ReportedCapacity>,
+) -> StatsAnswer {
+    let capacity_partial = stats
+        .capacity_workers
+        .iter()
+        .any(|worker| worker.owned && worker.ready && !capacities.contains_key(&worker.worker_id));
+    let mut capacity_known = false;
+    let mut max_concurrency = 0u64;
+    let mut free_slots = 0u64;
+    let mut trusted_free = 0u64;
+    let mut draft_free = 0u64;
+    let mut headroom = 0u64;
+    let mut trusted_workers = 0u64;
+    let mut draft_workers = 0u64;
+    for worker in stats
+        .capacity_workers
+        .iter()
+        .filter(|worker| worker.owned && worker.ready)
+    {
+        let Some(capacity) = capacities.get(&worker.worker_id) else {
+            continue;
+        };
+        capacity_known = true;
+        trusted_workers += u64::from(capacity.trusted);
+        let has_draft = capacity
+            .effective_kinds
+            .iter()
+            .any(|kind| kind == LeanLane::L1Draft.name());
+        let has_trusted_kind = capacity
+            .effective_kinds
+            .iter()
+            .any(|kind| kind != LeanLane::L1Draft.name());
+        draft_workers += u64::from(has_draft);
+        if capacity.effective_kinds.is_empty() {
+            continue;
+        }
+        let max = capacity
+            .report
+            .effective_slots
+            .min(worker.cpu_logical_cores.clamp(1, 16));
+        let max = u64::from(max);
+        let free = reported_free(capacity, worker.active_lease_count, max);
+        let formal_limited = lane.metrics.formal_limited(&worker.member_id);
+        max_concurrency = max_concurrency.saturating_add(max);
+        if (capacity.trusted && has_trusted_kind && !formal_limited) || has_draft {
+            free_slots = free_slots.saturating_add(free);
+        }
+        if capacity.trusted && has_trusted_kind && !formal_limited {
+            trusted_free = trusted_free.saturating_add(free);
+        }
+        if has_draft {
+            draft_free = draft_free.saturating_add(free);
+        }
+        headroom = headroom.saturating_add(max.saturating_sub(worker.active_lease_count));
+    }
+    let total_slots = stats.busy_slots.saturating_add(headroom);
+    let workers_truncated = stats.total_workers > stats.workers.len() as u64;
+    let mut rows = Vec::with_capacity(stats.workers.len());
+    for worker in stats.workers {
+        let capacity = capacities
+            .get(&worker.record.profile.worker_id)
+            .cloned()
+            .filter(|_| {
+                now.saturating_sub(worker.record.last_seen_at_ms) <= ONLINE_WINDOW_MS
+                    && matches!(
+                        worker.record.trust_state,
+                        TrustState::Active | TrustState::HighTrust
+                    )
+            });
+        rows.push(worker_row(
+            lane,
+            worker.record,
+            worker.active_lease_count,
+            worker.active_jobs,
+            capacity,
+            now,
+        ));
+    }
     // Stable: the most recently seen stay first within each group.
     rows.sort_by_key(|row| !row.ready);
     StatsAnswer {
         online_workers: stats.online_workers,
         total_workers: stats.total_workers,
-        trusted_workers: stats.online_workers,
-        draft_workers: if lane.pool_accepts_drafts {
-            stats.online_workers
-        } else {
-            0
-        },
+        trusted_workers,
+        draft_workers,
         quarantined_workers: stats.quarantined_workers,
         busy_slots: stats.busy_slots,
-        total_slots: stats.total_slots,
+        total_slots,
+        max_concurrency: capacity_known.then_some(max_concurrency),
+        available_slots: capacity_known.then_some(free_slots),
+        available_trusted_slots: capacity_known.then_some(trusted_free),
+        available_draft_slots: capacity_known.then_some(draft_free),
+        capacity_partial,
         queued_jobs: stats.formal.queued + stats.draft.queued,
         queued_trusted_jobs: stats.formal.queued,
         queued_draft_jobs: stats.draft.queued,
         leased_jobs: stats.formal.leased + stats.draft.leased,
+        jobs_reported: false,
+        workers_truncated,
         workers: rows,
     }
 }
 
-fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> WorkerRow {
+fn center_capacity(worker: &WorkerRecord, capacity: &ReportedCapacity) -> u16 {
+    capacity
+        .report
+        .effective_slots
+        .min(worker.profile.cpu_logical_cores.clamp(1, 16))
+}
+
+fn reported_free(capacity: &ReportedCapacity, active_leases: u64, max: u64) -> u64 {
+    if capacity.effective_kinds.is_empty() {
+        return 0;
+    }
+    let newly_active = active_leases.saturating_sub(u64::from(capacity.report.active_slots));
+    u64::from(capacity.report.available_slots)
+        .saturating_sub(newly_active)
+        .min(max.saturating_sub(active_leases))
+}
+
+fn worker_row(
+    lane: &LaneState,
+    worker: WorkerRecord,
+    active_leases: u64,
+    active: u64,
+    capacity: Option<ReportedCapacity>,
+    now: u64,
+) -> WorkerRow {
     let quarantined = worker.trust_state == TrustState::Quarantined;
     let probing = worker.trust_state == TrustState::Probation;
     let online = now.saturating_sub(worker.last_seen_at_ms) <= ONLINE_WINDOW_MS;
@@ -767,9 +961,53 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         _ => ("ONLINE", "HEALTHY"),
     };
     let ready = status == "ONLINE";
-    // The worker's configured slot limit is unknown. Keep the one-slot floor
-    // and raise it only for observed concurrent work.
-    let max_concurrency = active.max(1);
+    let known_capacity = capacity.as_ref();
+    let max_concurrency =
+        known_capacity.map(|reported| u64::from(center_capacity(&worker, reported)));
+    let reported_available = known_capacity.map(|reported| {
+        reported_free(reported, active_leases, max_concurrency.unwrap_or_default())
+    });
+    let effective_kinds = known_capacity
+        .map(|reported| reported.effective_kinds.clone())
+        .unwrap_or_default();
+    let formal_limited =
+        known_capacity.is_some_and(|_| lane.metrics.formal_limited(&worker.profile.member_id));
+    let has_trusted_kind = effective_kinds
+        .iter()
+        .any(|kind| kind != LeanLane::L1Draft.name());
+    let has_draft_kind = effective_kinds
+        .iter()
+        .any(|kind| kind == LeanLane::L1Draft.name());
+    let available_trusted_slots = known_capacity.map(|capacity| {
+        if capacity.trusted && has_trusted_kind && !formal_limited {
+            reported_available.unwrap_or_default()
+        } else {
+            0
+        }
+    });
+    let available_draft_slots = known_capacity.map(|_| {
+        if has_draft_kind {
+            reported_available.unwrap_or_default()
+        } else {
+            0
+        }
+    });
+    let shared_available = known_capacity.map(|capacity| {
+        if (capacity.trusted && has_trusted_kind && !formal_limited) || has_draft_kind {
+            reported_available.unwrap_or_default()
+        } else {
+            0
+        }
+    });
+    let capacity_reason = known_capacity.map(|capacity| {
+        if formal_limited && has_trusted_kind {
+            "formal_limited".to_owned()
+        } else if effective_kinds.is_empty() {
+            "no_effective_kind".to_owned()
+        } else {
+            capacity.report.capacity_reason.clone()
+        }
+    });
     WorkerRow {
         worker_id: worker.profile.worker_id,
         member_id: worker.profile.member_id,
@@ -785,13 +1023,24 @@ fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> 
         health_status,
         ready,
         probe_pending: online && probing,
-        trusted: ready,
+        trusted: known_capacity.is_some_and(|capacity| capacity.trusted),
+        // PMEV does not attest that Mathlib is available to a host worker.
+        mathlib: false,
         participant_shared_drafts: lane.pool_accepts_drafts && ready,
         capability: lane.capability.clone(),
         environment_id: lane.environment.clone(),
         active_jobs: active,
+        configured_slots: known_capacity
+            .map(|capacity| u64::from(capacity.report.configured_slots)),
         max_concurrency,
-        available_slots: if ready { max_concurrency - active } else { 0 },
+        available_slots: shared_available.map(|slots| if ready { slots } else { 0 }),
+        available_trusted_slots,
+        available_draft_slots,
+        effective_kinds,
+        capacity_reason,
+        capacity_expires_at: known_capacity.map(|capacity| capacity.expires_at_ms / 1_000),
+        // This server does not maintain complete per-worker completion history.
+        jobs_reported: false,
         canary_passed: worker.canary_passed.into(),
         canary_failed: worker.canary_failed.into(),
         quarantined,
@@ -810,6 +1059,7 @@ fn encode_stats(mut answer: StatsAnswer) -> Result<Vec<u8>, ApiError> {
         if answer.workers.is_empty() {
             return Err(ApiError::INTERNAL);
         }
+        answer.workers_truncated = true;
         let keep = answer.workers.len() * (MAX_RESPONSE_BYTES - 1) / bytes.len();
         answer.workers.truncate(keep.min(answer.workers.len() - 1));
     }

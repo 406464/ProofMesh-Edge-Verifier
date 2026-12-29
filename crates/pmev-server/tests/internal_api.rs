@@ -3,20 +3,25 @@
 mod common;
 
 use common::*;
-use pmev_contract::edge_v2::TrustState;
+use pmev_contract::edge_v2::{CapacityReport, TrustState};
 use pmev_contract::pm_v1::{FailureClass, Outcome, Receipt, Request};
 use pmev_server::app::lane_signer;
 use pmev_server::config::ServerConfig;
+use pmev_server::internal_api::{router as internal_router, LaneState, StoreGates};
+use pmev_server::metrics::Metrics;
 use pmev_server::now_ms;
 use pmev_store::{
-    ClaimedJob, Store, Verdict, WorkerReport, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL,
+    ClaimFilter, ClaimedJob, JobSchedule, NewJob, Store, StoreOptions, Verdict, WorkerReport,
+    PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL,
 };
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 fn request_head(path: &str, token: Option<&str>, length: usize) -> String {
     let auth = token.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
@@ -763,6 +768,241 @@ async fn read_stats(host: &Host) -> Value {
 }
 
 #[tokio::test]
+async fn reported_capacity_tracks_center_leases_through_stats_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_config = config(&vars(dir.path()));
+    let lane_config = server_config
+        .lanes
+        .iter()
+        .find(|lane| lane.id == "L1")
+        .unwrap();
+    let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+    register(&store, "capacity-worker");
+    store
+        .update_trust("capacity-worker", |trust| trust.state = TrustState::Active)
+        .unwrap();
+    let gates = StoreGates::default();
+    let metrics = Arc::new(Metrics::default());
+    let report = CapacityReport {
+        configured_slots: 4,
+        effective_slots: 4,
+        active_slots: 0,
+        available_slots: 4,
+        capabilities: ["lean4:l1".to_owned(), "lean4:l1-draft".to_owned()].into(),
+        toolchains: ["leanprover/lean4:v4.36.0".to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    report.validate().unwrap();
+    let capacity_reports = metrics.capacity_reports();
+    capacity_reports.report(
+        "capacity-worker",
+        report,
+        vec!["L1".into(), "L1_MATHLIB".into()],
+        true,
+        now_ms(),
+    );
+    let lane = LaneState::new(
+        lane_config,
+        store.clone(),
+        gates,
+        server_config.limits.body_timeout,
+        metrics.clone(),
+        Arc::new(Notify::new()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, internal_router(lane)).await.unwrap();
+    });
+    let host = Host::new(address, SUBMIT);
+    let assert_capacity = |stats: &Value, busy: u64, shared: u64, trusted: u64, draft: u64| {
+        assert_eq!(stats["busy_slots"], busy);
+        assert_eq!(stats["total_slots"], 4);
+        assert_eq!(stats["max_concurrency"], 4);
+        assert_eq!(stats["available_slots"], shared);
+        assert_eq!(stats["available_trusted_slots"], trusted);
+        assert_eq!(stats["available_draft_slots"], draft);
+        assert_eq!(stats["capacity_partial"], false);
+        assert_eq!(stats["jobs_reported"], false);
+        let worker = &stats["workers"][0];
+        assert_eq!(worker["active_jobs"], busy);
+        assert_eq!(worker["max_concurrency"], 4);
+        assert_eq!(worker["available_slots"], shared);
+        assert_eq!(worker["available_trusted_slots"], trusted);
+        assert_eq!(worker["available_draft_slots"], draft);
+        assert_eq!(worker["effective_kinds"], json!(["L1", "L1_MATHLIB"]));
+        assert_eq!(worker["mathlib"], false);
+        assert_eq!(worker["jobs_reported"], false);
+    };
+    assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
+    metrics.formal_limit(
+        pmev_server::metrics::FormalLimit::Certificates,
+        "member-capacity-worker",
+        true,
+    );
+    assert_capacity(&read_stats(&host).await, 0, 4, 0, 4);
+
+    for index in 0..4 {
+        let id = format!("capacity-{index}");
+        let payload = serde_json::from_value(payload(&id)).unwrap();
+        store
+            .enqueue(
+                NewJob {
+                    lane_id: "L1".into(),
+                    payload,
+                    request_envelope: None,
+                    schedule: JobSchedule::default(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let mut leases = Vec::new();
+    for expected_busy in 1..=4 {
+        let job = store
+            .claim(
+                ClaimFilter {
+                    lane_id: "L1".into(),
+                    worker_id: "capacity-worker".into(),
+                    capabilities: vec!["lean4:l1".into()],
+                    ip_prefix_16: "203.0".into(),
+                    environment_ids: vec!["env-v1".into()],
+                    start_ttl_ms: 30_000,
+                    trusted: true,
+                    memory_cap_mb: 8_192,
+                    request_id: None,
+                },
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        leases.push(job);
+        let stats = read_stats(&host).await;
+        if expected_busy == 1 {
+            assert_capacity(&stats, 1, 3, 0, 3);
+            let worker = &stats["workers"][0];
+            let sample = json!({
+                "busy_slots": stats["busy_slots"],
+                "total_slots": stats["total_slots"],
+                "max_concurrency": stats["max_concurrency"],
+                "available_slots": stats["available_slots"],
+                "available_trusted_slots": stats["available_trusted_slots"],
+                "available_draft_slots": stats["available_draft_slots"],
+                "capacity_partial": stats["capacity_partial"],
+                "jobs_reported": stats["jobs_reported"],
+                "worker": {
+                    "worker_id": worker["worker_id"],
+                    "member_id": worker["member_id"],
+                    "status": worker["status"],
+                    "ready": worker["ready"],
+                    "trusted": worker["trusted"],
+                    "participant_shared_drafts": worker["participant_shared_drafts"],
+                    "configured_slots": worker["configured_slots"],
+                    "max_concurrency": worker["max_concurrency"],
+                    "available_slots": worker["available_slots"],
+                    "available_trusted_slots": worker["available_trusted_slots"],
+                    "available_draft_slots": worker["available_draft_slots"],
+                    "effective_kinds": worker["effective_kinds"],
+                    "capacity_reason": worker["capacity_reason"],
+                    "mathlib": worker["mathlib"],
+                    "jobs_reported": worker["jobs_reported"]
+                }
+            });
+            let expected: Value =
+                serde_json::from_str(include_str!("fixtures/worker-capacity-v1.json")).unwrap();
+            assert_eq!(sample, expected);
+            metrics.formal_limit(
+                pmev_server::metrics::FormalLimit::Certificates,
+                "member-capacity-worker",
+                false,
+            );
+        } else {
+            let free = 4 - expected_busy;
+            assert_capacity(&stats, expected_busy, free, free, free);
+        }
+    }
+    for job in leases {
+        store
+            .decline(&job.lease.lease_ref(), "capacity-worker", None, now_ms())
+            .unwrap();
+    }
+    assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
+
+    // The pool summary counts the complete owner set, even after both the
+    // SQL detail sample and the response byte limit trim worker rows.
+    let now = now_ms();
+    let db = rusqlite::Connection::open(dir.path().join("store/pmev.sqlite3")).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO workers (worker_id, member_id, memory_tier, total_ram_mb,
+                     sandbox_cap_ram_mb, zram_cap_mb, cpu_logical_cores, nat_type, uplink_kbps,
+                     isp_region_tag, trust_state, last_seen_at_ms)
+                 VALUES (?1, ?1, 1, 16384, 8192, 0, 1, 'cone', 20000, 'test', 'active', ?2)",
+            )
+            .unwrap();
+        for index in 0..2_001 {
+            insert
+                .execute(rusqlite::params![
+                    format!("capacity-pool-{index}"),
+                    now as i64
+                ])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    let small_report = CapacityReport {
+        configured_slots: 1,
+        effective_slots: 1,
+        active_slots: 0,
+        available_slots: 1,
+        capabilities: ["lean4:l1".to_owned()].into(),
+        toolchains: ["leanprover/lean4:v4.36.0".to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    for index in 0..2_001 {
+        capacity_reports.report(
+            &format!("capacity-pool-{index}"),
+            small_report.clone(),
+            vec!["L1".into()],
+            true,
+            now,
+        );
+    }
+    let stats = read_stats(&host).await;
+    assert_eq!(stats["total_workers"], 2_002);
+    assert_eq!(stats["max_concurrency"], 2_005);
+    assert_eq!(stats["total_slots"], 2_005);
+    assert_eq!(stats["available_slots"], 2_005);
+    assert_eq!(stats["trusted_workers"], 2_002);
+    assert_eq!(stats["capacity_partial"], false);
+    assert_eq!(stats["workers_truncated"], true);
+    assert!(stats["workers"].as_array().unwrap().len() < 2_002);
+    task.abort();
+}
+
+#[test]
+fn negotiated_capacity_expires_to_unknown() {
+    let reports = Metrics::default().capacity_reports();
+    let report = CapacityReport {
+        configured_slots: 1,
+        effective_slots: 1,
+        active_slots: 0,
+        available_slots: 1,
+        capabilities: ["lean4:l1".to_owned()].into(),
+        toolchains: ["leanprover/lean4:v4.36.0".to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    reports.report("worker", report, vec!["L1".into()], true, 1_000);
+    assert!(reports.get("worker", 30_999).is_some());
+    assert!(reports.get("worker", 31_000).is_none());
+}
+
+#[tokio::test]
 async fn stats_keep_full_totals_beyond_both_detail_limits() {
     let dir = tempfile::tempdir().unwrap();
     let running = Running::start(config(&vars(dir.path()))).await;
@@ -829,14 +1069,12 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         }
         let stats = read_stats(&l1).await;
         assert_eq!(stats["total_workers"], size);
-        for key in [
-            "online_workers",
-            "trusted_workers",
-            "draft_workers",
-            "total_slots",
-        ] {
-            assert_eq!(stats[key], online, "{size} workers, {key}");
-        }
+        assert_eq!(stats["online_workers"], online, "{size} workers");
+        assert_eq!(stats["trusted_workers"], 0);
+        assert_eq!(stats["draft_workers"], 0);
+        assert_eq!(stats["total_slots"], 1);
+        assert_eq!(stats["capacity_partial"], true);
+        assert_eq!(stats["jobs_reported"], false);
         assert_eq!(stats["quarantined_workers"], quarantined);
         assert_eq!(stats["busy_slots"], 1);
         assert_eq!(stats["leased_jobs"], 1);
@@ -871,7 +1109,7 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         };
         assert_eq!(sum("total_workers"), 10_000);
         assert_eq!(sum("online_workers"), 4_000);
-        assert_eq!(sum("total_slots"), 4_001);
+        assert_eq!(sum("total_slots"), 2);
         assert_eq!(sum("busy_slots"), 2);
         assert_eq!(sum("leased_jobs"), 2);
     }
@@ -888,8 +1126,12 @@ fn assert_shared_worker(l1: &Value, ax: &Value, busy: u64, queued: u64, leased: 
         assert!(workers.next().is_none());
         assert_eq!(worker["worker_id"], "shared");
         assert_eq!(worker["active_jobs"], busy);
-        assert_eq!(worker["max_concurrency"], busy.max(1));
-        assert_eq!(worker["available_slots"], busy.max(1) - busy);
+        assert!(worker.get("max_concurrency").is_none());
+        assert!(worker.get("available_slots").is_none());
+        assert!(worker.get("available_trusted_slots").is_none());
+        assert!(worker.get("available_draft_slots").is_none());
+        assert_eq!(worker["effective_kinds"], json!([]));
+        assert_eq!(worker["jobs_reported"], false);
         assert_eq!(worker["participant_shared_drafts"], true);
         let sum = |key: &str| {
             sources
@@ -899,7 +1141,7 @@ fn assert_shared_worker(l1: &Value, ax: &Value, busy: u64, queued: u64, leased: 
         };
         assert_eq!(sum("online_workers"), 1);
         assert_eq!(sum("total_workers"), 1);
-        assert_eq!(sum("total_slots"), busy.max(1));
+        assert_eq!(sum("total_slots"), busy);
         assert_eq!(sum("busy_slots"), busy);
         assert_eq!(sum("queued_jobs"), queued);
         assert_eq!(sum("leased_jobs"), leased);
@@ -980,6 +1222,7 @@ async fn stats_single_specialized_lane_owns_idle_workers() {
     assert_eq!(stats["total_workers"], 1);
     assert_eq!(stats["workers"][0]["worker_id"], "solo");
     assert_eq!(stats["workers"][0]["active_jobs"], 0);
+    assert_eq!(stats["total_slots"], 0);
     running.stop().await;
 }
 

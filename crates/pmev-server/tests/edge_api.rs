@@ -27,6 +27,7 @@ use pmev_server::edge_api::{
     UploadTimeouts, Vault,
 };
 use pmev_server::http_util::{serve, stopped};
+use pmev_server::internal_api::CapacityReports;
 use pmev_server::metrics::Metrics;
 use pmev_server::now_ms;
 use pmev_server::scheduling::fault_rate_exceeded;
@@ -95,6 +96,7 @@ struct Rig {
     packs: Option<Arc<PackIndex>>,
     wake: Arc<Notify>,
     members: Arc<Members>,
+    capacity_reports: CapacityReports,
     address: SocketAddr,
     http: reqwest::Client,
     stop: watch::Sender<bool>,
@@ -183,6 +185,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     let wake = Arc::new(Notify::new());
     let limits = edge.connection_limits();
     let metrics = Arc::new(Metrics::default());
+    let capacity_reports = metrics.capacity_reports();
     let service = edge_api::build(EdgeSetup {
         config: edge,
         state_dir: dir.path(),
@@ -212,6 +215,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         packs: service.packs,
         wake,
         members,
+        capacity_reports,
         address,
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         stop,
@@ -361,6 +365,34 @@ impl Node<'_> {
     async fn heartbeat(&self, profile: bool) -> Answer {
         self.json(PATH_HEARTBEAT, &heartbeat(&self.worker_id, profile))
             .await
+    }
+
+    async fn heartbeat_report(
+        &self,
+        profile: bool,
+        report: Option<&CapacityReport>,
+    ) -> (Answer, Option<String>) {
+        let mut request = self
+            .post(PATH_HEARTBEAT)
+            .header("content-type", "application/json");
+        if let Some(report) = report {
+            request = request.header(
+                HEADER_CAPACITY_REPORT,
+                serde_json::to_string(report).unwrap(),
+            );
+        }
+        let response = request
+            .body(heartbeat(&self.worker_id, profile).encode().unwrap())
+            .send()
+            .await
+            .unwrap();
+        let accepted = response
+            .headers()
+            .get(HEADER_ACCEPT_CAPACITY_REPORT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let status = response.status().as_u16();
+        ((status, response.bytes().await.unwrap().to_vec()), accepted)
     }
 
     async fn claim_for(&self, wait_secs: u8, capability: &str) -> Answer {
@@ -560,6 +592,50 @@ fn uploaded(plain: &[u8], sent: &[u8], encoding: BlobEncoding) -> EdgeResult {
 }
 
 // ------------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn negotiated_capacity_limits_claims_and_legacy_heartbeat_clears_it() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    assert!(rig
+        .capacity_reports
+        .get(&node.worker_id, now_ms())
+        .is_none());
+
+    let report = CapacityReport {
+        configured_slots: 2,
+        effective_slots: 1,
+        active_slots: 0,
+        available_slots: 1,
+        capabilities: ["lean4:l1".to_owned()].into(),
+        toolchains: [TOOLCHAIN.to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    let (answer, accepted) = node.heartbeat_report(false, Some(&report)).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    assert_eq!(accepted.as_deref(), Some(ACCEPT_CAPACITY_REPORT_VALUE));
+    let stored = rig.capacity_reports.get(&node.worker_id, now_ms()).unwrap();
+    assert_eq!(stored.report, report);
+    assert_eq!(stored.effective_kinds, ["L1"]);
+
+    rig.enqueue("capacity-one");
+    rig.enqueue("capacity-two");
+    assert!(node.claim().await.execution_spec.memory_cap_mb > 0);
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+
+    // A heartbeat without the extension is a downgrade signal. The center
+    // clears the negotiated ceiling and uses its normal profile CPU limit.
+    let (answer, accepted) = node.heartbeat_report(false, None).await;
+    assert_eq!(answer.0, 200, "{:?}", code(&answer));
+    assert_eq!(accepted.as_deref(), Some(ACCEPT_CAPACITY_REPORT_VALUE));
+    assert!(rig
+        .capacity_reports
+        .get(&node.worker_id, now_ms())
+        .is_none());
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 200);
+    rig.shutdown().await;
+}
 
 #[tokio::test]
 async fn a_reported_pass_waits_for_the_central_review() {
@@ -2021,6 +2097,19 @@ async fn pending_unverified_certificates_cap_pauses_untrusted_formal_claims_only
     let central = |c: &mut EdgeConfig| c.central_members = ["member-2".to_owned()].into();
     let rig = rig_with(EdgeHooks::default(), central).await;
     let (untrusted, trusted_center) = (rig.node(1).await, rig.node(2).await);
+    let capacity = CapacityReport {
+        configured_slots: 2,
+        effective_slots: 2,
+        active_slots: 0,
+        available_slots: 2,
+        capabilities: ["lean4:l1".to_owned(), DRAFT_CAPABILITY.to_owned()].into(),
+        toolchains: [TOOLCHAIN.to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    let (heartbeat, accepted) = untrusted.heartbeat_report(false, Some(&capacity)).await;
+    assert_eq!(heartbeat.0, 200);
+    assert_eq!(accepted.as_deref(), Some(ACCEPT_CAPACITY_REPORT_VALUE));
     let plain = kproof(100);
 
     // 1. Untrusted member-1 uploads 4 unverified certificates (without center review).
@@ -2039,11 +2128,16 @@ async fn pending_unverified_certificates_cap_pauses_untrusted_formal_claims_only
 
     // 5th formal claim from untrusted member-1 MUST be paused (MAX_PENDING_CERTS_PER_MEMBER = 4).
     assert_eq!(untrusted.claim_for(1, "lean4:l1").await.0, 204);
+    assert!(rig.metrics.formal_limited("member-1"));
 
     // Drafts remain available for member-1.
     let draft = lean_payload("u-draft", DRAFT_CAPABILITY, GOOD);
     rig.enqueue_as(draft, JobSchedule::default());
     assert_eq!(untrusted.claim_for(5, DRAFT_CAPABILITY).await.0, 200);
+    assert!(rig.metrics.formal_limited("member-1"));
+    let (heartbeat, _) = untrusted.heartbeat_report(false, Some(&capacity)).await;
+    assert_eq!(heartbeat.0, 200);
+    assert!(rig.metrics.formal_limited("member-1"));
 
     // 2. Trusted central member-2 is NEVER capped even past 4 pending unverified certs.
     for n in 0..5 {

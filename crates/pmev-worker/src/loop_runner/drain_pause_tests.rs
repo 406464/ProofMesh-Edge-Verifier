@@ -90,7 +90,7 @@ fn exercise(block: Block, drain: bool, slots: u16) {
         Settings { slots, ..quick() },
         &shutdown,
     );
-    let available = runner.free_slots();
+    let available = runner.capacity_report().available_slots;
     assert!(available > 0);
     let started = usize::from(block == Block::Execute);
     thread::scope(|scope| {
@@ -107,7 +107,7 @@ fn exercise(block: Block, drain: bool, slots: u16) {
         } else {
             runner.pause_claims(true);
         }
-        assert_eq!(runner.free_slots(), 0);
+        assert_eq!(runner.capacity_report().available_slots, 0);
         if block == Block::Claim {
             center.with(|inner| {
                 assert_eq!(inner.claims.len(), 1);
@@ -153,7 +153,7 @@ fn exercise(block: Block, drain: bool, slots: u16) {
             runner.pause_claims(false);
         }
         wait_until("all slots available again", WAIT, || {
-            runner.free_slots() == available
+            runner.capacity_report().available_slots == available
         });
         center.with(|inner| inner.jobs.push_back(job(2)));
         center.wait("resumed submission", |inner| {
@@ -221,7 +221,7 @@ fn last_start_check_observes_pause_drain_quarantine_and_shutdown() {
             Err(DeclineReason::ShuttingDown)
         );
         assert!(!control.started.load(Ordering::SeqCst));
-        assert_eq!(runner.free_slots(), 0);
+        assert_eq!(runner.capacity_report().available_slots, 0);
     };
     runner.pause_claims(true);
     check();

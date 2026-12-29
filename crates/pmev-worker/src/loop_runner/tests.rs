@@ -595,6 +595,44 @@ pub(crate) fn quick() -> Settings {
     }
 }
 
+#[test]
+fn capacity_report_tracks_cpu_pause_and_drain_gates() {
+    let center = Center::new();
+    let engine = FakeEngine::new(|_, _| passed());
+    let host = FakeHost::default();
+    let shutdown = AtomicBool::new(false);
+    let mut node = profile();
+    node.cpu_logical_cores = 2;
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        node,
+        Settings {
+            slots: 4,
+            ..quick()
+        },
+        &shutdown,
+    );
+
+    let ready = runner.capacity_report();
+    assert_eq!(ready.configured_slots, 4);
+    assert_eq!(ready.effective_slots, 2);
+    assert!(ready.available_slots > 0 && ready.available_slots <= 2);
+    assert_eq!(ready.capacity_reason, "ok");
+
+    runner.pause_claims(true);
+    let paused = runner.capacity_report();
+    assert_eq!(paused.available_slots, 0);
+    assert_eq!(paused.capacity_reason, "paused");
+
+    runner.pause_claims(false);
+    lock(&runner.admission).draining = true;
+    let draining = runner.capacity_report();
+    assert_eq!(draining.available_slots, 0);
+    assert_eq!(draining.capacity_reason, "draining");
+}
+
 /// 运行 `body`，结束（或 panic）时要求退出，并等运行器收尾。
 pub(crate) fn drive<E: JobEngine>(
     center: &Center,

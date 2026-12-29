@@ -158,6 +158,12 @@ fn thread_budget_limits_explicit_and_auto_slots_even_under_nested_fractional_quo
         );
         assert_eq!((lean_threads, runner.effective_slots()), (threads, slots));
         assert!(lean_threads * slots <= cores);
+        let report = runner.capacity_report();
+        assert_eq!(
+            (report.configured_slots, report.effective_slots),
+            (8, slots)
+        );
+        assert_eq!(report.available_slots, slots);
         assert_eq!(
             runner.capacity(Running::default()),
             (
@@ -221,7 +227,9 @@ fn memory_drop_blocks_admission_and_parallel_declines_return_every_reservation()
     assert_eq!(lock(&runner.running).jobs, 0);
     host.total_mb.store(32_768, Ordering::SeqCst);
     let full = runner.claim_offer(true).cap_mb;
-    let heavy = runner.reserve_for_claim(full, true).unwrap();
+    let heavy = runner
+        .reserve_for_claim(full, Some(MemoryClass::Whole))
+        .unwrap();
     host.free_mb.store(32_768, Ordering::SeqCst);
     assert_eq!(runner.claim_offer(false).cap_mb, 0);
     assert!(runner.reserve(cap).is_none());
