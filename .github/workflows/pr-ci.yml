@@ -38,13 +38,16 @@ jobs:
       - name: Allow user namespaces for sandbox tests on Ubuntu
         shell: bash
         run: |
-          # The delegated suite runs the test binary and a nested unshare.
+          # The sandbox suite also runs a nested unshare. The SIGTERM test launches the worker itself.
           # Keep the runner-wide AppArmor user namespace restriction enabled.
           if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0) == 1 ]]; then
             sudo apparmor_parser -r <<EOF
           abi <abi/4.0>,
           include <tunables/global>
           profile pmev-ci-sandbox "$GITHUB_WORKSPACE/target/debug/{deps,build/pmev-sandbox/*/out}/linux_sandbox-*" flags=(unconfined) {
+            userns,
+          }
+          profile pmev-ci-worker "$GITHUB_WORKSPACE/target/debug/pmev-worker" flags=(unconfined) {
             userns,
           }
           profile pmev-ci-unshare /usr/bin/unshare flags=(unconfined) {
