@@ -1,0 +1,31 @@
+[Unit]
+Description=ProofMesh staging L1 mirror (old verifier remains primary)
+After=network.target pmev-staging-server.service
+
+[Service]
+User=pmev-staging-shadow
+StateDirectory=pmev-staging-shadow
+StateDirectoryMode=0700
+EnvironmentFile=/etc/pmev-staging/shadow.env
+Environment=PM_SHADOW_STATE=/var/lib/pmev-staging-shadow
+Environment=PM_SHADOW_LANES=L1
+Environment=PM_SHADOW_L1_BIND=127.0.0.1:18781
+Environment=PM_SHADOW_L1_PRIMARY_URL=http://127.0.0.1:8791
+Environment=PM_SHADOW_L1_CANDIDATE_URL=http://127.0.0.1:19791
+ExecStart=/opt/pmev-staging/current/bin/pmev-shadow serve
+Restart=always
+RestartSec=1
+TimeoutStopSec=60
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=1G
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
