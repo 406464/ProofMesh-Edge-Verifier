@@ -332,7 +332,7 @@ pub struct Config {
     /// 同时执行的任务数。
     #[serde(default = "default_slots")]
     pub slots: u16,
-    /// 每个任务的 Lean 线程数，缺省为逻辑核数的一半。
+    /// 每个任务的 Lean 线程数，缺省将可用 CPU 线程的一半分给各槽，每槽 1 至 8 线程。
     #[serde(default)]
     pub lean_threads: Option<u16>,
     /// 全部任务合计的内存上限，不能突破当前空闲量与主机硬上限。

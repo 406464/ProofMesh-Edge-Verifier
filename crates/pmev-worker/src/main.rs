@@ -208,6 +208,8 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     let store = open_store(dirs, config)?;
     let p2p = start_p2p(&config.p2p, store.clone());
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
+    let profile = profile(config)?;
+    let threads = lean_threads(config, profile.cpu_logical_cores);
     let mut engine = LeanEngine::new(
         EngineConfig {
             toolchains,
@@ -228,7 +230,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
                 }
             },
             trust_root_base_url: config.trust_root_base_url.clone(),
-            threads: lean_threads(config),
+            threads,
             home: dirs.config.ancestors().nth(2).map(Path::to_owned),
         },
         sandbox,
@@ -279,26 +281,19 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     };
     let settings = Settings {
         slots: config.slots,
+        lean_threads: threads,
         max_memory_mb: config.max_memory_mb,
-        configured_slots: config.slots,
         status_file: Some(dirs.state.join("status.json")),
         ..Settings::default()
     };
     let gate = ActivityGate::new(&dirs.state).map_err(|error| error.to_string())?;
-    let runner = Runner::new(
-        client,
-        &engine,
-        &probe,
-        profile(config)?,
-        settings,
-        &SHUTDOWN,
-    )
-    .with_gate(gate)
-    .with_on_online(|| {
-        if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
-            log!("cannot confirm the new version: {error}");
-        }
-    });
+    let runner = Runner::new(client, &engine, &probe, profile, settings, &SHUTDOWN)
+        .with_gate(gate)
+        .with_on_online(|| {
+            if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
+                log!("cannot confirm the new version: {error}");
+            }
+        });
     std::thread::scope(|scope| {
         let installed = updater.as_ref().map(|updater| {
             let every = Duration::from_secs(u64::from(config.update_interval_hours) * 3600);
@@ -485,7 +480,41 @@ impl SandboxRunner for NoSandbox {
 }
 
 fn logical_cores() -> u16 {
-    std::thread::available_parallelism().map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX))
+    let visible = std::thread::available_parallelism()
+        .map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX));
+    #[cfg(target_os = "linux")]
+    if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup") {
+        return quota_threads(visible, Path::new("/sys/fs/cgroup"), &groups);
+    }
+    visible
+}
+
+/// Round fractional quotas down, with one runnable thread for a sub-CPU quota.
+#[cfg(any(target_os = "linux", test))]
+fn quota_threads(visible: u16, mount: &Path, groups: &str) -> u16 {
+    let Some(group) = groups.lines().find_map(|line| line.strip_prefix("0::/")) else {
+        return visible;
+    };
+    let mut limit = visible;
+    let mut dir = mount.to_owned();
+    for component in Path::new(group).components() {
+        let std::path::Component::Normal(name) = component else {
+            return 1;
+        };
+        dir.push(name);
+    }
+    for path in dir.ancestors().take_while(|path| path.starts_with(mount)) {
+        let Ok(raw) = std::fs::read_to_string(path.join("cpu.max")) else {
+            continue;
+        };
+        let mut fields = raw.split_whitespace();
+        let mut number = || fields.next()?.parse::<u64>().ok();
+        if let (Some(quota), Some(period)) = (number(), number()) {
+            let cores = quota.checked_div(period).unwrap_or(1).max(1);
+            limit = limit.min(u16::try_from(cores).unwrap_or(u16::MAX));
+        }
+    }
+    limit
 }
 
 const MAX_AUTO_LEAN_THREADS: u16 = 8;
@@ -497,8 +526,12 @@ fn lean_threads_for(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
     configured.unwrap_or(share).clamp(1, cores)
 }
 
-fn lean_threads(config: &Config) -> u16 {
-    let threads = lean_threads_for(config.lean_threads, logical_cores(), config.slots);
+fn lean_threads(config: &Config, cores: u16) -> u16 {
+    let threads = lean_threads_for(config.lean_threads, cores, config.slots);
+    let slots = config.slots.min(cores / threads);
+    if slots < config.slots || config.lean_threads.is_some_and(|n| n > threads) {
+        log!("thread_bound: {} slots requested, {:?} lean_threads, {cores} CPU threads available, using {slots} slots × {threads} threads", config.slots, config.lean_threads);
+    }
     if config.lean_threads.is_some() && threads > MAX_AUTO_LEAN_THREADS {
         log!(
             "warning: explicit lean_threads={threads} exceeds recommended cap ({MAX_AUTO_LEAN_THREADS}); high Lean thread counts can hit sandbox/container pids limits"
@@ -674,7 +707,7 @@ fn benchmark(dirs: &Dirs, config: &Config) -> Outcome {
         let report = toolchains[name].benchmark(
             &*sandbox,
             &dirs.cache.join("probe"),
-            lean_threads(config),
+            lean_threads(config, logical_cores()),
         )?;
         println!(
             "{name}：{:.1} 秒，峰值内存 {} MiB",

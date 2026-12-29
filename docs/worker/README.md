@@ -2,6 +2,29 @@
 
 边缘节点的源码在 `crates/pmev-worker`。`loop_runner.rs` 负责领单、续租和提交，`lean_engine.rs` 负责取包、拼工作区和运行 Lean，`verdict.rs` 把 Lean 的输出归类为结果。自升级见 `deploy/release/README.md`。
 
+## 从旧 Verifier 迁移槽位和线程
+
+在 worker 的 JSON 配置文件里设置以下字段，再重启进程。worker 不读取旧环境变量。
+
+| 旧 Verifier | PMEV | 默认行为 |
+|---|---|---|
+| `PM_VERIFY_MAX_CONCURRENCY` | `slots` | 旧版上限默认 4，按资源缩减。PMEV 默认 1，允许 1 至 64。 |
+| `PM_VERIFY_LEAN_THREADS` | `lean_threads` | 旧版按单槽 CPU 配额向上取整，自动最多 8 线程。PMEV 省略此字段时，把可用 CPU 线程的一半平分给配置的槽位，向下取整，每槽 1 至 8 线程。 |
+
+例如在 24 线程的机器上，配置 `"slots": 4` 并省略 `lean_threads`，每份任务自动使用 3 线程。若配置 `"slots": 8, "lean_threads": 24`，worker 保留每份 24 线程，只启动 1 个执行槽，并记录 `thread_bound`。显式线程数须为正，最多取可用线程数。实际槽位上限为配置槽数与「可用线程数除以每份线程数，向下取整」的较小者。
+
+启动时按进程可见并行度计算，在 Linux 上还取当前 cgroup v2 及可见祖先中最紧的 `cpu.max`。例如 3.5 核按 3 线程计算，不足 1 核保留一个线程，由内核限时。调整 CPU 配额后重启 worker 使新上限生效。
+
+旧版依据见 [并发预算](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/ba280a24e3254409b953487768234a5f1331dfa8/rust/crates/pm-executor/src/resources.rs#L7-L53)和[线程选择](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/ba280a24e3254409b953487768234a5f1331dfa8/rust/crates/pm-executor/src/settings.rs#L41-L66)。
+
+### 内存与容量
+
+- 全部槽共享 `min(可用内存 × 60%, 总内存 × 50%, max_memory_mb)`，未设用户上限时沿用节点默认值。报价前先把可用量打八五折，领到租约时重新读取内存，按实际 cap 累计预留。可用量下降时停止超额接单，已有租约归还时释放额度。
+- 有效槽数至少 2 且预算至少 6,144 MiB 时，各档均可分槽。每份普通 L1 或草稿叶子至少留 3,072 MiB。空闲充足的 32、64、128 GiB 节点开 4 槽，首单分别报价 4、8、16 GiB。单槽和 8 GiB 节点沿用整额报价，Linux 有效内存不超过 8 GiB 时默认上限为 2,816 MiB。
+- 整包 `import Mathlib`、重档、升档或估计超过 3,072 MiB 的任务等整额报价。空闲时分槽空答，或连续接满 16 份分槽任务并排空后，给整额任务一次机会。节点始终只挂一个领单请求。
+- `pmev-worker status` 中 `slots` 为配置值，`effective_slots` 为 CPU 允许的槽位上限，`lean_threads` 为实际每份线程数，`reserved_memory_mb` 是预留量。心跳和本地状态的 `sandbox_slots_free` 还考虑剩余内存。`resource_constraint` 为 `memory_bound`、`thread_bound`、`single_slot_whole_budget` 或 `null`，当前仅写本地状态，留给容量接口使用。
+- 先升级中心，再升级 worker。旧中心会忽略新的领单过滤头，无法按轻重任务区分报价。升级前已排队的任务保留入队时的内存估计。
+
 ## 常规测试
 
 ```
@@ -9,7 +32,7 @@ cargo clippy -p pmev-worker --all-targets -- -D warnings
 cargo test -p pmev-worker
 ```
 
-不需要 Lean，也不联网：中心由测试内的假服务扮演。
+不需要 Lean 或外部网络。多槽回归测试通过回环端口运行真实中心和 worker 领单循环，模拟 Host 身份、内存和 Lean 执行。其他运行器测试使用假中心。
 
 ## 真机测试
 

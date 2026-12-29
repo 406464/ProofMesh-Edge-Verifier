@@ -443,7 +443,7 @@ impl EdgeClient {
             bytes: &body,
             abort: &never_abort,
         };
-        let reply = self.post_reader_with_capacity(
+        let reply = self.post_reader(
             &self.control_agent,
             PATH_HEARTBEAT,
             "application/json",
@@ -452,23 +452,36 @@ impl EdgeClient {
             CALL_TIMEOUT,
             CALL_TIMEOUT,
             HeartbeatResponse::MAX_BYTES,
-            report.as_deref(),
+            report
+                .as_deref()
+                .map(|value| (HEADER_CAPACITY_REPORT, value)),
         )?;
         decode(&reply)
     }
 
-    /// 长轮询。没有任务时返回 `None`。
-    pub fn claim(&self, request: &ClaimRequest) -> Result<Option<Assigned>, CallError> {
+    /// 可由运行器在停机时中止请求体发送。已在服务端等待的响应仍由调用者用
+    /// 短时窗口等待，以便在响应携带租约时先退租再退出。
+    pub(crate) fn claim(
+        &self,
+        request: &ClaimRequest,
+        memory_class: Option<MemoryClass>,
+        abort: &AtomicBool,
+    ) -> Result<Option<Assigned>, CallError> {
         let wait = Duration::from_secs(request.wait_secs.into()) + CLAIM_GRACE;
         let body = encode(request)?;
-        let reply = self.post(
+        let reply = self.post_reader(
+            &self.control_agent,
             PATH_CLAIM,
             "application/json",
-            &body,
+            body.len(),
+            &mut Abortable {
+                bytes: &body,
+                abort,
+            },
             wait,
             CLAIM_BODY_TIMEOUT,
             ClaimAssignment::MAX_BYTES,
-            &AtomicBool::new(false),
+            memory_class.map(|class| (HEADER_MEMORY_CLASS, class.header())),
         )?;
         if reply.status == 204 {
             return Ok(None);
@@ -523,18 +536,31 @@ impl EdgeClient {
     }
 
     pub fn decline(&self, lease: &LeaseRef, reason: DeclineReason) -> Result<(), CallError> {
+        self.decline_with_timeout(lease, reason, RENEW_TIMEOUT)
+    }
+
+    /// 暂停、排空或退出时只尝试一次。message 的总超时是收发两段之和。
+    pub fn decline_promptly(
+        &self,
+        lease: &LeaseRef,
+        reason: DeclineReason,
+    ) -> Result<(), CallError> {
+        self.decline_with_timeout(lease, reason, Duration::from_millis(500))
+    }
+
+    fn decline_with_timeout(
+        &self,
+        lease: &LeaseRef,
+        reason: DeclineReason,
+        timeout: Duration,
+    ) -> Result<(), CallError> {
         let request = DeclineRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
             worker_id: self.worker_id.clone(),
             lease: lease.clone(),
             reason,
         };
-        self.message(
-            PATH_DECLINE,
-            &request,
-            RENEW_TIMEOUT,
-            MAX_ERROR_BODY as usize,
-        )?;
+        self.message(PATH_DECLINE, &request, timeout, MAX_ERROR_BODY as usize)?;
         Ok(())
     }
 
@@ -605,6 +631,7 @@ impl EdgeClient {
                 Duration::from_secs(60) + sending,
                 CALL_TIMEOUT,
                 max_reply,
+                None,
             )
         })
     }
@@ -690,6 +717,7 @@ impl EdgeClient {
             respond,
             receive,
             max_reply,
+            None,
         )
     }
 
@@ -704,32 +732,7 @@ impl EdgeClient {
         respond: Duration,
         receive: Duration,
         max_reply: usize,
-    ) -> Result<Reply, CallError> {
-        self.post_reader_with_capacity(
-            agent,
-            path,
-            content_type,
-            content_len,
-            source,
-            respond,
-            receive,
-            max_reply,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn post_reader_with_capacity(
-        &self,
-        agent: &ureq::Agent,
-        path: &str,
-        content_type: &str,
-        content_len: usize,
-        source: &mut dyn Read,
-        respond: Duration,
-        receive: Duration,
-        max_reply: usize,
-        capacity_report: Option<&str>,
+        extra_header: Option<(&'static str, &str)>,
     ) -> Result<Reply, CallError> {
         let request = agent
             .post(format!("{}{path}", self.base))
@@ -743,8 +746,8 @@ impl EdgeClient {
         } else {
             request
         };
-        let request = if let Some(report) = capacity_report {
-            request.header(HEADER_CAPACITY_REPORT, report)
+        let request = if let Some((name, value)) = extra_header {
+            request.header(name, value)
         } else {
             request
         };
