@@ -38,7 +38,9 @@ use crate::http_util::{read_body, stopped, ApiError, BlockingGate};
 use crate::internal_api::StatusWaiters;
 use crate::metrics::{FormalLimit, Metrics};
 use crate::now_ms;
-use crate::scheduling::{fault_rate_exceeded, Advice, Scheduler, FAULT_WINDOW_MS};
+use crate::scheduling::{
+    fault_rate_exceeded, Advice, ResourceReportEffect, Scheduler, FAULT_WINDOW_MS,
+};
 use assign::{build_assignment_with_dependencies, memory_cap_mb, Refusal, MIN_MEMORY_CAP_MB};
 use auth::{AccessToken, AuthError, HostAuth, Identity};
 use axum::body::Body;
@@ -94,6 +96,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::{timeout, Instant};
 use upload::{PartSpec, StoredPart, Upload, UploadError};
+use vault::VaultHold;
 
 /// Time from a claim to `start` or the first renewal.
 const CLAIM_TTL_MS: u64 = 120_000;
@@ -1947,11 +1950,19 @@ async fn claim(
         edge.p2p.remove(&caller.identity.worker_id);
         return Err(EdgeError::QUARANTINED);
     }
+    if central && invalid >= MAX_INVALID_CERTIFICATES {
+        tracing::error!(
+            member_id = %caller.identity.member_id,
+            invalid,
+            "central member exceeded invalid certificate threshold; keeping formal claims enabled"
+        );
+    }
     let limits = [
-        // The center spends minutes on each certificate, valid or not.
+        // The center spends minutes on each certificate, valid or not. Central
+        // machines are never auto-locked out of formal claims (see alert above).
         (
             FormalLimit::Certificates,
-            invalid >= MAX_INVALID_CERTIFICATES || (!central && pending_certs >= pending_certs_cap),
+            !central && (invalid >= MAX_INVALID_CERTIFICATES || pending_certs >= pending_certs_cap),
         ),
         // The center keeps its own machines in order, and their results are final.
         (FormalLimit::Faults, faulty && !central),
@@ -2478,9 +2489,9 @@ async fn submit_result(
             upload.discard().await;
             reply
         }
-        Checked::New(submission) => {
-            edge.receive_attachments(&caller, &request, upload).await?;
-            edge.commit_submission(*submission).await?
+        Checked::New(pending) => {
+            let vault_hold = edge.receive_attachments(&caller, &request, upload).await?;
+            edge.commit_submission(*pending, vault_hold).await?
         }
     };
     submit_response(reply)
@@ -2495,25 +2506,102 @@ fn submit_response(reply: SubmitReply) -> Result<Response, EdgeError> {
     })
 }
 
+pub(super) struct PendingSubmission {
+    lease: LeaseRef,
+    message: SubmitResultRequest,
+    digest: String,
+    payload: LeanPayload,
+    central: bool,
+}
+
 enum Checked {
     /// Recorded before; the answer is repeated.
     Known(SubmitReply),
-    New(Box<Submission>),
+    New(Box<PendingSubmission>),
 }
 
 impl Edge {
     /// One commit, replay and review path for both attachment transports.
+    /// Computes side-effecting failure/resource reports only after attachments
+    /// are received, commits `center_confirms` atomically with `store.submit`,
+    /// applies scheduler budget/hold-back mutations only on a committed
+    /// non-replayed submission, and deletes any newly stored unused Vault file
+    /// if commit fails.
     async fn commit_submission(
         self: &Arc<Self>,
-        submission: Submission,
+        pending: PendingSubmission,
+        vault_hold: Option<VaultHold>,
     ) -> Result<SubmitReply, EdgeError> {
         let shared = self.clone();
-        let request_id = submission.lease.request_id.clone();
+        let request_id = pending.lease.request_id.clone();
         let reply = blocking(&self.writes, move || {
-            let lease_id = submission.lease.lease_id.clone();
-            let reply = shared.store.submit(submission, now_ms())?;
-            shared.chunks.forget(&lease_id);
-            Ok(reply)
+            let cleanup = |hold: Option<VaultHold>| {
+                if let Some(hold) = hold {
+                    let sha256 = hold.into_sha256();
+                    let _ = shared
+                        .vault
+                        .remove_if_unused(&sha256, || shared.store.certificate_is_needed(&sha256));
+                }
+            };
+            let mut resource_effect: Option<ResourceReportEffect> = None;
+            let report =
+                match worker_report(&pending.message.result, Some(&pending.payload), |oom| {
+                    let held = shared.store.find_lease(&pending.lease.lease_id)?;
+                    let held = held.ok_or(EdgeError::STALE)?;
+                    let (worker_report, effect) = shared.scheduler.prepare_resource_report(
+                        &held,
+                        &pending.message.worker_id,
+                        pending.central,
+                        oom,
+                    )?;
+                    resource_effect = Some(effect);
+                    Ok(worker_report)
+                }) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        cleanup(vault_hold);
+                        return Err(error);
+                    }
+                };
+            let confirm_failure_at_center =
+                if matches!(report, WorkerReport::Failed { .. }) && !pending.central {
+                    match shared.should_ask_center(&pending.lease) {
+                        Ok(ask) => ask,
+                        Err(error) => {
+                            cleanup(vault_hold);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    false
+                };
+            let lease_id = pending.lease.lease_id.clone();
+            let submission = Submission {
+                lease: pending.lease,
+                worker_id: pending.message.worker_id,
+                digest: pending.digest,
+                report,
+            };
+            match shared.store.submit_with_center_confirmation(
+                submission,
+                confirm_failure_at_center,
+                now_ms(),
+            ) {
+                Ok(reply) => {
+                    if !reply.replayed {
+                        if let Some(effect) = resource_effect {
+                            shared.scheduler.commit_resource_report(effect);
+                        }
+                    }
+                    shared.chunks.forget(&lease_id);
+                    drop(vault_hold);
+                    Ok(reply)
+                }
+                Err(error) => {
+                    cleanup(vault_hold);
+                    Err(error.into())
+                }
+            }
         })
         .await?;
         if !reply.replayed {
@@ -2592,7 +2680,9 @@ impl Edge {
         .await
     }
 
-    /// Everything that can be decided before the attachments arrive.
+    /// Everything that can be decided before the attachments arrive, without
+    /// mutating the store, vault, or scheduler. Unstarted (`Claimed`) leases are
+    /// rejected immediately with `409 not_started`.
     async fn check_submission(
         self: &Arc<Self>,
         caller: &Caller,
@@ -2607,39 +2697,29 @@ impl Edge {
         let (edge, message) = (self.clone(), request.clone());
         let checked = blocking(&self.writes, move || {
             let lease = edge.resolve(&message.lease)?;
-            let submission = |report| -> Result<Submission, EdgeError> {
-                Ok(Submission {
-                    lease: lease.clone(),
-                    worker_id: message.worker_id.clone(),
-                    digest: sha256_hex(&message.encode()?),
-                    report,
-                })
-            };
+            let digest = sha256_hex(&message.encode()?);
             // Both calls use one time: a lease that is over for the first cannot be
             // alive for the second, which would record a result without attachments.
             let now = now_ms();
-            match edge.store.leased_payload(&lease, &message.worker_id, now) {
+            match edge.store.started_payload(&lease, &message.worker_id, now) {
                 Ok(payload) => {
                     let capability = &payload.request.capability;
-                    if !message.result.fits_capability(capability) {
+                    if !message.result.fits_capability(capability)
+                        || matches!(message.result, EdgeResult::QuorumReceipt(_))
+                    {
                         return Err(EdgeError::INVALID);
                     }
                     if capability != DRAFT_CAPABILITY && !trusted {
                         return Err(EdgeError::UNAUTHORIZED);
                     }
                     edge.check_size(&message.result)?;
-                    let report = worker_report(&message.result, Some(&payload), |oom| {
-                        let held = edge.store.find_lease(&lease.lease_id)?;
-                        let held = held.ok_or(EdgeError::STALE)?;
-                        let worker_id = &message.worker_id;
-                        Ok(edge
-                            .scheduler
-                            .resource_report(&held, worker_id, central, oom)?)
-                    })?;
-                    if matches!(report, WorkerReport::Failed { .. }) && !central {
-                        edge.ask_center(&lease)?;
-                    }
-                    Ok(Checked::New(Box::new(submission(report)?)))
+                    Ok(Checked::New(Box::new(PendingSubmission {
+                        lease,
+                        message,
+                        digest,
+                        payload,
+                        central,
+                    })))
                 }
                 Err(StoreError::StaleLease(_)) => {
                     let report = worker_report(&message.result, None, |_| {
@@ -2651,7 +2731,13 @@ impl Edge {
                             state: "none".into(),
                         })
                     })?;
-                    Ok(Checked::Known(edge.store.submit(submission(report)?, now)?))
+                    let submission = Submission {
+                        lease,
+                        worker_id: message.worker_id,
+                        digest,
+                        report,
+                    };
+                    Ok(Checked::Known(edge.store.submit(submission, now)?))
                 }
                 Err(error) => Err(error.into()),
             }
@@ -2672,24 +2758,20 @@ impl Edge {
     }
 
     /// Two members may agree on the failure of a good proof. While a machine of the center
-    /// can try it, only that one decides, see decision D41.
-    fn ask_center(&self, lease: &LeaseRef) -> Result<(), EdgeError> {
+    /// can try it, only that one decides, see decision D41. Read-only check; the DB flag
+    /// is applied atomically inside [`Store::submit_with_center_confirmation`].
+    fn should_ask_center(&self, lease: &LeaseRef) -> Result<bool, EdgeError> {
         let held = self.store.find_lease(&lease.lease_id)?;
         let Some(held) = held.filter(|held| !held.canary) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(job) = self.store.job(&held.lane_id, &lease.request_id)? else {
-            return Ok(());
+            return Ok(false);
         };
         let environment = &job.request.environment_id;
-        if self
+        Ok(self
             .scheduler
-            .center_can_run(environment, job.schedule.min_memory_tier)
-        {
-            self.store
-                .let_center_confirm_failure(&held.lane_id, &lease.request_id)?;
-        }
-        Ok(())
+            .center_can_run(environment, job.schedule.min_memory_tier))
     }
 
     /// Receive what the result announces and keep it. The files are in place before the
@@ -2699,10 +2781,10 @@ impl Edge {
         caller: &Caller,
         request: &SubmitResultRequest,
         upload: Upload,
-    ) -> Result<(), EdgeError> {
+    ) -> Result<Option<VaultHold>, EdgeError> {
         let EdgeResult::KproofUploaded(report) = &request.result else {
             upload.receive(Vec::new(), &self.staging).await?;
-            return Ok(());
+            return Ok(None);
         };
         let part = if report.is_chunked() {
             upload.receive(Vec::new(), &self.staging).await?;
@@ -2716,24 +2798,26 @@ impl Edge {
             self.receive_part(caller, &request.lease, upload, PartSpec::kproof(report))
                 .await?
         };
-        self.keep_certificate(part, report).await
+        self.keep_certificate(part, report).await.map(Some)
     }
 
     async fn keep_certificate(
         &self,
         part: StoredPart,
         report: &pmev_contract::edge_v2::KproofReport,
-    ) -> Result<(), EdgeError> {
+    ) -> Result<VaultHold, EdgeError> {
         let limit = self.config.max_kproof_bytes;
         let (vault, report) = (self.vault.clone(), report.clone());
         blocking(&self.writes, move || {
             let head = &part.head[..part.head.len().min(KPROOF_HEADER_BYTES)];
             inspect_kproof_header(head, report.kproof_size_bytes, limit)
                 .map_err(|_| EdgeError::INVALID)?;
-            vault.keep(part, &report.kproof_sha256).map_err(|error| {
-                tracing::error!(kind = ?error.kind(), "cannot keep an attachment");
-                EdgeError::busy(30)
-            })
+            vault
+                .keep_guarded(part, &report.kproof_sha256)
+                .map_err(|error| {
+                    tracing::error!(kind = ?error.kind(), "cannot keep an attachment");
+                    EdgeError::busy(30)
+                })
         })
         .await
     }

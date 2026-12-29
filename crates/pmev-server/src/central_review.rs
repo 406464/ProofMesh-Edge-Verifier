@@ -176,7 +176,12 @@ impl FinalReview for CentralReview {
         self.inbox.news.notify_one();
     }
 
-    fn know_center(&self, center: Center) {
+    fn know_center(&self, mut center: Center) {
+        center.members = center
+            .members
+            .into_iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect();
         let _ = self.center.set(center);
     }
 }
@@ -461,6 +466,9 @@ impl CentralReview {
         member_id: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
+        if self.is_central(member_id) {
+            return Ok(false);
+        }
         if let Some(&suspect) = cache.get(member_id) {
             return Ok(suspect);
         }
@@ -627,6 +635,17 @@ impl CentralReview {
         if review.needs_confirmation() {
             // The review knows workers only, and one member may have several.
             let member = self.member(work)?;
+            // A machine of the center decides immediately on kernel-refuted proofs
+            // (decision D41), even when running first (`trusted_only`), after a server
+            // restart, or after `state.rejections` evicted an earlier entry. Never bar
+            // or penalize a central member for a genuine kernel refutation.
+            if self.is_central(&member) {
+                review.confirm_by_center();
+                self.complete(work, review)?;
+                state.rejections.remove(&key);
+                self.metrics.reviewed("rejected");
+                return Ok(());
+            }
             if let Some((first, rejection)) = state.rejections.get(&key) {
                 if !first.eq_ignore_ascii_case(&member) && review.confirm(rejection) {
                     // Both may have sent a bad proof on purpose. See decision D41.
@@ -740,14 +759,20 @@ impl CentralReview {
         Ok(())
     }
 
+    fn is_central(&self, member: &str) -> bool {
+        let lower = member.to_ascii_lowercase();
+        self.center
+            .get()
+            .is_some_and(|center| center.members.contains(&lower))
+    }
+
     /// Whether a machine of the center should try the job before it fails.
     fn center_decides(&self, work: &Work, refused: [&str; 2]) -> Result<bool, StoreError> {
         let Some(center) = self.center.get() else {
             return Ok(false);
         };
         // It had its turn, and is barred from this job.
-        let is_central = |member: &str| center.members.contains(&member.to_ascii_lowercase());
-        if refused.into_iter().any(is_central) {
+        if refused.into_iter().any(|m| self.is_central(m)) {
             return Ok(false);
         }
         let job = self

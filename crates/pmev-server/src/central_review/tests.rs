@@ -1198,3 +1198,98 @@ fn suspect_member_loses_fast_lane_priority_to_honest_certificates() {
         assert_eq!(center.state(&id), COMPLETED, "{id}");
     }
 }
+
+#[test]
+fn central_member_kernel_refusal_settles_without_prior_history_or_barring() {
+    // 1. Central member runs first (empty `state.rejections`, e.g. `trusted_only` job):
+    //    must settle immediately as Failed/ProofRejected with 0 invalid_certificates/faults.
+    let mut center = Center::new();
+    center.sieve.refuse();
+    center.official.refuse();
+    center.review.know_center(crate::edge_api::Center {
+        members: ["MEMBER-CENTER".to_owned()].into(),
+        can_run: Box::new(|environment, _| environment == "env-v1"),
+    });
+    center.attach();
+    center.enqueue("first-central");
+    assert!(center.deliver("center", "first-central", PROOF));
+    center.until("central refusal settles immediately", |c| {
+        c.state("first-central") == COMPLETED
+    });
+    let receipt = center.receipt("first-central");
+    assert_eq!(
+        (receipt.outcome, receipt.failure_class, receipt.trusted),
+        (Outcome::Failed, Some(FailureClass::ProofRejected), true)
+    );
+    assert_eq!(center.store.invalid_certificates("member-center", 0), Ok(0));
+    assert_eq!(
+        center
+            .store
+            .member_faults("member-center", 0)
+            .unwrap()
+            .faults,
+        0
+    );
+
+    // 2. Two untrusted members fail -> `reject_evidence_for_center` sets `center_only = 1`,
+    //    then server restarts (clearing in-memory `state.rejections`), then central member runs
+    //    and is kernel-refuted -> must STILL settle as Failed/ProofRejected without sticking
+    //    the job in Queued or barring `member-center`.
+    center.enqueue("after-restart");
+    for name in ["a", "b"] {
+        assert!(center.deliver(name, "after-restart", PROOF));
+        center.until("untrusted refusal requeued", |c| {
+            c.state("after-restart") == QUEUED
+        });
+    }
+    center.restart();
+    center.review.know_center(crate::edge_api::Center {
+        members: ["member-center".to_owned()].into(),
+        can_run: Box::new(|environment, _| environment == "env-v1"),
+    });
+    center.attach();
+    assert!(lock(&center.review.state).rejections.is_empty());
+    assert!(center.deliver("center", "after-restart", PROOF));
+    center.until("central settles after restart", |c| {
+        c.state("after-restart") == COMPLETED
+    });
+    let receipt = center.receipt("after-restart");
+    assert_eq!(
+        (receipt.outcome, receipt.failure_class, receipt.trusted),
+        (Outcome::Failed, Some(FailureClass::ProofRejected), true)
+    );
+    assert_eq!(center.store.invalid_certificates("member-center", 0), Ok(0));
+    assert_eq!(
+        center
+            .store
+            .member_faults("member-center", 0)
+            .unwrap()
+            .faults,
+        0
+    );
+}
+
+#[test]
+fn central_member_is_exempt_from_suspect_slow_lane_demotion() {
+    let mut center = Center::new();
+    center.review.know_center(crate::edge_api::Center {
+        members: ["member-center".to_owned()].into(),
+        can_run: Box::new(|environment, _| environment == "env-v1"),
+    });
+    center.attach();
+    center.enqueue("bad-evidence");
+    assert!(center.deliver("center", "bad-evidence", STATEMENTS));
+    center.until("bad evidence requeued", |c| {
+        c.state("bad-evidence") == QUEUED
+    });
+    assert_eq!(center.store.invalid_certificates("member-center", 0), Ok(1));
+
+    let mut cache = HashMap::new();
+    assert!(
+        !center
+            .review
+            .is_suspect_member(&mut cache, "member-center", now_ms())
+            .unwrap(),
+        "central members must never be demoted into the suspect slow lane"
+    );
+}

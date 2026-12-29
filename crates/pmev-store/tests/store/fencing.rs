@@ -318,14 +318,73 @@ fn starting_twice_charges_once() {
     f.enqueue("r");
     let lease = f.claim("a", T0);
     assert_eq!(f.attempts("r"), 0);
+    assert_eq!(
+        f.store.started_payload(&lease.lease_ref(), "a", T0),
+        Err(StoreError::NotStarted)
+    );
     assert_eq!(f.submit(&lease, kproof(), T0), Err(StoreError::NotStarted));
     let start = |now| f.store.start(&lease.lease_ref(), "a", TTL, now).unwrap();
     assert_eq!(start(T0 + 1), start(T0 + 2));
+    assert!(f
+        .store
+        .started_payload(&lease.lease_ref(), "a", T0 + 2)
+        .is_ok());
     assert_eq!(f.attempts("r"), 1);
     assert_eq!(
         f.store.decline(&lease.lease_ref(), "a", None, T0),
         Err(StoreError::AlreadyStarted)
     );
+}
+
+#[test]
+fn submit_with_center_confirmation_and_certificate_is_needed_stay_atomic() {
+    let f = Fixture::new();
+    f.enqueue("r-fail");
+    let unstarted = f.claim("a", T0);
+    let fail = WorkerReport::Failed {
+        detail: "bad".into(),
+        confirmations: 2,
+    };
+    assert_eq!(
+        f.store
+            .submit_with_center_confirmation(submission(&unstarted, fail.clone()), true, T0,),
+        Err(StoreError::NotStarted)
+    );
+    // Unstarted submission must not have flipped `center_confirms = 1`; two subsequent
+    // started failures with `confirm_failure_at_center = false` settle directly.
+    f.store.start(&unstarted.lease_ref(), "a", TTL, T0).unwrap();
+    let r1 = f
+        .store
+        .submit_with_center_confirmation(submission(&unstarted, fail.clone()), false, T0)
+        .unwrap();
+    assert_eq!(r1.outcome, SubmitOutcome::AwaitingConfirmation);
+    let second = f.run("b", T0 + 1);
+    let r2 = f
+        .store
+        .submit_with_center_confirmation(submission(&second, fail), false, T0 + 1)
+        .unwrap();
+    assert_eq!(
+        r2.outcome,
+        SubmitOutcome::NeedsReceipt {
+            outcome: Outcome::Failed,
+            failure_class: pmev_contract::pm_v1::FailureClass::ProofRejected,
+        }
+    );
+
+    // Certificate needed tracks unsettled submitted kproofs only.
+    f.enqueue("r-cert");
+    let cert_lease = f.run("a", T0 + 2);
+    let sha = "a".repeat(64);
+    assert_eq!(f.store.certificate_is_needed(&sha), Ok(false));
+    let report = WorkerReport::KproofUploaded {
+        sha256: sha.clone(),
+        size_bytes: 128,
+    };
+    f.submit(&cert_lease, report, T0 + 2).unwrap();
+    assert_eq!(f.store.certificate_is_needed(&sha), Ok(true));
+    f.settle(&cert_lease, Outcome::Passed, None, T0 + 3)
+        .unwrap();
+    assert_eq!(f.store.certificate_is_needed(&sha), Ok(false));
 }
 
 #[test]

@@ -1,10 +1,11 @@
 //! Attachments of accepted results, named by the SHA-256 of their content.
 
 use super::upload::StoredPart;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 /// Grace period for certificates no job needs any more. Pending central reviews and
@@ -21,19 +22,111 @@ const MAX_VAULT_BYTES: u64 = 512 << 20;
 /// in-flight `vault.keep()` -> `store.submit()` uploads even if `wanted >= MAX_VAULT_BYTES`.
 const MIN_INFLIGHT_GRACE: Duration = Duration::from_secs(120);
 
+#[derive(Debug, Default)]
+struct InflightState {
+    active: HashMap<String, usize>,
+    generation: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Vault {
     dir: PathBuf,
+    inflight: Arc<Mutex<InflightState>>,
+}
+
+/// RAII guard pinning an uploaded certificate digest as in-flight between
+/// [`Vault::keep_guarded`] and `store.submit`, preventing concurrent failed-submission
+/// cleanup from deleting a file needed by another active upload.
+pub(super) struct VaultHold {
+    vault: Vault,
+    sha256: String,
+}
+
+impl VaultHold {
+    pub(super) fn into_sha256(self) -> String {
+        let sha256 = self.sha256.clone();
+        drop(self);
+        sha256
+    }
+}
+
+impl Drop for VaultHold {
+    fn drop(&mut self) {
+        let mut state = self
+            .vault
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = state.active.get_mut(&self.sha256) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active.remove(&self.sha256);
+            }
+        }
+    }
 }
 
 impl Vault {
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            inflight: Arc::new(Mutex::new(InflightState::default())),
+        })
     }
 
     fn path(&self, sha256: &str) -> Option<PathBuf> {
         pmev_contract::pm_v1::is_valid_sha256_hex(sha256).then(|| self.dir.join(sha256))
+    }
+
+    /// Persist a verified attachment and hold an in-flight pin on `sha256` until the
+    /// caller commits or discards it.
+    pub(super) fn keep_guarded(&self, part: StoredPart, sha256: &str) -> io::Result<VaultHold> {
+        if self.path(sha256).is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let hold = {
+            let mut state = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            state.generation = state.generation.wrapping_add(1);
+            *state.active.entry(sha256.to_owned()).or_default() += 1;
+            VaultHold {
+                vault: self.clone(),
+                sha256: sha256.to_owned(),
+            }
+        };
+        self.keep(part, sha256)?;
+        Ok(hold)
+    }
+
+    /// Immediately remove `sha256` after a failed `store.submit` when no concurrent upload
+    /// holds it and `is_needed()` reports no unsettled lease referencing it.
+    pub(super) fn remove_if_unused<E>(
+        &self,
+        sha256: &str,
+        is_needed: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let Some(path) = self.path(sha256) else {
+            return Ok(false);
+        };
+        let gen_before = {
+            let state = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.active.contains_key(sha256) {
+                return Ok(false);
+            }
+            state.generation
+        };
+        if is_needed()? {
+            return Ok(false);
+        }
+        let state = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active.contains_key(sha256) || state.generation != gen_before {
+            return Ok(false);
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Keep a verified attachment. The digest was checked while receiving it.
@@ -258,5 +351,46 @@ mod tests {
         assert!(vault.read(&old_settled).is_err());
         assert!(vault.read(&wanted_big).is_ok());
         assert!(vault.read(&inflight_fresh).is_ok());
+    }
+
+    #[test]
+    fn remove_if_unused_respects_active_holds_and_needed_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().to_owned()).unwrap();
+        let sha = "a".repeat(64);
+        let make_part = || {
+            let mut file = tempfile::NamedTempFile::new_in(staging.path()).unwrap();
+            std::io::Write::write_all(&mut file, b"proof-bytes").unwrap();
+            StoredPart {
+                file,
+                head: b"proof-bytes".to_vec(),
+            }
+        };
+
+        let hold1 = vault.keep_guarded(make_part(), &sha).unwrap();
+        let hold2 = vault.keep_guarded(make_part(), &sha).unwrap();
+        assert!(vault.read(&sha).is_ok());
+
+        // While another hold is active, cleanup must spare the file without calling `is_needed`.
+        drop(hold1);
+        let removed = vault
+            .remove_if_unused::<()>(&sha, || {
+                panic!("must not query store while hold2 is active")
+            })
+            .unwrap();
+        assert!(!removed);
+        assert!(vault.read(&sha).is_ok());
+
+        // Once all holds are dropped, a needed certificate is still spared.
+        drop(hold2);
+        let removed = vault.remove_if_unused::<()>(&sha, || Ok(true)).unwrap();
+        assert!(!removed);
+        assert!(vault.read(&sha).is_ok());
+
+        // When no hold is active and store reports unneeded, the orphan is deleted immediately.
+        let removed = vault.remove_if_unused::<()>(&sha, || Ok(false)).unwrap();
+        assert!(removed);
+        assert!(vault.read(&sha).is_err());
     }
 }

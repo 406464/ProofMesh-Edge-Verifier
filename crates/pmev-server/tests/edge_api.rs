@@ -2934,3 +2934,244 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
         "honest worker with 1 transient fault must continue receiving formal work"
     );
 }
+
+#[tokio::test]
+async fn unstarted_submit_has_no_vault_db_or_scheduler_side_effects() {
+    let central = |c: &mut EdgeConfig| c.central_members = ["member-9".to_owned()].into();
+    let rig = rig_with(EdgeHooks::default(), central).await;
+    let attacker = rig.node(1).await;
+    let helper = rig.node(2).await;
+    let center = rig.node(9).await;
+    // Register central worker availability so `scheduler.center_can_run` is true.
+    assert_eq!(center.claim_for(1, "lean4:l1").await.0, 204);
+
+    // 1. Unstarted KproofUploaded MUST return 409 not_started WITHOUT writing to Vault.
+    rig.enqueue("vault-guard");
+    let unstarted = lease_of(&attacker.claim().await);
+    let plain = kproof(200_000);
+    let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+    refused(
+        &attacker
+            .submit(&unstarted, pass.clone(), &[(PART_KPROOF, &plain)])
+            .await,
+        409,
+        "not_started",
+    );
+    assert!(
+        rig.vault.read(&sha(&plain)).is_err(),
+        "unstarted submit must not persist kproof into Vault"
+    );
+    assert_eq!(rig.staged(), 0);
+
+    // 2. Unstarted Failed MUST return 409 not_started WITHOUT flipping `center_confirms = 1`.
+    refused(
+        &attacker
+            .submit(&unstarted, failed("unstarted-fail"), &[])
+            .await,
+        409,
+        "not_started",
+    );
+
+    // 3. Unstarted OomExceededTier MUST return 409 not_started WITHOUT setting `held_back`.
+    let oom = EdgeResult::OomExceededTier(OomReport {
+        trigger: OomTrigger::MemoryMax,
+        peak_rss_mb: 7_000,
+        peak_zram_mb: 0,
+        samples: vec![MemorySample {
+            at_ms: 1,
+            rss_mb: 7_000,
+        }],
+    });
+    refused(
+        &attacker.submit(&unstarted, oom, &[]).await,
+        409,
+        "not_started",
+    );
+    // Decline unstarted lease (204): job MUST be immediately claimable by `helper` (no 30s held_back).
+    assert_eq!(attacker.decline(&unstarted).await.0, 204);
+    let helper_lease = lease_of(&helper.claim().await);
+    assert_eq!(rig.behind(&helper_lease).0, "vault-guard");
+
+    // Submit two started failures directly to the store (which reads `jobs.center_confirms`
+    // without touching HTTP `should_ask_center`): must settle as `NeedsReceipt`, proving
+    // the earlier unstarted HTTP `Failed` did NOT flip `jobs.center_confirms = 1`.
+    assert_eq!(helper.start(&helper_lease).await.0, 200);
+    let real_helper = rig
+        .store
+        .find_lease(&helper_lease.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
+    let store_fail = WorkerReport::Failed {
+        detail: "real-fail".into(),
+        confirmations: 2,
+    };
+    let s1 = rig
+        .store
+        .submit(
+            pmev_store::Submission {
+                lease: real_helper.lease_ref(),
+                worker_id: helper.worker_id.clone(),
+                digest: sha(b"s1"),
+                report: store_fail.clone(),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(s1.outcome, pmev_store::SubmitOutcome::AwaitingConfirmation);
+    let other = rig.node(3).await;
+    let other_lease = other.begin().await;
+    let real_other = rig
+        .store
+        .find_lease(&other_lease.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
+    let s2 = rig
+        .store
+        .submit(
+            pmev_store::Submission {
+                lease: real_other.lease_ref(),
+                worker_id: other.worker_id.clone(),
+                digest: sha(b"s2"),
+                report: store_fail.clone(),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(
+        s2.outcome,
+        pmev_store::SubmitOutcome::NeedsReceipt {
+            outcome: Outcome::Failed,
+            failure_class: FailureClass::ProofRejected,
+        },
+        "unstarted HTTP Failed must not flip jobs.center_confirms = 1"
+    );
+
+    // 4. Started lease with a malformed/unexpected multipart attachment for `Failed` or
+    //    `OomExceededTier` MUST fail in `receive_attachments` WITHOUT mutating
+    //    `center_confirms` or `held_back`.
+    rig.enqueue("aborted-multipart");
+    let started_bad = attacker.begin().await;
+    refused(
+        &attacker
+            .submit(&started_bad, failed("aborted-fail"), &[("extra", b"junk")])
+            .await,
+        400,
+        "invalid_request",
+    );
+    let oom_aborted = EdgeResult::OomExceededTier(OomReport {
+        trigger: OomTrigger::MemoryMax,
+        peak_rss_mb: 7_000,
+        peak_zram_mb: 0,
+        samples: vec![MemorySample {
+            at_ms: 1,
+            rss_mb: 7_000,
+        }],
+    });
+    refused(
+        &attacker
+            .submit(&started_bad, oom_aborted, &[("extra", b"junk")])
+            .await,
+        400,
+        "invalid_request",
+    );
+    // Submit valid `Failed` directly to store for `attacker` then claim with `helper`:
+    // immediate claim proves no 30s `held_back` was inserted, and 2nd store failure
+    // returning `NeedsReceipt` proves `center_confirms` stayed 0.
+    let real_bad = rig
+        .store
+        .find_lease(&started_bad.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
+    let b1 = rig
+        .store
+        .submit(
+            pmev_store::Submission {
+                lease: real_bad.lease_ref(),
+                worker_id: attacker.worker_id.clone(),
+                digest: sha(b"b1"),
+                report: store_fail.clone(),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(b1.outcome, pmev_store::SubmitOutcome::AwaitingConfirmation);
+    let helper_lease2 = lease_of(&helper.claim().await);
+    assert_eq!(rig.behind(&helper_lease2).0, "aborted-multipart");
+    assert_eq!(helper.start(&helper_lease2).await.0, 200);
+    let real_helper2 = rig
+        .store
+        .find_lease(&helper_lease2.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
+    let b2 = rig
+        .store
+        .submit(
+            pmev_store::Submission {
+                lease: real_helper2.lease_ref(),
+                worker_id: helper.worker_id.clone(),
+                digest: sha(b"b2"),
+                report: store_fail,
+            },
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(
+        b2.outcome,
+        pmev_store::SubmitOutcome::NeedsReceipt {
+            outcome: Outcome::Failed,
+            failure_class: FailureClass::ProofRejected,
+        },
+        "aborted multipart Failed must not flip jobs.center_confirms = 1"
+    );
+
+    // 5. Started lease whose submit fails as stale MUST leave zero orphan files in Vault.
+    rig.enqueue("expire-cleanup");
+    let started = attacker.begin().await;
+    let orphan = kproof(150_000);
+    let orphan_pass = uploaded(&orphan, &orphan, BlobEncoding::Identity);
+    rig.store.reap_expired(now_ms() + 3_600_000, 10).unwrap();
+    refused(
+        &attacker
+            .submit(&started, orphan_pass, &[(PART_KPROOF, &orphan)])
+            .await,
+        409,
+        "stale_lease",
+    );
+    assert!(
+        rig.vault.read(&sha(&orphan)).is_err(),
+        "stale/failed commit must not leave orphan kproof in Vault"
+    );
+}
+
+#[tokio::test]
+async fn central_member_keeps_formal_claims_past_invalid_certificate_threshold() {
+    let central = |c: &mut EdgeConfig| c.central_members = ["member-1".to_owned()].into();
+    let rig = rig_with(EdgeHooks::default(), central).await;
+    let center = rig.node(1).await;
+    for n in 0..4 {
+        rig.enqueue(&format!("c{n}"));
+    }
+    let plain = kproof(100);
+    for _ in 0..3 {
+        let lease = center.begin().await;
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        let answer = center.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await;
+        assert_eq!(answer.0, 200, "{:?}", code(&answer));
+        let real = rig
+            .store
+            .find_lease(&lease.lease_id)
+            .unwrap()
+            .unwrap()
+            .lease;
+        rig.store
+            .reject_evidence(&real.lease_ref(), &center.worker_id, "bad-file", now_ms())
+            .unwrap();
+    }
+    assert_eq!(rig.store.invalid_certificates("member-1", 0), Ok(3));
+    // Central member MUST NOT be locked out of formal claims after 3 invalid certificates.
+    assert_eq!(center.claim_for(5, "lean4:l1").await.0, 200);
+}

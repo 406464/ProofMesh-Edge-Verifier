@@ -931,8 +931,8 @@ impl Scheduler {
 
     // ---------------------------------------------------------- escalation
 
-    /// Decide what follows a report of too little memory. Nothing is kept here: the store
-    /// records the decision together with the report.
+    /// Decide what follows a report of too little memory and immediately apply the
+    /// scheduler-side budget and hold-back updates.
     pub fn resource_report(
         &self,
         lease: &LeaseLookup,
@@ -940,6 +940,22 @@ impl Scheduler {
         trusted: bool,
         report: &OomReport,
     ) -> Result<WorkerReport, StoreError> {
+        let (worker_report, effect) =
+            self.prepare_resource_report(lease, worker_id, trusted, report)?;
+        self.commit_resource_report(effect);
+        Ok(worker_report)
+    }
+
+    /// Compute the [`WorkerReport`] for an OOM report without mutating [`ReportBudget`] or
+    /// `held_back`. Call [`Scheduler::commit_resource_report`] only after `store.submit`
+    /// commits without replay.
+    pub fn prepare_resource_report(
+        &self,
+        lease: &LeaseLookup,
+        worker_id: &str,
+        trusted: bool,
+        report: &OomReport,
+    ) -> Result<(WorkerReport, ResourceReportEffect), StoreError> {
         let now_ms = (self.clock)();
         let request_id = &lease.lease.request_id;
         let record = self
@@ -1000,16 +1016,18 @@ impl Scheduler {
             .store
             .job(&lease.lane_id, request_id)?
             .map(|job| job.request.environment_id);
-        let decision = {
-            let mut shared = self.state();
+        let (decision, spent_budget) = {
+            let shared = self.state();
             let central = environment
                 .is_some_and(|id| shared.central_can_run(&id, lease.worker_tier.max(min_tier)));
-            let decision = state.observe(&mut shared.budget, &numbers, central, now_ms);
-            if matches!(decision, Decision::Retry { escalated, .. } if escalated) {
-                let key = (lease.lane_id.clone(), request_id.clone());
-                shared.held_back.insert(key, now_ms.saturating_add(HOLD_MS));
-            }
-            decision
+            state.preview(&shared.budget, &numbers, central, now_ms)
+        };
+        let hold_back = matches!(decision, Decision::Retry { escalated, .. } if escalated)
+            .then(|| (lease.lane_id.clone(), request_id.clone()));
+        let effect = ResourceReportEffect {
+            budget_member: spent_budget.then(|| member_id.clone()),
+            hold_back,
+            now_ms,
         };
         let mut detail = format!(
             "{} peak_rss_mb={} peak_zram_mb={} limit_mb={}",
@@ -1051,13 +1069,41 @@ impl Scheduler {
                 .excluded_members()
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(&member_id));
-        Ok(WorkerReport::OomExceededTier {
-            detail,
-            next,
-            exclude_member,
-            state: state.to_json(),
-        })
+        Ok((
+            WorkerReport::OomExceededTier {
+                detail,
+                next,
+                exclude_member,
+                state: state.to_json(),
+            },
+            effect,
+        ))
     }
+
+    /// Apply the deferred scheduler state mutations from [`Scheduler::prepare_resource_report`]
+    /// once the corresponding submission has committed in the store.
+    pub fn commit_resource_report(&self, effect: ResourceReportEffect) {
+        if effect.budget_member.is_none() && effect.hold_back.is_none() {
+            return;
+        }
+        let mut shared = self.state();
+        if let Some(member_id) = effect.budget_member {
+            let _ = shared.budget.record_spend(&member_id, effect.now_ms);
+        }
+        if let Some(key) = effect.hold_back {
+            shared
+                .held_back
+                .insert(key, effect.now_ms.saturating_add(HOLD_MS));
+        }
+    }
+}
+
+/// Deferred scheduler-side mutations produced by [`Scheduler::prepare_resource_report`].
+#[derive(Debug, Clone, Default)]
+pub struct ResourceReportEffect {
+    budget_member: Option<String>,
+    hold_back: Option<(String, String)>,
+    now_ms: u64,
 }
 
 impl References {
