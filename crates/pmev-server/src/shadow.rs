@@ -28,7 +28,7 @@ use pmev_contract::pm_v1::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -240,6 +240,71 @@ fn compare_verdicts(primary: &str, candidate: &str) -> Finding {
     }
 }
 
+/// The strict acceptance meaning of a pair of settled answers. This is kept
+/// separate from `Class`, whose values are part of the diagnostic report that
+/// existing operators already use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectiveCategory {
+    SamePassed,
+    SameRejected,
+    CommonFault,
+    SingleSidedNoVerdict,
+    DifferentFaults,
+    Divergence,
+    Incomplete,
+    Unknown,
+}
+
+impl EffectiveCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SamePassed => "effective_same_passed",
+            Self::SameRejected => "effective_same_rejected",
+            Self::CommonFault => "common_fault",
+            Self::SingleSidedNoVerdict => "single_sided_no_verdict",
+            Self::DifferentFaults => "different_faults",
+            Self::Divergence => "divergence",
+            Self::Incomplete => "incomplete",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn is_real_verdict(value: &str) -> bool {
+    matches!(value, PASSED | REJECTED)
+}
+
+fn is_known_no_verdict(value: &str) -> bool {
+    value == "not_run" || value == "exhausted" || value.starts_with("fault:")
+}
+
+/// Classify only pairs for which both sides supplied an answer. Missing and
+/// interrupted records are represented by `Incomplete` or `Unknown` at the
+/// journal/report boundary and never reach this function.
+fn effective_category(primary: &str, candidate: &str) -> EffectiveCategory {
+    let primary_real = is_real_verdict(primary);
+    let candidate_real = is_real_verdict(candidate);
+    match (primary_real, candidate_real) {
+        (true, true) if primary == candidate && primary == PASSED => EffectiveCategory::SamePassed,
+        (true, true) if primary == candidate && primary == REJECTED => {
+            EffectiveCategory::SameRejected
+        }
+        (true, true) => EffectiveCategory::Divergence,
+        (false, true) if is_known_no_verdict(primary) => EffectiveCategory::SingleSidedNoVerdict,
+        (false, true) => EffectiveCategory::Unknown,
+        (true, false) if is_known_no_verdict(candidate) => EffectiveCategory::Divergence,
+        (true, false) => EffectiveCategory::Unknown,
+        (false, false) if is_known_no_verdict(primary) && is_known_no_verdict(candidate) => {
+            if primary == candidate {
+                EffectiveCategory::CommonFault
+            } else {
+                EffectiveCategory::DifferentFaults
+            }
+        }
+        _ => EffectiveCategory::Unknown,
+    }
+}
+
 /// Reduced answer to a submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Reply {
@@ -413,6 +478,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     candidate_verdict TEXT,
     class TEXT,
     kind TEXT,
+    effective_category TEXT,
     polls INTEGER NOT NULL DEFAULT 0,
     next_poll_ms INTEGER NOT NULL DEFAULT 0,
     deadline_ms INTEGER NOT NULL,
@@ -425,6 +491,14 @@ INSERT OR IGNORE INTO lost VALUES (1, 0);
 ";
 
 type Sql<T> = Result<T, rusqlite::Error>;
+
+fn has_effective_category(conn: &Connection) -> Sql<bool> {
+    let mut rows = conn.prepare("PRAGMA table_info(jobs)")?;
+    let names = rows
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Sql<Vec<_>>>()?;
+    Ok(names.iter().any(|name| name == "effective_category"))
+}
 
 fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -452,10 +526,13 @@ impl Journal {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        if !has_effective_category(&conn)? {
+            conn.execute("ALTER TABLE jobs ADD COLUMN effective_category TEXT", [])?;
+        }
         // Bodies are kept in memory only, so a queue does not survive a restart.
         conn.execute_batch(
             "UPDATE submissions SET class = 'inconclusive', kind = 'interrupted' WHERE class IS NULL;
-             UPDATE jobs SET class = 'inconclusive', kind = 'not_mirrored'
+             UPDATE jobs SET class = 'inconclusive', kind = 'not_mirrored', effective_category = 'incomplete'
              WHERE class IS NULL AND followed = 0;",
         )?;
         Ok(Self(Mutex::new(conn)))
@@ -565,7 +642,8 @@ impl Journal {
                 )?;
             } else if primary.accepted {
                 tx.execute(
-                    "UPDATE jobs SET class = 'inconclusive', kind = 'not_mirrored'
+                    "UPDATE jobs SET class = 'inconclusive', kind = 'not_mirrored',
+                     effective_category = 'incomplete'
                      WHERE lane = ?1 AND request_id = ?2 AND followed = 0",
                     params![lane, request_id],
                 )?;
@@ -617,14 +695,30 @@ impl Journal {
                 return Ok(None);
             };
             let finding = compare_verdicts(&primary, &candidate);
-            close(tx, lane, request_id, finding.0, finding.1)?;
+            close(
+                tx,
+                lane,
+                request_id,
+                finding.0,
+                finding.1,
+                effective_category(&primary, &candidate),
+            )?;
             Ok(Some(finding))
         })
     }
 
     /// An answer that breaks the contract ends the comparison of a job.
     fn broken(&self, lane: &str, request_id: &str, kind: &str) -> Sql<()> {
-        self.with(|tx| close(tx, lane, request_id, Class::Divergence, kind))
+        self.with(|tx| {
+            close(
+                tx,
+                lane,
+                request_id,
+                Class::Divergence,
+                kind,
+                EffectiveCategory::Divergence,
+            )
+        })
     }
 
     /// Due jobs, moved to their next poll. Jobs past the deadline are closed.
@@ -634,7 +728,8 @@ impl Journal {
             tx.execute(
                 "UPDATE jobs SET class = 'inconclusive', kind = CASE
                      WHEN candidate_verdict IS NULL THEN 'candidate_unsettled'
-                     ELSE 'primary_unobserved' END
+                     ELSE 'primary_unobserved' END,
+                     effective_category = 'incomplete'
                  WHERE lane = ?1 AND class IS NULL AND followed = 1 AND deadline_ms <= ?2",
                 params![lane, to_i64(now)],
             )?;
@@ -681,10 +776,12 @@ fn close(
     request_id: &str,
     class: Class,
     kind: &str,
+    effective: EffectiveCategory,
 ) -> Sql<()> {
     tx.execute(
-        "UPDATE jobs SET class = ?3, kind = ?4 WHERE lane = ?1 AND request_id = ?2",
-        params![lane, request_id, class.as_str(), kind],
+        "UPDATE jobs SET class = ?3, kind = ?4, effective_category = ?5
+         WHERE lane = ?1 AND request_id = ?2",
+        params![lane, request_id, class.as_str(), kind, effective.as_str()],
     )?;
     Ok(())
 }
@@ -1322,6 +1419,12 @@ pub struct Tally {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveTally {
+    pub category: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Divergence {
     pub lane: String,
     pub request_id: String,
@@ -1333,9 +1436,95 @@ pub struct Divergence {
 #[derive(Debug, Clone)]
 pub struct Report {
     pub tallies: Vec<Tally>,
+    pub effective: Vec<EffectiveTally>,
     /// The first ones, oldest first.
     pub divergences: Vec<Divergence>,
     pub lost: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrictSummary {
+    pub total_compared: u64,
+    pub effective_same_verdicts: u64,
+    pub effective_same_passed: u64,
+    pub effective_same_rejected: u64,
+    pub common_faults: u64,
+    pub single_sided_no_verdict: u64,
+    pub different_faults: u64,
+    pub job_divergences: u64,
+    pub submission_divergences: u64,
+    pub divergences: u64,
+    pub classified_compared: u64,
+    pub missing: u64,
+    pub incomplete: u64,
+    pub unknown: u64,
+    pub coverage_numerator: u64,
+    pub coverage_denominator: u64,
+    pub coverage_percent: f64,
+}
+
+/// A stored category only counts when it agrees with the job class and both
+/// verdicts. Old rows without the category stay unknown.
+fn effective_report_category(
+    class: &str,
+    stored: Option<&str>,
+    primary: Option<&str>,
+    candidate: Option<&str>,
+) -> &'static str {
+    use EffectiveCategory as Category;
+
+    if class == "divergence" {
+        return Category::Divergence.as_str();
+    }
+    if matches!(class, "pending" | "inconclusive") {
+        return Category::Incomplete.as_str();
+    }
+    let (Some(stored), Some(primary), Some(candidate)) = (stored, primary, candidate) else {
+        return Category::Unknown.as_str();
+    };
+    let derived = effective_category(primary, candidate);
+    if stored != derived.as_str() {
+        return Category::Unknown.as_str();
+    }
+    match (class, derived) {
+        ("match", Category::SamePassed | Category::SameRejected | Category::CommonFault) => {
+            derived.as_str()
+        }
+        ("expected", Category::SingleSidedNoVerdict | Category::DifferentFaults) => {
+            derived.as_str()
+        }
+        _ => Category::Unknown.as_str(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictGateReason {
+    Passed,
+    Diverged,
+    InsufficientCompared,
+    InsufficientEffective,
+    InsufficientCoverage,
+}
+
+impl StrictGateReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Diverged => "diverged",
+            Self::InsufficientCompared => "insufficient_compared",
+            Self::InsufficientEffective => "insufficient_effective",
+            Self::InsufficientCoverage => "insufficient_coverage",
+        }
+    }
+
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Passed => 0,
+            Self::Diverged => 1,
+            Self::InsufficientCompared => 3,
+            Self::InsufficientEffective | Self::InsufficientCoverage => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1349,14 +1538,15 @@ pub enum Gate {
 impl Report {
     /// Read the journal in `state_dir`, also while the relay is running.
     pub fn read(state_dir: &Path) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             state_dir.join("shadow.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        let tx = conn.transaction()?;
         let mut tallies = Vec::new();
         for (scope, table) in [("submission", "submissions"), ("job", "jobs")] {
-            let mut rows = conn.prepare(&format!(
+            let mut rows = tx.prepare(&format!(
                 "SELECT coalesce(class, 'pending'), coalesce(kind, ''), count(*)
                  FROM {table} GROUP BY 1, 2 ORDER BY 1, 2"
             ))?;
@@ -1370,8 +1560,49 @@ impl Report {
             })?;
             tallies.extend(rows.collect::<Sql<Vec<_>>>()?);
         }
-        let mut rows = conn.prepare(
-            "SELECT lane, request_id, kind, a, b FROM (
+        let has_effective_category = has_effective_category(&tx)?;
+        let category_column = if has_effective_category {
+            "effective_category"
+        } else {
+            "NULL"
+        };
+        let mut effective_counts = BTreeMap::<&'static str, u64>::new();
+        {
+            let mut rows = tx.prepare(&format!(
+                "SELECT coalesce(class, 'pending'), {category_column}, primary_verdict,
+                        candidate_verdict, count(*)
+                 FROM jobs GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"
+            ))?;
+            let grouped = rows.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?.unsigned_abs(),
+                ))
+            })?;
+            for grouped_row in grouped {
+                let (class, stored_category, primary, candidate, count) = grouped_row?;
+                let category = effective_report_category(
+                    &class,
+                    stored_category.as_deref(),
+                    primary.as_deref(),
+                    candidate.as_deref(),
+                );
+                *effective_counts.entry(category).or_default() += count;
+            }
+        }
+        let effective = effective_counts
+            .into_iter()
+            .map(|(category, count)| EffectiveTally {
+                category: category.to_owned(),
+                count,
+            })
+            .collect();
+        let divergences = {
+            let mut rows = tx.prepare(
+                "SELECT lane, request_id, kind, a, b FROM (
                  SELECT at_ms, lane, request_id, kind,
                      primary_status || ' ' || primary_code AS a,
                      candidate_status || ' ' || candidate_code AS b
@@ -1381,21 +1612,25 @@ impl Report {
                      coalesce(primary_verdict, '-'), coalesce(candidate_verdict, '-')
                  FROM jobs WHERE class = 'divergence'
              ) ORDER BY at_ms LIMIT ?1",
-        )?;
-        let divergences = rows
-            .query_map([LISTED_DIVERGENCES], |row| {
-                Ok(Divergence {
-                    lane: row.get(0)?,
-                    request_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    primary: row.get(3)?,
-                    candidate: row.get(4)?,
-                })
-            })?
-            .collect::<Sql<Vec<_>>>()?;
-        let lost: i64 = conn.query_row("SELECT count FROM lost", [], |row| row.get(0))?;
+            )?;
+            let divergences = rows
+                .query_map([LISTED_DIVERGENCES], |row| {
+                    Ok(Divergence {
+                        lane: row.get(0)?,
+                        request_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        primary: row.get(3)?,
+                        candidate: row.get(4)?,
+                    })
+                })?
+                .collect::<Sql<Vec<_>>>()?;
+            divergences
+        };
+        let lost: i64 = tx.query_row("SELECT count FROM lost", [], |row| row.get(0))?;
+        tx.commit()?;
         Ok(Self {
             tallies,
+            effective,
             divergences,
             lost: lost.unsigned_abs(),
         })
@@ -1431,6 +1666,81 @@ impl Report {
             Gate::Insufficient
         } else {
             Gate::Passed
+        }
+    }
+
+    fn effective_count(&self, category: &str) -> u64 {
+        self.effective
+            .iter()
+            .filter(|tally| tally.category == category)
+            .map(|tally| tally.count)
+            .sum()
+    }
+
+    pub fn strict_summary(&self) -> StrictSummary {
+        let effective_same_passed = self.effective_count(EffectiveCategory::SamePassed.as_str());
+        let effective_same_rejected =
+            self.effective_count(EffectiveCategory::SameRejected.as_str());
+        let common_faults = self.effective_count(EffectiveCategory::CommonFault.as_str());
+        let single_sided_no_verdict =
+            self.effective_count(EffectiveCategory::SingleSidedNoVerdict.as_str());
+        let different_faults = self.effective_count(EffectiveCategory::DifferentFaults.as_str());
+        let job_divergences = self.effective_count(EffectiveCategory::Divergence.as_str());
+        let submission_divergences = self.count("submission", Class::Divergence);
+        let divergences = job_divergences + submission_divergences;
+        let incomplete = self.effective_count(EffectiveCategory::Incomplete.as_str());
+        let unknown = self.effective_count(EffectiveCategory::Unknown.as_str());
+        let effective_same_verdicts = effective_same_passed + effective_same_rejected;
+        let classified_compared = effective_same_verdicts
+            + common_faults
+            + single_sided_no_verdict
+            + different_faults
+            + job_divergences;
+        let coverage_numerator = effective_same_verdicts;
+        let coverage_denominator = classified_compared + self.lost + incomplete + unknown;
+        let coverage_percent = if coverage_denominator == 0 {
+            0.0
+        } else {
+            coverage_numerator as f64 * 100.0 / coverage_denominator as f64
+        };
+        StrictSummary {
+            total_compared: self.compared(),
+            effective_same_verdicts,
+            effective_same_passed,
+            effective_same_rejected,
+            common_faults,
+            single_sided_no_verdict,
+            different_faults,
+            job_divergences,
+            submission_divergences,
+            divergences,
+            classified_compared,
+            missing: self.lost,
+            incomplete,
+            unknown,
+            coverage_numerator,
+            coverage_denominator,
+            coverage_percent,
+        }
+    }
+
+    pub fn strict_gate(
+        &self,
+        minimum_compared: u64,
+        minimum_effective: u64,
+        minimum_coverage_percent: u8,
+    ) -> StrictGateReason {
+        let summary = self.strict_summary();
+        if summary.divergences > 0 {
+            StrictGateReason::Diverged
+        } else if summary.total_compared < minimum_compared {
+            StrictGateReason::InsufficientCompared
+        } else if summary.effective_same_verdicts < minimum_effective {
+            StrictGateReason::InsufficientEffective
+        } else if summary.coverage_percent < f64::from(minimum_coverage_percent) {
+            StrictGateReason::InsufficientCoverage
+        } else {
+            StrictGateReason::Passed
         }
     }
 }
