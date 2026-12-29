@@ -400,6 +400,7 @@ struct Admission {
     draining: bool,
     quarantined: bool,
     heartbeat_failed: bool,
+    trust_root_outdated: bool,
 }
 
 pub struct Runner<'a, E> {
@@ -415,8 +416,6 @@ pub struct Runner<'a, E> {
     online: AtomicBool,
     /// 与预留、开工决策互斥。不能使用跨越长轮询的 claiming 锁。
     admission: Mutex<Admission>,
-    /// 中心要求更高的信任根版本且本地尚未同步到该版本时置位，故障关闭，停止领单（O1 / D42）。
-    trust_root_outdated: AtomicBool,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
@@ -495,7 +494,6 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             on_online: None,
             online: AtomicBool::new(false),
             admission: Mutex::default(),
-            trust_root_outdated: AtomicBool::new(false),
             leave_by: OnceLock::new(),
             claiming: Mutex::new(0),
             running: Mutex::default(),
@@ -597,20 +595,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     backoff.reset();
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
-                    {
-                        let mut admission = lock(&self.admission);
-                        admission.draining = reply.drain;
-                        admission.heartbeat_failed = false;
-                        // drain 本身只要求排空。明确隔离后须等中心解除排空才能恢复。
-                        if !reply.drain {
-                            admission.quarantined = false;
-                        }
-                    }
-                    // 在置位 `online` 之前先核对/轮转信任根，避免槽位线程抢先领单。
-                    self.apply_trust_root_requirement(
-                        reply.min_trust_root_version,
-                        reply.trust_root_base_url.as_deref(),
-                    );
+                    self.apply_heartbeat_admission(&reply);
                     if !reply.prewarm_packs.is_empty() {
                         reply
                             .prewarm_packs
@@ -658,28 +643,29 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
     }
 
-    /// 按中心心跳告知的最低信任根版本同步本地账本；未达到时故障关闭并暂停领单。
-    fn apply_trust_root_requirement(
-        &self,
-        min_version: Option<u64>,
-        announced_base_url: Option<&str>,
-    ) {
-        let Some(min_ver) = min_version else {
-            if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
-                log!("trust root minimum requirement cleared; resuming claims");
+    /// 同一次心跳的排空与信任根要求一起生效，避免解除排空时短暂放行旧版本。
+    fn apply_heartbeat_admission(&self, reply: &HeartbeatResponse) {
+        let current = self.engine.trust_root_version();
+        let required = reply
+            .min_trust_root_version
+            .filter(|min| current.is_none_or(|version| version < *min));
+        let was_outdated = {
+            let mut state = lock(&self.admission);
+            state.draining = reply.drain;
+            state.heartbeat_failed = false;
+            if !reply.drain {
+                state.quarantined = false;
+            }
+            std::mem::replace(&mut state.trust_root_outdated, required.is_some())
+        };
+        let Some(min_ver) = required else {
+            if was_outdated {
+                log!("trust root requirement satisfied or cleared; resuming claims");
             }
             return;
         };
-        if let Some(current) = self.engine.trust_root_version() {
-            if current >= min_ver {
-                if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
-                    log!("trust root at v{current} satisfies v{min_ver}; resuming claims");
-                }
-                return;
-            }
-        }
-        // 在拉取与验签期间先停领新单，防止并发槽位使用旧信任根抢先领单。
-        let was_outdated = self.trust_root_outdated.swap(true, Ordering::SeqCst);
+        // 网络和验签不持准入锁。同步失败时保持暂停。
+        let announced_base_url = reply.trust_root_base_url.as_deref();
         let cancel = Arc::new(AtomicBool::new(self.stopping()));
         let finished = AtomicBool::new(false);
         let outcome = thread::scope(|scope| {
@@ -702,7 +688,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         });
         match outcome {
             Ok(version) if version >= min_ver => {
-                self.trust_root_outdated.store(false, Ordering::SeqCst);
+                lock(&self.admission).trust_root_outdated = false;
                 log!("rotated trust root to v{version} (center requires >= v{min_ver})");
             }
             Ok(version) => {
@@ -802,6 +788,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         };
         let usage = self.engine.store().map(LocalStore::usage);
         let p2p = self.engine.p2p_status();
+        let trust_root_outdated = lock(&self.admission).trust_root_outdated;
         let status = serde_json::json!({
             "worker_id": self.client.worker_id(),
             "updated_at_ms": system_now_ms(),
@@ -817,7 +804,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             "p2p_upload_limit_kbps": p2p.upload_limit_kbps,
             "trust_root_version": self.engine.trust_root_version(),
             "min_trust_root_version": reply.min_trust_root_version,
-            "trust_root_outdated": self.trust_root_outdated.load(Ordering::SeqCst),
+            "trust_root_outdated": trust_root_outdated,
             "prewarm_packs_done": self.prewarm_done.load(Ordering::Relaxed),
             "prewarm_packs_total": self.prewarm_total.load(Ordering::Relaxed),
             "cache_used_bytes": usage.map(|usage| usage.used),
@@ -960,7 +947,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         if self.stopping() || state.updater_paused || state.draining || state.quarantined {
             return Err(DeclineReason::ShuttingDown);
         }
-        if state.heartbeat_failed || self.trust_root_outdated.load(Ordering::SeqCst) {
+        if state.heartbeat_failed || state.trust_root_outdated {
             return Err(DeclineReason::DependencyUnavailable);
         }
         Ok(state)
