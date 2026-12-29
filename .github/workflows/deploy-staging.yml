@@ -1,0 +1,119 @@
+name: PMEV staging shadow
+
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: pmev-staging-musl-release
+      - name: Test shadow relay and Host and Worker endpoints
+        run: cargo test --locked -p pmev-server --test shadow --test internal_api --test edge_api
+      - name: Build static binaries and package staging templates
+        run: bash deploy/staging/build.sh "$RUNNER_TEMP/release"
+      - name: Validate the archive with the offline staging receiver
+        run: |
+          archive="$RUNNER_TEMP/release/pmev-staging.tar.gz"
+          python3 deploy/staging/receive.py --check "$GITHUB_SHA" "$archive"
+          timeout 60 python3 -B deploy/staging/test_receive.py "$GITHUB_SHA" "$archive"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pmev-staging
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/dev' &&
+      vars.PMEV_STAGING_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: staging
+    concurrency:
+      group: pmev-staging-ssh
+      cancel-in-progress: false
+    env:
+      PROOFMESH_STAGING_ORIGIN: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
+    steps:
+      - name: Require staging acceptance and a matching bare HTTPS origin
+        env:
+          PMEV_STAGING_ENABLED: ${{ vars.PMEV_STAGING_ENABLED }}
+          PMEV_STAGING_ACCEPTED: ${{ vars.PMEV_STAGING_ACCEPTED }}
+          PMEV_STAGING_ORIGIN: ${{ vars.PMEV_STAGING_ORIGIN }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/dev ]]
+          [[ "$PMEV_STAGING_ENABLED" == true && "$PMEV_STAGING_ACCEPTED" == true ]]
+          [[ "$PROOFMESH_STAGING_ORIGIN" == "$PMEV_STAGING_ORIGIN" ]]
+          label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+          [[ "$PROOFMESH_STAGING_ORIGIN" =~ ^https://$label(\.$label)*(:[0-9]{1,5})?$ ]]
+          host_port=${PROOFMESH_STAGING_ORIGIN#https://}
+          if [[ "$host_port" == *:* ]]; then
+            port=${host_port##*:}
+            (( 10#$port >= 1 && 10#$port <= 65535 ))
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pmev-staging
+          path: ${{ runner.temp }}/release/
+      - name: Reject superseded dev builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)
+          [[ "$GITHUB_SHA" == "$head" ]]
+      - name: Stream verified archive to the staging forced command
+        env:
+          PMEV_STAGING_HOST: ${{ secrets.PMEV_STAGING_HOST }}
+          PMEV_STAGING_PORT: ${{ secrets.PMEV_STAGING_PORT }}
+          PMEV_STAGING_USER: ${{ secrets.PMEV_STAGING_USER }}
+          PMEV_STAGING_SSH_KEY: ${{ secrets.PMEV_STAGING_SSH_KEY }}
+          PMEV_STAGING_SSH_KNOWN_HOSTS: ${{ secrets.PMEV_STAGING_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          archive=pmev-staging.tar.gz
+          read -r digest filename < "$archive.sha256"
+          [[ "$filename" == "$archive" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          sha256sum --check --strict "$archive.sha256"
+          [[ "$PMEV_STAGING_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$PMEV_STAGING_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$PMEV_STAGING_PORT" =~ ^[0-9]{1,5}$ ]]
+          (( 10#$PMEV_STAGING_PORT >= 1 && 10#$PMEV_STAGING_PORT <= 65535 ))
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "${PMEV_STAGING_SSH_KEY:?}" | tr -d '\r' > "$keys/key"
+          printf '%s\n' "${PMEV_STAGING_SSH_KNOWN_HOSTS:?}" | tr -d '\r' > "$keys/known_hosts"
+          ssh -T -F /dev/null -i "$keys/key" -p "$PMEV_STAGING_PORT" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$keys/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "$PMEV_STAGING_USER@$PMEV_STAGING_HOST" \
+            "$GITHUB_SHA $digest $PROOFMESH_STAGING_ORIGIN" < "$archive"

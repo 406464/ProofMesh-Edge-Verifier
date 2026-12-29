@@ -1,0 +1,35 @@
+[Unit]
+Description=ProofMesh staging edge candidate (L1)
+After=network.target
+
+[Service]
+User=pmev-staging-server
+StateDirectory=pmev-staging-server
+StateDirectoryMode=0700
+EnvironmentFile=/etc/pmev-staging/server.env
+Environment=PM_VERIFY_STATE=/var/lib/pmev-staging-server
+Environment=PM_VERIFY_BIND=127.0.0.1:19791
+Environment=PM_VERIFY_CAPABILITY=lean4:l1
+Environment=PM_VERIFY_HOLD_QUARANTINE_NOTICES=1
+Environment=PM_VERIFY_HOST_URL=http://127.0.0.1:8788
+Environment=PM_VERIFY_EDGE_BIND=127.0.0.1:19792
+Environment=PM_VERIFY_ADMIN_BIND=127.0.0.1:19793
+Environment=PM_VERIFY_EDGE_ENVIRONMENTS=/etc/pmev-staging/environments.json
+Environment=PM_VERIFY_EDGE_PACK_TRUST_ROOT=/etc/pmev-staging/pack-trust.json
+Environment=PM_VERIFY_CENTRAL_REVIEW=/etc/pmev-staging/central.json
+ExecStart=/opt/pmev-staging/current/bin/pmev-server
+Delegate=yes
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=960
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
