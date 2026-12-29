@@ -33,8 +33,8 @@ use pmev_store::{
     PRIORITY_NORMAL,
 };
 use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::{timeout, Instant};
@@ -151,15 +151,98 @@ pub struct ReportedCapacity {
     pub effective_kinds: Vec<String>,
     pub trusted: bool,
     pub expires_at_ms: u64,
+    pub expired: bool,
+    /// A center-side drain takes effect immediately, while the worker's next
+    /// heartbeat may still be in flight. Keep it separate from the worker's
+    /// own reason so a stale `ok` report cannot add headroom after drain.
+    pub center_draining: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct CapacityReports {
-    entries: Arc<Mutex<HashMap<String, ReportedCapacity>>>,
+    inner: Arc<Mutex<CapacityReportsInner>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CapacityReportsInner {
+    reports: HashMap<String, ReportedCapacity>,
+    expired_workers: HashSet<String>,
+    // A heartbeat may lift only the drain it observed before reading trust.
+    center_draining: HashMap<String, u64>,
+    next_generation: u64,
+}
+
+impl CapacityReportsInner {
+    fn set_center_draining(&mut self, worker_id: &str, draining: bool) {
+        if draining {
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.center_draining
+                .insert(worker_id.to_owned(), self.next_generation);
+        } else {
+            self.center_draining.remove(worker_id);
+        }
+        if let Some(entry) = self.reports.get_mut(worker_id) {
+            entry.center_draining = draining;
+        }
+    }
+
+    pub(crate) fn lift_center_draining(&mut self, worker_id: &str) {
+        self.set_center_draining(worker_id, false);
+    }
+
+    pub(crate) fn report(
+        &mut self,
+        worker_id: &str,
+        report: CapacityReport,
+        effective_kinds: Vec<String>,
+        trusted: bool,
+        now_ms: u64,
+    ) {
+        self.expired_workers.remove(worker_id);
+        self.reports.insert(
+            worker_id.to_owned(),
+            ReportedCapacity {
+                report,
+                effective_kinds,
+                trusted,
+                expires_at_ms: now_ms.saturating_add(CapacityReports::LEASE_MS),
+                center_draining: self.center_draining.contains_key(worker_id),
+                expired: false,
+            },
+        );
+    }
+
+    pub(crate) fn clear(&mut self, worker_id: &str) {
+        if !self.center_draining.contains_key(worker_id) {
+            self.reports.remove(worker_id);
+            self.expired_workers.remove(worker_id);
+        }
+    }
 }
 
 impl CapacityReports {
     const LEASE_MS: u64 = 30_000;
+    const RETAIN_EXPIRED_MS: u64 = 5 * 60_000;
+
+    fn lock(&self) -> MutexGuard<'_, CapacityReportsInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn drain_generation(&self, worker_id: &str) -> Option<u64> {
+        self.lock().center_draining.get(worker_id).copied()
+    }
+
+    /// Do not hold the lock across the trust lookup. If a newer drain
+    /// arrived during that lookup, ignore the stale healthy response.
+    pub(crate) fn after_trust_check(
+        &self,
+        worker_id: &str,
+        observed_drain: Option<u64>,
+    ) -> Option<MutexGuard<'_, CapacityReportsInner>> {
+        let inner = self.lock();
+        let current = inner.center_draining.get(worker_id).copied();
+        (current.is_none() || current == observed_drain).then_some(inner)
+    }
 
     pub fn report(
         &self,
@@ -169,41 +252,65 @@ impl CapacityReports {
         trusted: bool,
         now_ms: u64,
     ) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.insert(
-            worker_id.to_owned(),
-            ReportedCapacity {
-                report,
-                effective_kinds,
-                trusted,
-                expires_at_ms: now_ms.saturating_add(Self::LEASE_MS),
-            },
-        );
+        self.lock()
+            .report(worker_id, report, effective_kinds, trusted, now_ms);
+    }
+
+    pub fn set_center_draining(&self, worker_id: &str, draining: bool) {
+        self.lock().set_center_draining(worker_id, draining);
+    }
+
+    pub fn lift_center_draining(&self, worker_id: &str) {
+        self.lock().lift_center_draining(worker_id);
     }
 
     pub fn clear(&self, worker_id: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(worker_id);
+        self.lock().clear(worker_id);
+    }
+
+    pub fn expired(&self, worker_id: &str) -> bool {
+        self.lock().expired_workers.contains(worker_id)
     }
 
     pub fn get(&self, worker_id: &str, now_ms: u64) -> Option<ReportedCapacity> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if entries
-            .get(worker_id)
-            .is_some_and(|entry| entry.expires_at_ms <= now_ms)
-        {
-            entries.remove(worker_id);
-            return None;
+        self.for_claim(worker_id, now_ms).0
+    }
+
+    /// Read capacity and the admission block together, including drains before
+    /// the first negotiated report and expiry after detail eviction.
+    pub(crate) fn for_claim(
+        &self,
+        worker_id: &str,
+        now_ms: u64,
+    ) -> (Option<ReportedCapacity>, bool) {
+        let mut inner = self.lock();
+        let report = inner.reports.get(worker_id);
+        if report.is_some_and(|entry| entry.expires_at_ms <= now_ms) {
+            if !inner.expired_workers.contains(worker_id) {
+                inner.expired_workers.insert(worker_id.to_owned());
+            }
+            return (None, true);
         }
-        entries.get(worker_id).cloned()
+        let blocked = inner.center_draining.contains_key(worker_id)
+            || inner.expired_workers.contains(worker_id);
+        (report.cloned(), blocked)
     }
 
     pub fn snapshot(&self, now_ms: u64) -> HashMap<String, ReportedCapacity> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|_, entry| entry.expires_at_ms > now_ms);
-        entries.clone()
+        let mut inner = self.lock();
+        let CapacityReportsInner {
+            reports,
+            expired_workers,
+            ..
+        } = &mut *inner;
+        reports.retain(|worker_id, entry| {
+            entry.expired = entry.expires_at_ms <= now_ms;
+            if entry.expired && !expired_workers.contains(worker_id) {
+                expired_workers.insert(worker_id.clone());
+            }
+            entry.expires_at_ms.saturating_add(Self::RETAIN_EXPIRED_MS) > now_ms
+        });
+        reports.clone()
     }
 }
 
@@ -231,6 +338,9 @@ pub struct LaneState {
     status_waiters: Arc<StatusWaiters>,
     /// Bounds concurrent `/v1/status` long-polls per lane.
     long_poll_slots: Semaphore,
+    /// Stable pool ordering used by `/v1/stats` to expose every lane's queue
+    /// counts without making the lane selected by the URL special.
+    lane_ids: Vec<String>,
     /// Exits parked `/v1/status` long-polls immediately on server shutdown.
     shutdown: watch::Receiver<bool>,
 }
@@ -262,7 +372,7 @@ impl LaneState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_pool(
+    pub fn for_pool(
         config: &LaneConfig,
         lanes: &[LaneConfig],
         store: Store,
@@ -300,6 +410,7 @@ impl LaneState {
             settle,
             status_waiters,
             long_poll_slots: Semaphore::new(MAX_STATUS_LONG_POLLS),
+            lane_ids: lanes.iter().map(|lane| lane.id.clone()).collect(),
             shutdown,
         })
     }
@@ -758,6 +869,9 @@ struct WorkerRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     capacity_expires_at: Option<u64>,
     jobs_reported: bool,
+    /// Completion history is not persisted by this API. Keep this explicit so
+    /// consumers do not interpret the zero canary counters as collected data.
+    historical_counters: &'static str,
     canary_passed: u64,
     canary_failed: u64,
     quarantined: bool,
@@ -788,8 +902,25 @@ struct StatsAnswer {
     queued_draft_jobs: u64,
     leased_jobs: u64,
     jobs_reported: bool,
+    historical_counters: &'static str,
     workers_truncated: bool,
+    worker_details_total: u64,
+    worker_details_returned: u64,
+    worker_details_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_details_truncation_reason: Option<&'static str>,
+    lanes: Vec<LaneSummary>,
     workers: Vec<WorkerRow>,
+}
+
+#[derive(Serialize)]
+struct LaneSummary {
+    lane_id: String,
+    formal_queued: u64,
+    formal_leased: u64,
+    draft_queued: u64,
+    draft_leased: u64,
+    active_jobs: u64,
 }
 
 async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
@@ -811,7 +942,19 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
                 )
                 .map_err(store_error)?;
             let capacities = reader.metrics.capacity_reports().snapshot(now);
-            encode_stats(stats_answer(&reader, stats, now, &capacities))
+            let mut lanes = Vec::with_capacity(reader.lane_ids.len());
+            for lane_id in &reader.lane_ids {
+                let lane_stats = reader.store.lane_stats(lane_id, now).map_err(store_error)?;
+                lanes.push(LaneSummary {
+                    lane_id: lane_id.clone(),
+                    formal_queued: lane_stats.formal.queued,
+                    formal_leased: lane_stats.formal.leased,
+                    draft_queued: lane_stats.draft.queued,
+                    draft_leased: lane_stats.draft.leased,
+                    active_jobs: lane_stats.active_by_worker.values().sum(),
+                });
+            }
+            encode_stats(stats_answer(&reader, stats, now, &capacities, lanes))
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
@@ -824,11 +967,14 @@ fn stats_answer(
     stats: HostStats,
     now: u64,
     capacities: &HashMap<String, ReportedCapacity>,
+    lanes: Vec<LaneSummary>,
 ) -> StatsAnswer {
-    let capacity_partial = stats
-        .capacity_workers
-        .iter()
-        .any(|worker| worker.owned && worker.ready && !capacities.contains_key(&worker.worker_id));
+    let capacity_partial = stats.capacity_workers.iter().any(|worker| {
+        worker.ready
+            && capacities
+                .get(&worker.worker_id)
+                .is_none_or(|capacity| capacity.expired)
+    });
     let mut capacity_known = false;
     let mut max_concurrency = 0u64;
     let mut free_slots = 0u64;
@@ -837,11 +983,7 @@ fn stats_answer(
     let mut headroom = 0u64;
     let mut trusted_workers = 0u64;
     let mut draft_workers = 0u64;
-    for worker in stats
-        .capacity_workers
-        .iter()
-        .filter(|worker| worker.owned && worker.ready)
-    {
+    for worker in stats.capacity_workers.iter().filter(|worker| worker.ready) {
         let Some(capacity) = capacities.get(&worker.worker_id) else {
             continue;
         };
@@ -856,17 +998,17 @@ fn stats_answer(
             .iter()
             .any(|kind| kind != LeanLane::L1Draft.name());
         draft_workers += u64::from(has_draft);
-        if capacity.effective_kinds.is_empty() {
-            continue;
-        }
         let max = capacity
             .report
             .effective_slots
             .min(worker.cpu_logical_cores.clamp(1, 16));
         let max = u64::from(max);
+        max_concurrency = max_concurrency.saturating_add(max);
+        if capacity.effective_kinds.is_empty() {
+            continue;
+        }
         let free = reported_free(capacity, worker.active_lease_count, max);
         let formal_limited = lane.metrics.formal_limited(&worker.member_id);
-        max_concurrency = max_concurrency.saturating_add(max);
         if (capacity.trusted && has_trusted_kind && !formal_limited) || has_draft {
             free_slots = free_slots.saturating_add(free);
         }
@@ -880,6 +1022,12 @@ fn stats_answer(
     }
     let total_slots = stats.busy_slots.saturating_add(headroom);
     let workers_truncated = stats.total_workers > stats.workers.len() as u64;
+    let queued_trusted_jobs = lanes.iter().map(|lane| lane.formal_queued).sum();
+    let queued_draft_jobs = lanes.iter().map(|lane| lane.draft_queued).sum();
+    let leased_jobs = lanes
+        .iter()
+        .map(|lane| lane.formal_leased + lane.draft_leased)
+        .sum();
     let mut rows = Vec::with_capacity(stats.workers.len());
     for worker in stats.workers {
         let capacity = capacities
@@ -916,12 +1064,18 @@ fn stats_answer(
         available_trusted_slots: capacity_known.then_some(trusted_free),
         available_draft_slots: capacity_known.then_some(draft_free),
         capacity_partial,
-        queued_jobs: stats.formal.queued + stats.draft.queued,
-        queued_trusted_jobs: stats.formal.queued,
-        queued_draft_jobs: stats.draft.queued,
-        leased_jobs: stats.formal.leased + stats.draft.leased,
+        queued_jobs: queued_trusted_jobs + queued_draft_jobs,
+        queued_trusted_jobs,
+        queued_draft_jobs,
+        leased_jobs,
         jobs_reported: false,
+        historical_counters: "uncollected",
         workers_truncated,
+        worker_details_total: stats.total_workers,
+        worker_details_returned: rows.len() as u64,
+        worker_details_truncated: workers_truncated,
+        worker_details_truncation_reason: workers_truncated.then_some("row_limit"),
+        lanes,
         workers: rows,
     }
 }
@@ -934,7 +1088,7 @@ fn center_capacity(worker: &WorkerRecord, capacity: &ReportedCapacity) -> u16 {
 }
 
 fn reported_free(capacity: &ReportedCapacity, active_leases: u64, max: u64) -> u64 {
-    if capacity.effective_kinds.is_empty() {
+    if capacity.center_draining || capacity.expired || capacity.effective_kinds.is_empty() {
         return 0;
     }
     let newly_active = active_leases.saturating_sub(u64::from(capacity.report.active_slots));
@@ -1000,7 +1154,11 @@ fn worker_row(
         }
     });
     let capacity_reason = known_capacity.map(|capacity| {
-        if formal_limited && has_trusted_kind {
+        if capacity.expired {
+            "heartbeat_expired".to_owned()
+        } else if capacity.center_draining {
+            "draining".to_owned()
+        } else if formal_limited && has_trusted_kind {
             "formal_limited".to_owned()
         } else if effective_kinds.is_empty() {
             "no_effective_kind".to_owned()
@@ -1041,6 +1199,7 @@ fn worker_row(
         capacity_expires_at: known_capacity.map(|capacity| capacity.expires_at_ms / 1_000),
         // This server does not maintain complete per-worker completion history.
         jobs_reported: false,
+        historical_counters: "uncollected",
         canary_passed: worker.canary_passed.into(),
         canary_failed: worker.canary_failed.into(),
         quarantined,
@@ -1060,7 +1219,30 @@ fn encode_stats(mut answer: StatsAnswer) -> Result<Vec<u8>, ApiError> {
             return Err(ApiError::INTERNAL);
         }
         answer.workers_truncated = true;
+        answer.worker_details_truncated = true;
+        answer.worker_details_truncation_reason = Some("byte_limit");
         let keep = answer.workers.len() * (MAX_RESPONSE_BYTES - 1) / bytes.len();
         answer.workers.truncate(keep.min(answer.workers.len() - 1));
+        answer.worker_details_returned = answer.workers.len() as u64;
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::CapacityReports;
+
+    #[test]
+    fn stale_trust_check_cannot_lift_a_new_or_reissued_drain() {
+        let reports = CapacityReports::default();
+        let worker = "worker";
+        let healthy = reports.drain_generation(worker);
+        reports.set_center_draining(worker, true);
+        assert!(reports.after_trust_check(worker, healthy).is_none());
+
+        let first = reports.drain_generation(worker);
+        reports.lift_center_draining(worker);
+        reports.set_center_draining(worker, true);
+        assert!(reports.after_trust_check(worker, first).is_none());
+        assert!(reports.for_claim(worker, 0).1);
     }
 }

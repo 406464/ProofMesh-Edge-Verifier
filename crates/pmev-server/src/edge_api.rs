@@ -901,6 +901,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             &served,
             hooks.checkers,
             metrics.clone(),
+            metrics.capacity_reports(),
             judge.clone(),
         )
         .with_p2p(p2p.clone()),
@@ -1692,6 +1693,7 @@ async fn heartbeat(
         .unwrap_or_default();
     let capacity_reports = edge.metrics.capacity_reports();
     let capacity_worker_id = caller.identity.worker_id.clone();
+    let observed_drain = capacity_reports.drain_generation(&capacity_worker_id);
     let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
@@ -1772,9 +1774,19 @@ async fn heartbeat(
     })
     .await?;
     let now = now_ms();
-    if state.is_some() && state != Some(TrustState::Quarantined) {
+    let drain = if state == Some(TrustState::Quarantined) {
+        capacity_reports.set_center_draining(&capacity_worker_id, true);
+        true
+    } else if state.is_none() {
+        capacity_reports.clear(&capacity_worker_id);
+        false
+    } else if let Some(mut capacities) =
+        capacity_reports.after_trust_check(&capacity_worker_id, observed_drain)
+    {
+        // Publish the DB-confirmed release and the fresh offer together.
+        capacities.lift_center_draining(&capacity_worker_id);
         if let Some(report) = capacity_report {
-            capacity_reports.report(
+            capacities.report(
                 &capacity_worker_id,
                 report,
                 capacity_kinds,
@@ -1782,12 +1794,14 @@ async fn heartbeat(
                 now,
             );
         } else {
-            capacity_reports.clear(&capacity_worker_id);
+            capacities.clear(&capacity_worker_id);
         }
+        false
     } else {
-        capacity_reports.clear(&capacity_worker_id);
-    }
-    if state.is_none() || state == Some(TrustState::Quarantined) {
+        // A newer quarantine took precedence over this heartbeat.
+        true
+    };
+    if state.is_none() || drain {
         edge.p2p.remove(&worker_id_p2p);
     } else {
         edge.p2p
@@ -1804,7 +1818,7 @@ async fn heartbeat(
     let prewarm = &edge.prewarm[..edge.prewarm.len().min(prewarm_cap)];
     let mut response = message(&heartbeat_answer(
         // The only thing a node learns about its standing.
-        state == Some(TrustState::Quarantined),
+        drain,
         state.is_none(),
         advice,
         prewarm,
@@ -1847,7 +1861,7 @@ async fn claim(
         blocking(&edge.reads, move || {
             let now = now_ms();
             let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
-            let capacity = capacity_reports.get(&worker_id, now);
+            let (capacity, blocked) = capacity_reports.for_claim(&worker_id, now);
             let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
             let invalid = store.invalid_certificates(&member_id, since)?;
             let pending_certs = store.pending_certificates(&member_id)?;
@@ -1862,10 +1876,32 @@ async fn claim(
                     .faults
                     .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
             let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
+            let active = store.active_leases(&worker_id, now)?;
             let cpu_slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
-            let slots = capacity.map_or(cpu_slots, |capacity| {
-                cpu_slots.min(u32::from(capacity.report.effective_slots))
-            });
+            let slots = if blocked {
+                0
+            } else {
+                capacity.map_or(cpu_slots, |capacity| {
+                    let effective = cpu_slots.min(u32::from(capacity.report.effective_slots));
+                    // The worker report is a snapshot. Discount leases acquired
+                    // after that snapshot, then use the remaining reported offer
+                    // as the center-side safety ceiling. This prevents a paused,
+                    // draining, or memory-starved worker from receiving a new
+                    // lease while retaining the independent CPU ceiling.
+                    let newly_active =
+                        u64::from(active).saturating_sub(u64::from(capacity.report.active_slots));
+                    let available = if capacity.report.capacity_reason != "ok" {
+                        0
+                    } else {
+                        u64::from(capacity.report.available_slots).saturating_sub(newly_active)
+                    };
+                    effective.min(
+                        u64::from(active)
+                            .saturating_add(available)
+                            .min(u64::from(u32::MAX)) as u32,
+                    )
+                })
+            };
             let in_slow_or_cooldown =
                 invalid > 0 || faulty || fault_status.unconfirmed_timeouts > 0 || has_recent_faults;
             // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
@@ -1896,7 +1932,6 @@ async fn claim(
             } else {
                 BASE_MAX_PENDING_CERTS
             };
-            let active = store.active_leases(&worker_id, now)?;
             Ok((
                 record,
                 active,
