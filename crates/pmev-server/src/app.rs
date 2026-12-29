@@ -129,6 +129,29 @@ pub fn lane_signer(state_dir: &Path, lane: &LaneConfig) -> Result<ReceiptSigner,
     )
 }
 
+// Invalidate conservatively on deployment changes, including a toolchain
+// replacement under an unchanged environment ID. Never hash signed URLs.
+pub(crate) fn resource_runtime(
+    environments: &std::collections::BTreeMap<String, edge_api::EdgeEnvironment>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for (name, env) in environments {
+        for field in [name, &env.toolchain] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field);
+        }
+        for packs in [&env.base_packs, &env.extension_packs] {
+            digest.update((packs.len() as u64).to_be_bytes());
+            for pack in packs {
+                digest.update((pack.bao_root.len() as u64).to_be_bytes());
+                digest.update(&pack.bao_root);
+            }
+        }
+    }
+    digest.finalize().into()
+}
+
 pub async fn start(
     config: ServerConfig,
     shutdown: watch::Receiver<bool>,
@@ -142,9 +165,11 @@ pub async fn start(
     }
     let mut options = StoreOptions {
         job_limit_ms: u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX),
+        resource_backoff_ms: u64::try_from(config.resource_backoff.as_millis()).unwrap_or(u64::MAX),
         ..StoreOptions::default()
     };
     if let Some(edge) = &config.edge {
+        options.resource_runtime = resource_runtime(&edge.environments);
         options.max_unstarted_ms =
             u64::try_from(edge.max_unstarted.as_millis()).unwrap_or(options.max_unstarted_ms);
     }

@@ -809,6 +809,10 @@ impl Scheduler {
             self.note_custody(&worker, false);
         }
 
+        let offers: Vec<_> = seekers
+            .iter()
+            .map(|s| (s.demand.worker_id.as_str(), s.demand.memory_cap_mb))
+            .collect();
         let mut picks = Vec::new();
         let mut taken: HashSet<(String, String)> = HashSet::new();
         let mut ends: HashMap<&str, WaitingCursor> = HashMap::new();
@@ -832,7 +836,9 @@ impl Scheduler {
                         None => continue,
                     },
                 };
-                let page = self.store.waiting_jobs(lane, after, PAGE, now_ms)?;
+                let mut page = self.store.waiting_jobs(lane, after, PAGE, now_ms)?;
+                self.store
+                    .mark_resource_backoffs(&mut page, &offers, now_ms)?;
                 let more = page.len() == PAGE as usize;
                 let end = page.last().filter(|_| more).map(|job| job.cursor);
                 match end {

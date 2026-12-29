@@ -689,3 +689,90 @@ fn malformed_cache_reports_do_no_harm() {
         assert!(state.router.wants_baseline(&b.worker_id));
     }
 }
+
+#[test]
+fn legacy_low_peak_t4_stops_after_two_trusted_runs_without_a_promotion() {
+    let rig = Rig::new();
+    let mut a = node(1, T4);
+    a.trusted = true;
+    a.memory_cap_mb = 12_288;
+    let mut b = node(2, T4);
+    b.memory_cap_mb = a.memory_cap_mb;
+    rig.join(&a);
+    rig.join(&b);
+    rig.leaf("legacy", "env-a");
+    let mut ids = HashSet::new();
+    for (i, worker) in [&b, &a, &a].into_iter().enumerate() {
+        let claimed = rig.claim(worker, "legacy").unwrap();
+        let lease = claimed.lease.lease_ref();
+        assert!(ids.insert(lease.lease_id.clone()));
+        assert_eq!(lease.attempt, 1);
+        rig.store
+            .start(&lease, &worker.worker_id, 90_000, rig.now())
+            .unwrap();
+        rig.wait(50_000);
+        let held = rig.store.find_lease(&lease.lease_id).unwrap().unwrap();
+        assert_eq!(held.memory_cap_mb, 12_288);
+        let report = rig
+            .scheduler
+            .resource_report(
+                &held,
+                &worker.worker_id,
+                worker.trusted,
+                &OomReport {
+                    trigger: OomTrigger::MemoryMax,
+                    peak_rss_mb: 9791,
+                    peak_zram_mb: 0,
+                    samples: vec![],
+                },
+            )
+            .unwrap();
+        let reply = rig
+            .store
+            .submit(
+                Submission {
+                    digest: hex::encode(Sha256::digest(&lease.lease_id)),
+                    lease,
+                    worker_id: worker.worker_id.clone(),
+                    report,
+                },
+                rig.now(),
+            )
+            .unwrap();
+        if i < 2 {
+            assert!(matches!(reply.outcome, SubmitOutcome::Escalated { .. }));
+        } else {
+            assert_eq!(
+                reply.outcome,
+                SubmitOutcome::NeedsReceipt {
+                    outcome: pmev_contract::pm_v1::Outcome::InfraFault,
+                    failure_class: pmev_contract::pm_v1::FailureClass::ResourceLimit,
+                }
+            );
+        }
+        rig.wait(31_000);
+    }
+    assert_eq!(ids.len(), 3);
+    assert!(rig.claim(&a, "legacy").is_none());
+    let job = rig.store.job(LANE, "legacy").unwrap().unwrap();
+    assert_eq!((job.attempts, job.oom_escalations), (1, 0));
+}
+
+#[test]
+fn runtime_key_tracks_toolchains_and_pack_contents_not_urls() {
+    use crate::app::resource_runtime;
+    let mut envs = environments();
+    let base = resource_runtime(&envs);
+    envs.get_mut("env-a").unwrap().base_packs[0]
+        .r2_url
+        .push_str("?updated");
+    assert_eq!(resource_runtime(&envs), base);
+    envs.get_mut("env-a").unwrap().toolchain.push_str("-new");
+    let changed = resource_runtime(&envs);
+    assert_ne!(changed, base);
+    envs.get_mut("env-a")
+        .unwrap()
+        .extension_packs
+        .push(pack(4, 100));
+    assert_ne!(resource_runtime(&envs), changed);
+}

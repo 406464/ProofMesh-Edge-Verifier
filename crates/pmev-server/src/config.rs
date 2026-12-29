@@ -147,6 +147,8 @@ pub struct ServerConfig {
     /// How long a formal job is retried after a fault, counted from its enqueueing.
     /// Then it ends with a signed fault. Jobs nobody started are not affected.
     pub job_limit: Duration,
+    /// Delay new formal work after comparable trusted resource failures.
+    pub resource_backoff: Duration,
 }
 
 const DEFAULT_BIND: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8791);
@@ -247,6 +249,11 @@ impl ServerConfig {
             retention,
             deliver_quarantine,
             job_limit: Duration::from_secs(job_limit),
+            resource_backoff: Duration::from_secs(env.number(
+                "PM_VERIFY_RESOURCE_BACKOFF_SECS",
+                0..=86_400,
+                900,
+            )?),
         };
         config.check_isolation(allow_non_loopback)?;
         Ok(config)
@@ -692,6 +699,20 @@ mod tests {
         assert!(config.admin.is_none() && config.callback.is_none());
         assert!(config.retention.is_none(), "verdicts are kept");
         assert!(config.deliver_quarantine);
+    }
+
+    #[test]
+    fn resource_backoff_is_bounded_and_can_be_bypassed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = base(dir.path());
+        let key = "PM_VERIFY_RESOURCE_BACKOFF_SECS";
+        assert_eq!(load(&vars).unwrap().resource_backoff.as_secs(), 900);
+        for seconds in [0, 17, 86_400] {
+            vars.insert(key.into(), seconds.to_string());
+            assert_eq!(load(&vars).unwrap().resource_backoff.as_secs(), seconds);
+        }
+        vars.insert(key.into(), "86401".into());
+        rejects(&vars, key);
     }
 
     #[test]
