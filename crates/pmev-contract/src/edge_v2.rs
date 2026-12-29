@@ -64,10 +64,35 @@ pub const KPROOF_UPLOAD_SHA256_HEADER: &str = "x-amz-meta-sha256";
 pub const HEADER_PRIVATE_PACKS: &str = "x-pmev-private-packs";
 pub const PRIVATE_PACKS_R2_GET_V1: &str = "r2-get-v1";
 
+/// Optional claim filter. With no header both classes are eligible (legacy or single slot).
+/// The offer still determines the lease and sandbox cap in either class.
+pub const HEADER_MEMORY_CLASS: &str = "x-pmev-memory-class";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryClass {
+    Split,
+    Whole,
+}
+
+impl MemoryClass {
+    pub const fn header(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Whole => "whole",
+        }
+    }
+}
+
 /// Zero-breakage HTTP response header advertising accepted `.kproof` blob encodings
 /// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).
 pub const HEADER_ACCEPT_KPROOF_ENCODING: &str = "x-pmev-accept-kproof-encoding";
 pub const ACCEPT_KPROOF_ENCODINGS_VALUE: &str = "identity, zstd, kproof_z2";
+/// Heartbeat capacity reports are sent in an HTTP header after this opt-in is
+/// advertised. The JSON heartbeat body stays compatible with older nodes.
+pub const HEADER_ACCEPT_CAPACITY_REPORT: &str = "x-pmev-accept-capacity-report";
+pub const ACCEPT_CAPACITY_REPORT_VALUE: &str = "v1";
+pub const HEADER_CAPACITY_REPORT: &str = "x-pmev-capacity-report";
+pub const MAX_CAPACITY_REPORT_BYTES: usize = 4 * 1024;
 /// Minimum raw `.kproof` size (TCP IW10 crossing point) at which `KproofZ2` is enabled on WAN.
 pub const KPROOF_Z2_MIN_BYTES: u64 = 32 * 1024;
 
@@ -640,6 +665,58 @@ edge_message!(HeartbeatRequest, 2 * 1024 * 1024, |m| {
         "trust_root_version must be >= 1",
     )
 });
+
+/// Optional, negotiated capacity extension carried on the heartbeat request
+/// header so older strict JSON decoders continue to accept the base message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityReport {
+    /// The worker's configured slot ceiling before CPU and runtime limits.
+    pub configured_slots: u16,
+    /// Slots the running worker can actually schedule concurrently.
+    pub effective_slots: u16,
+    /// Locally running tasks at the same snapshot as `available_slots`.
+    pub active_slots: u16,
+    /// Slots currently free under the same local admission and memory budget.
+    pub available_slots: u16,
+    /// Capabilities the engine can execute now.
+    pub capabilities: BTreeSet<String>,
+    /// Ready Lean toolchains, in the same format as [`ClaimRequest::toolchains`].
+    pub toolchains: BTreeSet<String>,
+    /// Whether the worker can use negotiated private-pack grants.
+    pub private_packs: bool,
+    /// Why local capacity is zero or available (`ok` when available).
+    pub capacity_reason: String,
+}
+
+impl CapacityReport {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        check(
+            (1..=1_024).contains(&self.configured_slots)
+                && (1..=1_024).contains(&self.effective_slots)
+                && self.effective_slots <= self.configured_slots
+                && self.active_slots <= self.effective_slots
+                && self.available_slots <= self.effective_slots - self.active_slots,
+            "invalid capacity slots",
+        )?;
+        check(
+            self.capabilities.len() <= 16
+                && self.capabilities.iter().all(|c| is_valid_identifier(c)),
+            "invalid capacity capabilities",
+        )?;
+        check(
+            self.toolchains.len() <= MAX_CLAIM_TOOLCHAINS
+                && self.toolchains.iter().all(|t| is_valid_lean_toolchain(t)),
+            "invalid capacity toolchains",
+        )?;
+        check(
+            !self.capacity_reason.is_empty()
+                && self.capacity_reason.len() <= 64
+                && is_valid_identifier(&self.capacity_reason),
+            "invalid capacity reason",
+        )
+    }
+}
 
 /// Canonical URL for the signed trust root rotation document of `version`.
 pub fn trust_root_rotation_url(base_url: &str, version: u64) -> String {

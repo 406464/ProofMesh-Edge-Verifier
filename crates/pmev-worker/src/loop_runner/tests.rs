@@ -595,6 +595,44 @@ pub(crate) fn quick() -> Settings {
     }
 }
 
+#[test]
+fn capacity_report_tracks_cpu_pause_and_drain_gates() {
+    let center = Center::new();
+    let engine = FakeEngine::new(|_, _| passed());
+    let host = FakeHost::default();
+    let shutdown = AtomicBool::new(false);
+    let mut node = profile();
+    node.cpu_logical_cores = 2;
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        node,
+        Settings {
+            slots: 4,
+            ..quick()
+        },
+        &shutdown,
+    );
+
+    let ready = runner.capacity_report();
+    assert_eq!(ready.configured_slots, 4);
+    assert_eq!(ready.effective_slots, 2);
+    assert!(ready.available_slots > 0 && ready.available_slots <= 2);
+    assert_eq!(ready.capacity_reason, "ok");
+
+    runner.pause_claims(true);
+    let paused = runner.capacity_report();
+    assert_eq!(paused.available_slots, 0);
+    assert_eq!(paused.capacity_reason, "paused");
+
+    runner.pause_claims(false);
+    lock(&runner.admission).draining = true;
+    let draining = runner.capacity_report();
+    assert_eq!(draining.available_slots, 0);
+    assert_eq!(draining.capacity_reason, "draining");
+}
+
 /// 运行 `body`，结束（或 panic）时要求退出，并等运行器收尾。
 pub(crate) fn drive<E: JobEngine>(
     center: &Center,
@@ -799,9 +837,9 @@ fn home_offers_split_only_when_both_jobs_fit() {
         (16_384, 12_048, 2, 3_072, 3_072),
         (16_384, 12_047, 2, 6_143, 0),
         (16_384, 12_000, 2, 6_120, 0),
-        (32_768, 32_768, 4, 16_384, 0),
-        (65_536, 65_536, 4, 32_768, 0),
-        (131_072, 131_072, 4, 65_536, 0),
+        (32_768, 32_768, 4, 4_096, 4_096),
+        (65_536, 65_536, 4, 8_192, 8_192),
+        (131_072, 131_072, 4, 16_384, 16_384),
     ] {
         let host = FakeHost {
             total_mb: AtomicU64::new(total.into()),
@@ -826,9 +864,12 @@ fn home_offers_split_only_when_both_jobs_fit() {
         let offer = runner.claim_offer(false);
         assert_eq!(center_cap(&node, offer.free_ram_mb), first);
         assert_eq!(offer.split, second != 0);
-        assert_eq!(runner.claim_offer(true).cap_mb, first + second);
+        assert_eq!(
+            runner.claim_offer(true).cap_mb,
+            first + second * u32::from(slots - 1)
+        );
         if !offer.split {
-            // 单槽、8 GiB、可用额度不足或较高档位，不因另一个小预留而触发排空。
+            // 单槽、8 GiB 或可用额度不足，不因另一个小预留而触发排空。
             let _small = runner.reserve(256).unwrap();
             assert!(!runner.claim_offer(false).split);
         }
@@ -837,7 +878,9 @@ fn home_offers_split_only_when_both_jobs_fit() {
         assert_eq!(rest.cap_mb, second);
         assert_eq!(rest.split, second != 0);
         if second > 0 {
-            let _second = runner.reserve(second).unwrap();
+            let _rest: Vec<_> = (1..slots)
+                .map(|_| runner.reserve(second).unwrap())
+                .collect();
             assert_eq!(runner.claim_offer(false).cap_mb, 0);
         }
     }
@@ -884,7 +927,15 @@ fn an_empty_split_poll_gets_one_full_budget_poll_then_splits_again() {
                 .map(|claim| center_cap(&node, claim.free_ram_mb))
                 .collect();
             assert_eq!(caps, [4_096, 8_192, 4_096]);
-            assert!(inner.claims.iter().all(|claim| claim.wait_secs == 1));
+            assert_eq!(
+                inner
+                    .claims
+                    .iter()
+                    .take(3)
+                    .map(|claim| claim.wait_secs)
+                    .collect::<Vec<_>>(),
+                [1, 0, 1]
+            );
             assert_eq!(inner.peak_claims, 1);
         });
     });
@@ -969,7 +1020,7 @@ fn sixteen_split_leases_drain_then_retry_a_full_offer_before_refilling() {
             assert_eq!(&offers[..16], &[(4_096, 2); 16]);
             for &(cap, wait) in &offers[16..18] {
                 assert_eq!(cap, 8_192);
-                assert!((MAX_CLAIM_WAIT_SECS - 4..=MAX_CLAIM_WAIT_SECS).contains(&wait));
+                assert_eq!(wait, 0);
             }
             assert_eq!(offers[18], (4_096, 2));
             assert_eq!(inner.starts[16].lease_id, job(101).lease.lease_id);

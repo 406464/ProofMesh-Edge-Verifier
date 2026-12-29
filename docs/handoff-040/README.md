@@ -1,5 +1,7 @@
 # ProofMesh 边缘验证与 BSD 社区迁移交接
 
+> 后续进展见[12 月 29 日路线图与验收清单](ROADMAP_20261229.md)。下方为原交接时的现场记录。
+
 **交接日为 2026 年 12 月 28 日。** 现场基线取自北京时间 00:41–00:44，代码基线为 [`74441ce`](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/commit/74441cea742531fa7aad9b80e514df875f40a567)。后续值班先取新快照，再按本页判断。下列计数仅覆盖试点指定样本。
 
 **二阶段最新验收。** 先看[当前状态](../STATUS.md)和[任务台账](BACKLOG.md)。[双分支重启与七类负例](../DAG_L2.md)、[本机接管和退版](PILOT_A.md)、[扩展包切换](../EXTENSION_REGISTRATION.md)已在本机验证。[西邮历史观察](../M7_SHADOW.md)尚有 4 条差异待复核。保留常驻试点与生产路由，未达到切流条件。

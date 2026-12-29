@@ -331,6 +331,8 @@ pub struct EdgeClient {
     /// Dynamic capability learned from `X-PMEV-Accept-Kproof-Encoding` on heartbeat/claim.
     /// Defaults to `false` for zero-breakage automatic downgrade on older Centers.
     accepts_kproof_z2: Arc<AtomicBool>,
+    /// The capacity extension is sent only after the latest heartbeat response opts in.
+    accepts_capacity_report: Arc<AtomicBool>,
     base: String,
     authorization: String,
     worker_id: String,
@@ -389,6 +391,7 @@ impl EdgeClient {
             data_agent: make_agent(),
             r2: None,
             accepts_kproof_z2: Arc::new(AtomicBool::new(false)),
+            accepts_capacity_report: Arc::new(AtomicBool::new(false)),
             base: url.as_str().trim_end_matches('/').to_owned(),
             authorization: format!("Bearer {}", token.expose()),
             worker_id: edge_worker_id(token.expose()),
@@ -416,28 +419,69 @@ impl EdgeClient {
         Arc::clone(&self.accepts_kproof_z2)
     }
 
-    pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatResponse, CallError> {
-        let reply = self.message(
+    pub fn heartbeat(
+        &self,
+        request: &HeartbeatRequest,
+        capacity: &CapacityReport,
+    ) -> Result<HeartbeatResponse, CallError> {
+        let body = encode(request)?;
+        let report = if self.accepts_capacity_report.load(Ordering::Relaxed) {
+            capacity
+                .validate()
+                .map_err(|error| CallError::Protocol(error.to_string()))?;
+            let value = serde_json::to_string(capacity)
+                .map_err(|_| CallError::Protocol("cannot encode capacity report".into()))?;
+            if value.len() > MAX_CAPACITY_REPORT_BYTES {
+                return Err(CallError::Protocol("capacity report is too large".into()));
+            }
+            Some(value)
+        } else {
+            None
+        };
+        let never_abort = AtomicBool::new(false);
+        let mut source = Abortable {
+            bytes: &body,
+            abort: &never_abort,
+        };
+        let reply = self.post_reader(
+            &self.control_agent,
             PATH_HEARTBEAT,
-            request,
+            "application/json",
+            body.len(),
+            &mut source,
+            CALL_TIMEOUT,
             CALL_TIMEOUT,
             HeartbeatResponse::MAX_BYTES,
+            report
+                .as_deref()
+                .map(|value| (HEADER_CAPACITY_REPORT, value)),
         )?;
         decode(&reply)
     }
 
-    /// 长轮询。没有任务时返回 `None`。
-    pub fn claim(&self, request: &ClaimRequest) -> Result<Option<Assigned>, CallError> {
+    /// 可由运行器在停机时中止请求体发送。已在服务端等待的响应仍由调用者用
+    /// 短时窗口等待，以便在响应携带租约时先退租再退出。
+    pub(crate) fn claim(
+        &self,
+        request: &ClaimRequest,
+        memory_class: Option<MemoryClass>,
+        abort: &AtomicBool,
+    ) -> Result<Option<Assigned>, CallError> {
         let wait = Duration::from_secs(request.wait_secs.into()) + CLAIM_GRACE;
         let body = encode(request)?;
-        let reply = self.post(
+        let reply = self.post_reader(
+            &self.control_agent,
             PATH_CLAIM,
             "application/json",
-            &body,
+            body.len(),
+            &mut Abortable {
+                bytes: &body,
+                abort,
+            },
             wait,
             CLAIM_BODY_TIMEOUT,
             ClaimAssignment::MAX_BYTES,
-            &AtomicBool::new(false),
+            memory_class.map(|class| (HEADER_MEMORY_CLASS, class.header())),
         )?;
         if reply.status == 204 {
             return Ok(None);
@@ -492,18 +536,31 @@ impl EdgeClient {
     }
 
     pub fn decline(&self, lease: &LeaseRef, reason: DeclineReason) -> Result<(), CallError> {
+        self.decline_with_timeout(lease, reason, RENEW_TIMEOUT)
+    }
+
+    /// 暂停、排空或退出时只尝试一次。message 的总超时是收发两段之和。
+    pub fn decline_promptly(
+        &self,
+        lease: &LeaseRef,
+        reason: DeclineReason,
+    ) -> Result<(), CallError> {
+        self.decline_with_timeout(lease, reason, Duration::from_millis(500))
+    }
+
+    fn decline_with_timeout(
+        &self,
+        lease: &LeaseRef,
+        reason: DeclineReason,
+        timeout: Duration,
+    ) -> Result<(), CallError> {
         let request = DeclineRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
             worker_id: self.worker_id.clone(),
             lease: lease.clone(),
             reason,
         };
-        self.message(
-            PATH_DECLINE,
-            &request,
-            RENEW_TIMEOUT,
-            MAX_ERROR_BODY as usize,
-        )?;
+        self.message(PATH_DECLINE, &request, timeout, MAX_ERROR_BODY as usize)?;
         Ok(())
     }
 
@@ -574,6 +631,7 @@ impl EdgeClient {
                 Duration::from_secs(60) + sending,
                 CALL_TIMEOUT,
                 max_reply,
+                None,
             )
         })
     }
@@ -659,6 +717,7 @@ impl EdgeClient {
             respond,
             receive,
             max_reply,
+            None,
         )
     }
 
@@ -673,6 +732,7 @@ impl EdgeClient {
         respond: Duration,
         receive: Duration,
         max_reply: usize,
+        extra_header: Option<(&'static str, &str)>,
     ) -> Result<Reply, CallError> {
         let request = agent
             .post(format!("{}{path}", self.base))
@@ -683,6 +743,11 @@ impl EdgeClient {
             .header(header::ACCEPT_ENCODING, "zstd, identity");
         let request = if path == PATH_CLAIM {
             request.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1)
+        } else {
+            request
+        };
+        let request = if let Some((name, value)) = extra_header {
+            request.header(name, value)
         } else {
             request
         };
@@ -712,6 +777,15 @@ impl EdgeClient {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(header_accepts_kproof_z2);
             self.accepts_kproof_z2.store(negotiated, Ordering::Relaxed);
+        }
+        if path == PATH_HEARTBEAT {
+            let negotiated = response
+                .headers()
+                .get(HEADER_ACCEPT_CAPACITY_REPORT)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case(ACCEPT_CAPACITY_REPORT_VALUE));
+            self.accepts_capacity_report
+                .store(negotiated, Ordering::Relaxed);
         }
         let server_ms = date_ms(response.headers());
         let retry_after = retry_after(response.headers());
@@ -909,6 +983,111 @@ mod tests {
         let client = EdgeClient::new("https://e.org", &token()).unwrap();
         assert!(!format!("{client:?}").contains("pmt_"));
         assert!(client.worker_id().starts_with("draft-"));
+    }
+
+    #[test]
+    fn capacity_report_header_is_negotiated_and_revoked_per_heartbeat() {
+        use std::collections::BTreeSet;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut sent_capacity = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut has_capacity = false;
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if line
+                        .split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(HEADER_CAPACITY_REPORT))
+                    {
+                        has_capacity = true;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut request_body = vec![0; content_length];
+                reader.read_exact(&mut request_body).unwrap();
+                sent_capacity.push(has_capacity);
+                let body = HeartbeatResponse {
+                    protocol_version: EDGE_PROTOCOL_VERSION,
+                    drain: false,
+                    next_heartbeat_secs: 1,
+                    need_profile: false,
+                    need_baseline: false,
+                    custody_challenge: None,
+                    prewarm_packs: Vec::new(),
+                    min_trust_root_version: None,
+                    trust_root_base_url: None,
+                }
+                .encode()
+                .unwrap();
+                let accept = if index == 0 {
+                    format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
+                } else {
+                    String::new()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{accept}\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
+            }
+            sent_capacity
+        });
+        let client = EdgeClient::new(
+            &format!("http://{address}"),
+            &Token::parse("pmt_capacity_negotiation").unwrap(),
+        )
+        .unwrap();
+        let request = HeartbeatRequest {
+            protocol_version: EDGE_PROTOCOL_VERSION,
+            worker_id: client.worker_id().to_owned(),
+            free_ram_mb: 1_024,
+            sandbox_slots_free: 1,
+            p2p: P2pStatus {
+                iroh_node_id: None,
+                listen_port: None,
+                nat_type: NatType::Cone,
+                uplink_kbps: 5_000,
+                upload_limit_kbps: 1_000,
+            },
+            cache: CacheReport::default(),
+            profile: None,
+            custody_response: None,
+            trust_root_version: None,
+        };
+        let capacity = CapacityReport {
+            configured_slots: 1,
+            effective_slots: 1,
+            active_slots: 0,
+            available_slots: 1,
+            capabilities: BTreeSet::new(),
+            toolchains: BTreeSet::new(),
+            private_packs: false,
+            capacity_reason: "ok".into(),
+        };
+        for _ in 0..3 {
+            client.heartbeat(&request, &capacity).unwrap();
+        }
+        assert_eq!(server.join().unwrap(), vec![false, true, false]);
     }
 
     #[test]

@@ -59,17 +59,20 @@ use pmev_cas::fetch_policy::ArtifactFetchPolicy;
 use pmev_cas::packfile::{TrustRootLedgerError, TrustStore};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
-    ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
-    EdgeMessage, EdgeResult, HeartbeatRequest, HeartbeatResponse, KproofChunkRequest,
-    KproofChunkResponse, LeaseRef, OomReport, PackRef, RenewRequest, RenewResponse, StartRequest,
-    StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState,
-    ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_KPROOF_ENCODING,
-    HEADER_KPROOF_UPLOAD, HEADER_PRIVATE_PACKS, HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1,
-    LEGACY_MAX_PREWARM_PACKS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
+    CapacityReport, ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody,
+    EdgeErrorCode, EdgeMessage, EdgeResult, HeartbeatRequest, HeartbeatResponse,
+    KproofChunkRequest, KproofChunkResponse, LeaseRef, MemoryClass, OomReport, PackRef,
+    RenewRequest, RenewResponse, StartRequest, StartResponse, SubmitResultRequest,
+    SubmitResultResponse, TrustState, ACCEPT_CAPACITY_REPORT_VALUE, ACCEPT_KPROOF_ENCODINGS_VALUE,
+    EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_CAPACITY_REPORT, HEADER_ACCEPT_KPROOF_ENCODING,
+    HEADER_CAPACITY_REPORT, HEADER_KPROOF_UPLOAD, HEADER_MEMORY_CLASS, HEADER_PRIVATE_PACKS,
+    HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1, LEGACY_MAX_PREWARM_PACKS,
+    MAX_CAPACITY_REPORT_BYTES, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
     PATH_KPROOF_CHUNK, PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET, PATH_RENEW,
     PATH_START, PATH_SUBMIT_RESULT, PRIVATE_PACKS_R2_GET_V1, RENEW_INTERVAL_SECS,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES, MAX_KPROOF_BYTES};
+use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{
     is_valid_lean_toolchain, sanitize_detail, FailureClass, LeanPayload, DRAFT_CAPABILITY,
 };
@@ -706,6 +709,7 @@ fn no_content() -> Response {
 
 struct EdgeLane {
     id: String,
+    kind: LeanLane,
     capability: String,
     environment: String,
     drafts: bool,
@@ -853,6 +857,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             .any(private_pack);
         served.push(EdgeLane {
             id: lane.id.clone(),
+            kind: lane.lane,
             capability: lane.capability.clone(),
             environment: lane.environment.clone(),
             drafts: lane.lane.is_l1_family(),
@@ -1639,6 +1644,37 @@ fn heartbeat_answer(
     }
 }
 
+fn capacity_report(headers: &HeaderMap) -> Option<CapacityReport> {
+    let raw = headers.get(HEADER_CAPACITY_REPORT)?.as_bytes();
+    if raw.len() > MAX_CAPACITY_REPORT_BYTES {
+        return None;
+    }
+    let report: CapacityReport = serde_json::from_slice(raw).ok()?;
+    report.validate().ok()?;
+    Some(report)
+}
+
+fn effective_capacity_kinds(edge: &Edge, report: &CapacityReport, trusted: bool) -> Vec<String> {
+    let mut kinds = BTreeSet::new();
+    for lane in &edge.lanes {
+        let Some(environment) = edge.config.environments.get(&lane.environment) else {
+            continue;
+        };
+        if !report.toolchains.contains(&environment.toolchain)
+            || (lane.private_packs && !report.private_packs)
+        {
+            continue;
+        }
+        if lane.drafts && report.capabilities.contains(DRAFT_CAPABILITY) {
+            kinds.insert(LeanLane::L1Draft.name());
+        }
+        if !lane.kind.is_draft() && trusted && report.capabilities.contains(&lane.capability) {
+            kinds.insert(lane.kind.name());
+        }
+    }
+    kinds.into_iter().map(str::to_owned).collect()
+}
+
 async fn heartbeat(
     State(edge): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1649,6 +1685,14 @@ async fn heartbeat(
     let request: HeartbeatRequest = edge
         .receive(&caller, body, |m: &HeartbeatRequest| &m.worker_id)
         .await?;
+    let capacity_report = capacity_report(&headers);
+    let capacity_kinds = capacity_report
+        .as_ref()
+        .map(|report| effective_capacity_kinds(&edge, report, caller.identity.trusted))
+        .unwrap_or_default();
+    let capacity_reports = edge.metrics.capacity_reports();
+    let capacity_worker_id = caller.identity.worker_id.clone();
+    let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
     let reported_trust_root = request.trust_root_version;
@@ -1728,6 +1772,21 @@ async fn heartbeat(
     })
     .await?;
     let now = now_ms();
+    if state.is_some() && state != Some(TrustState::Quarantined) {
+        if let Some(report) = capacity_report {
+            capacity_reports.report(
+                &capacity_worker_id,
+                report,
+                capacity_kinds,
+                capacity_trusted,
+                now,
+            );
+        } else {
+            capacity_reports.clear(&capacity_worker_id);
+        }
+    } else {
+        capacity_reports.clear(&capacity_worker_id);
+    }
     if state.is_none() || state == Some(TrustState::Quarantined) {
         edge.p2p.remove(&worker_id_p2p);
     } else {
@@ -1756,6 +1815,10 @@ async fn heartbeat(
         header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
         HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
     );
+    response.headers_mut().insert(
+        header::HeaderName::from_static(HEADER_ACCEPT_CAPACITY_REPORT),
+        HeaderValue::from_static(ACCEPT_CAPACITY_REPORT_VALUE),
+    );
     Ok(response)
 }
 
@@ -1777,12 +1840,14 @@ async fn claim(
     }
     let until = Instant::now() + Duration::from_secs(u64::from(request.wait_secs.max(1)));
     let (store, worker_id) = (edge.store.clone(), caller.identity.worker_id.clone());
+    let capacity_reports = edge.metrics.capacity_reports();
     let member_id = caller.identity.member_id.clone();
     let central = edge.is_central(&caller.identity);
     let (record, active, invalid, pending_certs, pending_certs_cap, faulty, slots) =
         blocking(&edge.reads, move || {
             let now = now_ms();
             let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
+            let capacity = capacity_reports.get(&worker_id, now);
             let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
             let invalid = store.invalid_certificates(&member_id, since)?;
             let pending_certs = store.pending_certificates(&member_id)?;
@@ -1797,7 +1862,10 @@ async fn claim(
                     .faults
                     .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
             let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
-            let slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
+            let cpu_slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
+            let slots = capacity.map_or(cpu_slots, |capacity| {
+                cpu_slots.min(u32::from(capacity.report.effective_slots))
+            });
             let in_slow_or_cooldown =
                 invalid > 0 || faulty || fault_status.unconfirmed_timeouts > 0 || has_recent_faults;
             // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
@@ -1857,7 +1925,7 @@ async fn claim(
     for (reason, limited) in limits {
         let limited = caller.identity.trusted && limited;
         let member_id = &caller.identity.member_id;
-        if edge.metrics.formal_limit(reason, member_id, limited) {
+        if caller.identity.trusted && edge.metrics.formal_limit(reason, member_id, limited) {
             tracing::warn!(%member_id, ?reason, "a member gets no formal jobs for a while");
         }
         formal &= !limited;
@@ -1875,7 +1943,20 @@ async fn claim(
         .iter()
         .map(HeaderValue::as_bytes)
         .eq([PRIVATE_PACKS_R2_GET_V1.as_bytes()]);
+    let memory_class = headers.get(HEADER_MEMORY_CLASS).and_then(|value| {
+        [MemoryClass::Split, MemoryClass::Whole]
+            .into_iter()
+            .find(|class| value == class.header())
+    });
+    // A whole-only probe follows a short split poll or a drain. Do not leave
+    // the node idle for a full long poll if the queue contains only light work.
+    let until = if memory_class == Some(MemoryClass::Whole) {
+        until.min(Instant::now() + Duration::from_secs(1))
+    } else {
+        until
+    };
     let demand = Arc::new(Demand {
+        memory_class,
         trusted: central,
         worker_id: caller.identity.worker_id.clone(),
         filters: edge.filters(&caller, &request, formal, memory_cap_mb, private_packs),

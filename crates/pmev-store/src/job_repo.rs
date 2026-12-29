@@ -796,6 +796,28 @@ impl Held {
         }
     }
 
+    /// The second comparable trusted run is the confirmation. Count actual
+    /// started leases, since a lossless OOM retry refunds its attempt.
+    fn repeated_resource_limit(&self, conn: &Connection) -> Result<bool> {
+        if !self.trusted || !self.is_formal() || self.capability == DAG_MODULE_CAPABILITY {
+            return Ok(false);
+        }
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS (
+                SELECT 1 FROM job_leases prev JOIN job_leases cur ON cur.job_id = prev.job_id
+                WHERE cur.lease_id = ?1 AND prev.epoch < cur.epoch
+                  AND prev.trusted = 1 AND prev.started_at_ms IS NOT NULL
+                  AND prev.lease_state IN ('oom_escalated', 'faulted')
+                  AND prev.reported_failure_class = 'resource_limit'
+                  AND prev.resource_profile = cur.resource_profile
+                  AND prev.worker_tier >= cur.worker_tier
+                  AND prev.memory_cap_mb >= cur.memory_cap_mb
+            )",
+            )?
+            .query_row([&self.lease.lease_id], |row| row.get(0))?)
+    }
+
     /// Record a fault the node reported, or its silence after the start. Non-timeout
     /// faults of one untrusted member together cost a formal job one attempt; explicit
     /// `Timeout` reports always keep their charge so a single member never gains a free
@@ -1829,6 +1851,74 @@ impl Store {
         })
     }
 
+    /// Keep a cooled queue prefix from taking all the scheduler's picks. This
+    /// snapshot is advisory. Both claim paths check the same gate under the
+    /// writer lock, even when an offer changes between planning and claiming.
+    pub fn mark_resource_backoffs(
+        &self,
+        jobs: &mut [WaitingJob],
+        offers: &[(&str, u32)],
+        now_ms: u64,
+    ) -> Result<()> {
+        let policy = self.inner.resources;
+        if policy.window_ms == 0 || jobs.is_empty() || offers.is_empty() {
+            return Ok(());
+        }
+        let now = int(now_ms)?;
+        self.read(|conn| {
+            // Use the same two-confirmation predicate as claim. The preview must
+            // never hide a worker after only one historical report.
+            let affected: Vec<usize> = jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| {
+                    job.first_started_at_ms.is_none()
+                        && !matches!(
+                            job.capability.as_str(),
+                            DRAFT_CAPABILITY | DAG_MODULE_CAPABILITY
+                        )
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if affected.is_empty() {
+                return Ok(());
+            }
+            let mut groups = BTreeMap::new();
+            for &(worker, cap) in offers {
+                let who = match claimant(conn, worker) {
+                    Ok(who) => who,
+                    Err(StoreError::UnknownWorker | StoreError::WorkerQuarantined) => continue,
+                    Err(e) => return Err(e),
+                };
+                groups
+                    .entry((who.resource_profile(policy), who.tier.as_u8(), cap))
+                    .or_insert_with(Vec::new)
+                    .push(worker);
+            }
+            let mut eligible = conn.prepare_cached(&format!(
+                "SELECT {} FROM jobs j WHERE j.job_id = :job",
+                RESOURCE_GATE
+            ))?;
+            for index in affected {
+                let job = &mut jobs[index];
+                for ((profile, tier, cap), workers) in &groups {
+                    let allowed: bool = eligible.query_row(
+                        named_params! {
+                            ":job": job.cursor.job_id, ":now": now, ":window": policy.window_ms,
+                            ":profile": profile, ":worker_tier": tier, ":memory_cap": cap,
+                        },
+                        |row| row.get(0),
+                    )?;
+                    if !allowed {
+                        job.backing_off
+                            .extend(workers.iter().map(|s| s.to_string()));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Find a lease by its ID alone, also one that is over. Proves nothing about the
     /// caller: every worker call still checks the full lease and the worker.
     pub fn find_lease(&self, lease_id: &str) -> Result<Option<LeaseLookup>> {
@@ -1950,14 +2040,21 @@ fn ack(job: &PreparedJob, status: EnqueueStatus, job_id: i64) -> EnqueueAck {
 pub(crate) struct Claimant {
     member_id: String,
     tier: MemoryTier,
+    version: String,
+}
+
+impl Claimant {
+    fn resource_profile(&self, policy: crate::db::ResourcePolicy) -> Vec<u8> {
+        [policy.runtime.as_slice(), self.version.as_bytes()].concat()
+    }
 }
 
 pub(crate) fn claimant(conn: &Connection, worker_id: &str) -> Result<Claimant> {
-    let (member_id, memory_tier, trust): (String, i64, String) = conn
+    let (member_id, memory_tier, trust, version): (String, i64, String, String) = conn
         .prepare_cached(
-            "SELECT member_id, memory_tier, trust_state FROM workers WHERE worker_id = ?1",
+            "SELECT member_id, memory_tier, trust_state, COALESCE(client_version, '') FROM workers WHERE worker_id = ?1",
         )?
-        .query_row([worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?
         .ok_or(StoreError::UnknownWorker)?;
     if trust == "quarantined" {
@@ -1965,9 +2062,12 @@ pub(crate) fn claimant(conn: &Connection, worker_id: &str) -> Result<Claimant> {
     }
     Ok(Claimant {
         member_id,
+        version,
         tier: tier(memory_tier)?,
     })
 }
+
+const RESOURCE_GATE: &str = include_str!("resource_backoff.sql");
 
 /// Query for the eligible jobs of one capability and tier, in dispatch
 /// order. That is one ordered range of `idx_jobs_dispatch`, or a single job when
@@ -2000,6 +2100,7 @@ fn candidate_sql(named: bool) -> String {
            AND (:trusted OR NOT j.trusted_only AND NOT j.center_only
                 AND j.authoritative_attempts < j.max_attempts)
            AND j.environment_id IN (SELECT value FROM json_each(:environments))
+           AND {RESOURCE_GATE}
            AND NOT EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = j.job_id AND (
                 (l.worker_id = :worker AND l.retry_at_ms > :now)
                 OR (l.member_id = :member COLLATE NOCASE AND (
@@ -2122,9 +2223,11 @@ fn find_candidates(
     conn: &Connection,
     filter: &ClaimFilter,
     who: &Claimant,
+    policy: crate::db::ResourcePolicy,
     now: i64,
     limit: u32,
 ) -> Result<Vec<JobCandidate>> {
+    let profile = who.resource_profile(policy);
     let mut found = Vec::new();
     let environments = serde_json::to_string(&filter.environment_ids)
         .map_err(|_| StoreError::Invalid("invalid environment_ids"))?;
@@ -2134,6 +2237,9 @@ fn find_candidates(
         for min_memory_tier in MemoryTier::ALL.into_iter().filter(|t| *t <= who.tier) {
             let mut rows = stmt.query(named_params! {
                 ":request": filter.request_id,
+                ":profile": profile,
+                ":worker_tier": who.tier.as_u8(),
+                ":window": if matches!(capability.as_str(), DRAFT_CAPABILITY | DAG_MODULE_CAPABILITY) { 0 } else { policy.window_ms },
                 ":lane": filter.lane_id,
                 ":capability": capability,
                 ":tier": min_memory_tier.as_u8(),
@@ -2205,7 +2311,14 @@ impl Store {
         let now = int(now_ms)?;
         self.read(|conn| {
             let who = claimant(conn, &filter.worker_id)?;
-            find_candidates(conn, filter, &who, now, limit.clamp(1, 1_024))
+            find_candidates(
+                conn,
+                filter,
+                &who,
+                self.inner.resources,
+                now,
+                limit.clamp(1, 1_024),
+            )
         })
     }
 
@@ -2220,9 +2333,10 @@ impl Store {
         }
         let now = int(now_ms)?;
         let expires_at = after(now_ms, filter.start_ttl_ms)?;
+        let policy = self.inner.resources;
         self.write(Durability::Normal, move |conn, ctx| {
             let who = claimant(conn, &filter.worker_id)?;
-            let Some(found) = find_candidates(conn, &filter, &who, now, 1)?.pop() else {
+            let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
                 return Ok(None);
             };
             let attempt = found.attempts + 1;
@@ -2234,8 +2348,8 @@ impl Store {
             conn.prepare_cached(
                 "INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16,
                     worker_tier, epoch, attempt_no, acquired_at_ms, expires_at_ms, memory_cap_mb,
-                    trusted)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    trusted, resource_profile)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?
             .execute(params![
                 lease_id,
@@ -2250,6 +2364,7 @@ impl Store {
                 expires_at,
                 filter.memory_cap_mb,
                 filter.trusted,
+                who.resource_profile(policy),
             ])?;
             conn.prepare_cached(
                 "UPDATE jobs SET state = 'leased', last_epoch = ?2, updated_at_ms = ?3
@@ -2297,9 +2412,10 @@ impl Store {
         let now = int(now_ms)?;
         let initial_expires = after(now_ms, filter.start_ttl_ms)?;
         let run_expires = after(now_ms, lease_ttl_ms)?;
+        let policy = self.inner.resources;
         self.write(Durability::Normal, move |conn, ctx| {
             let who = claimant(conn, &filter.worker_id)?;
-            let Some(found) = find_candidates(conn, &filter, &who, now, 1)?.pop() else {
+            let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
                 return Ok(None);
             };
             let attempt = found.attempts + 1;
@@ -2311,8 +2427,8 @@ impl Store {
             conn.prepare_cached(
                 "INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16,
                     worker_tier, epoch, attempt_no, acquired_at_ms, expires_at_ms, memory_cap_mb,
-                    trusted)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    trusted, resource_profile)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?
             .execute(params![
                 lease_id,
@@ -2327,6 +2443,7 @@ impl Store {
                 initial_expires,
                 filter.memory_cap_mb,
                 filter.trusted,
+                who.resource_profile(policy),
             ])?;
             conn.prepare_cached(
                 "UPDATE jobs SET state = 'leased', last_epoch = ?2, updated_at_ms = ?3
@@ -3017,7 +3134,13 @@ fn apply_report(
                     && held.confirms_memory_change(conn, min_tier, min_offer_mb)?,
                 "escalation not permitted",
             )?;
-            if held.is_draft() && held.is_final(now) {
+            // Always honor a real increase in tier or required sandbox memory.
+            if (held.is_draft() && held.is_final(now))
+                || (!escalated
+                    && min_tier <= held.worker_tier
+                    && min_offer_mb <= held.memory_cap_mb
+                    && held.repeated_resource_limit(conn)?)
+            {
                 return conclude(conn, ctx, held, &reported, now);
             }
             let outcome = SubmitOutcome::Escalated {
@@ -3094,7 +3217,11 @@ fn apply_report(
             } else {
                 false
             };
-            if held.is_final(now) || timeout_final {
+            if held.is_final(now)
+                || timeout_final
+                || (*failure_class == FailureClass::ResourceLimit
+                    && held.repeated_resource_limit(conn)?)
+            {
                 return conclude(conn, ctx, held, &reported, now);
             }
             if escalate_to_trusted {
@@ -4154,6 +4281,10 @@ mod tests {
             .unwrap();
         conn.execute_batch(include_str!("006_index_pruning.sql"))
             .unwrap();
+        conn.execute_batch(include_str!("007_worker_client_version.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("008_resource_backoff.sql"))
+            .unwrap();
         conn
     }
 
@@ -4163,6 +4294,10 @@ mod tests {
         let any = plan(&conn, &candidate_sql(false));
         let range = "idx_jobs_dispatch (lane_id=? AND capability=? AND min_memory_tier=?)";
         assert!(any.contains(range), "{any}");
+        assert!(
+            any.contains("SEARCH h USING INDEX idx_jobs_resource_history"),
+            "{any}"
+        );
         assert!(!any.contains("SCAN j\n"), "{any}");
         assert!(!any.contains("SCAN jobs"), "{any}");
         assert!(!any.contains("TEMP B-TREE"), "{any}");
