@@ -6,8 +6,8 @@
 
 1. 核对该机确为 staging。按 Host 和 Verifier 的接收端默认值，Host 在回环 8788，旧 PMV 在 8791，原 Worker 入口 8792 不动。实际端口和同机关系须现场确认。跨机时先提供经认证的私网隧道，把这两个服务映射到相应回环端口，并让 Host 能通过回环隧道访问本机 18781。禁止公开内部端口或借用生产转发。
 2. 创建无登录的系统用户 `pmev-staging-server`、`pmev-staging-shadow`。root 创建 `/opt/pmev-staging` 与 `/etc/pmev-staging`（0755），将审查过的 `templates/*.service` 安装到 `/etc/systemd/system/` 并执行 `systemctl daemon-reload`。两个服务使用独立的 0700 StateDirectory。将两份 `*.env.example` 放入上述配置目录，分别另存为 root 0600 的 `server.env` 和 `shadow.env`，只填模板列出的非空值，不加引号和空格。将组织的 staging HTTPS origin 单独写入 `/etc/pmev-staging/origin`，不得有路径或末尾斜线。
-3. 使用 staging 旧 L1 的环境 ID、提交令牌和验签密钥列表。新建候选提交令牌和回执密钥，两份配置中的候选值应一致。为必填的回调令牌另生成独立随机值，**不赋予 Host 权限**。服务固定 `PM_VERIFY_HOLD_QUARANTINE_NOTICES=1`，不要将候选状态目录用于正式结算或补发。指定独立 staging 受信成员 ID，使用自己的 Worker 身份和版本，不能与旧池共用。
-4. 预装与环境匹配的 Lean、导出器、回放内核、签名包与清单。按 [服务端示例](../pmev-server.env.example) 和 [终审配置](../central.json.example) 准备候选服务可读的 `environments.json`、`pack-trust.json`、`central.json`，路径均在上述配置目录。使用 staging 独立路径、可信摘要及实际资源限额。检查非 root 沙箱、cgroup v2 委托和终审启动。候选内部接口为 19791，独立 Worker 通过本机或受保护隧道访问 19792。包只更新两个服务端程序，不含 Worker、私钥或 Lean 库，不启用 DAG 或私有 R2。
+3. 使用 staging 旧 L1 的环境 ID、提交令牌和验签密钥列表。新建候选提交令牌和回执密钥，两份配置中的候选值应一致。为仅监听 `127.0.0.1:19793` 的管理接口单独生成 `PM_VERIFY_ADMIN_TOKEN`，只写入本机 `server.env`，不要代理到公网。为必填的回调令牌另生成独立随机值，**不赋予 Host 权限**。服务固定 `PM_VERIFY_HOLD_QUARANTINE_NOTICES=1`，不要将候选状态目录用于正式结算或补发。指定独立 staging 受信成员 ID，使用自己的 Worker 身份和版本，不能与旧池共用。
+4. 预装与环境匹配的 Lean、导出器、回放内核、签名包与清单。按 [服务端示例](../pmev-server.env.example) 和 [终审配置](../central.json.example) 准备候选服务可读的 `environments.json`、`pack-trust.json`、`central.json`，路径均在上述配置目录。使用 staging 独立路径、可信摘要及实际资源限额。检查非 root 沙箱、cgroup v2 委托和终审启动。AppArmor 规则须覆盖 bootstrap 和每次发布的真实可执行路径 `/opt/pmev-staging/<sha>-<digest>/bin/pmev-server`，只匹配 current 链接可能导致[健康检查成功但复核器未加载](../../docs/STATUS.md)。候选内部接口为 19791，独立 Worker 通过本机或受保护隧道访问 19792。包只更新两个服务端程序，不含 Worker、私钥或 Lean 库，不启用 DAG 或私有 R2。
 
 ## 人工验收与自动更新
 
@@ -26,7 +26,7 @@ sudo ln -sT bootstrap /opt/pmev-staging/current
 sudo systemctl start pmev-staging-server
 ```
 
-启动独立 Worker，等待终审和金丝雀库存就绪。通过候选端 19791 的 `/v1/enqueue-lean` 送入受控 staging L1 测试任务，直到金丝雀考核通过且候选 `/v1/stats` 对应成员显示 `ready=true`。不要修改信誉库。仅首次预热完成后停止候选并移除临时链接，保留 StateDirectory。
+启动独立 Worker，用管理端 Bearer 令牌访问 `GET /metrics`，确认下述三个指标达标。空库先通过候选端 19791 的 `/v1/enqueue-lean` 提交[可变异的受控 L1 正式任务](../../crates/pmev-server/tests/redteam_e2e.rs)，等终审签出 passed 才有金丝雀来源。观察 `pmev_canaries_ready{lane="L1"}` 补货后，继续提交受控正式任务，直到金丝雀考核通过且候选 `/v1/stats` 对应成员显示 `ready=true`。不要修改信誉库。仅首次预热完成后停止候选并移除临时链接，保留 StateDirectory。
 
 ```bash
 sudo systemctl stop pmev-staging-server
@@ -42,7 +42,9 @@ sudo env SSH_ORIGINAL_COMMAND="$DEV_SHA $digest $PROOFMESH_STAGING_ORIGIN" \
   /usr/local/sbin/pmev-staging-receive < pmev-staging.tar.gz
 ```
 
-接收端只切换独立的 current 链接，以运行 PID 的可执行文件核对版本。检查旧主池和代理的受信 L1 能力、候选鉴权、环境及新心跳。启动通过后，用 staging 测试客户端对 18781 做受控提交，核对旧主池回执、候选终审和影子记录。验收后再由管理员单独决定是否把 staging Host 的 L1 `PM_VERIFY_URL` 指向 `http://127.0.0.1:18781`，保留旧令牌与回执密钥。其他档、Worker、解隔离请求仍直连旧 PMV。用 `pmev-shadow report /var/lib/pmev-staging-shadow 1` 查看增量；按 [#32](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/issues/32) 单列双方有明确通过或拒绝的同判数、分歧、未比较和有效覆盖率。双方超时或仅 report 返回 0 不能证明可切流。
+接收端只切换独立的 current 链接，以运行 PID 的可执行文件核对版本。检查旧主池和代理的受信 L1 能力、候选鉴权、环境及新心跳。每次自动更新和回滚都要求 `/metrics` 中当前 `PM_VERIFY_ENVIRONMENT` 的 `pmev_central_review_attached{environment="…"} 1`、`pmev_canary_checker_attached{lane="L1"} 1` 和 `pmev_database_damaged 0`。库存为零允许通过，检查器未挂载则失败。
+
+首次灰度验收还要用 staging 测试客户端对 18781 做受控 L1 配对提交，核对旧主池回执、候选终审和影子记录。验收后再由管理员单独决定是否把 staging Host 的 L1 `PM_VERIFY_URL` 指向 `http://127.0.0.1:18781`，保留旧令牌与回执密钥。其他档、Worker、解隔离请求仍直连旧 PMV。用 `pmev-shadow report /var/lib/pmev-staging-shadow 1` 查看增量；按 [#32](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/issues/32) 单列双方有明确通过或拒绝的同判数、分歧、未比较和有效覆盖率。双方超时或仅 report 返回 0 不能证明可切流。
 
 SSH 使用独立部署账户与专用密钥，authorized_keys 加 `restrict,command="/usr/bin/sudo -n /usr/local/sbin/pmev-staging-receive"`。只允许无参数接收端，用 visudo 校验以下规则，部署账户不能写接收端、配置、单元或发布目录。
 

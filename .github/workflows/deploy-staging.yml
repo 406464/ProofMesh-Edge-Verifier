@@ -34,7 +34,10 @@ jobs:
       - name: Build static binaries and package staging templates
         run: bash deploy/staging/build.sh "$RUNNER_TEMP/release"
       - name: Validate the archive with the offline staging receiver
-        run: python3 deploy/staging/receive.py --check "$GITHUB_SHA" "$RUNNER_TEMP/release/pmev-staging.tar.gz"
+        run: |
+          archive="$RUNNER_TEMP/release/pmev-staging.tar.gz"
+          python3 deploy/staging/receive.py --check "$GITHUB_SHA" "$archive"
+          timeout 60 python3 -B deploy/staging/test_receive.py "$GITHUB_SHA" "$archive"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pmev-staging

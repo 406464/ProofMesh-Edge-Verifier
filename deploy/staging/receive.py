@@ -16,6 +16,7 @@ import time
 
 BASE = Path("/opt/pmev-staging")
 ETC = Path("/etc/pmev-staging")
+UNITS = Path("/etc/systemd/system")
 CURRENT = BASE / "current"
 ROLES = ("server", "shadow")
 FILES = {"REVISION"}
@@ -79,7 +80,7 @@ def request(port, path, token=None, status=200, method="GET"):
         require(response.status == status, f"{port}{path} returned {response.status}")
         body = response.read(1048577)
         require(len(body) <= 1048576, "oversized response")
-        return json.loads(body)
+        return body.decode() if path == "/metrics" else json.loads(body)
     finally:
         conn.close()
 
@@ -94,6 +95,17 @@ def pool(port, token, environment):
 
 def service(role):
     return f"pmev-staging-{role}.service"
+
+
+def check_metrics(text, environment):
+    lines = text.splitlines()
+    for metric, expected in (
+        (f'pmev_central_review_attached{{environment="{environment}"}}', "1"),
+        ('pmev_canary_checker_attached{lane="L1"}', "1"),
+        ("pmev_database_damaged", "0"),
+    ):
+        samples = [line for line in lines if line.startswith(metric + " ")]
+        require(samples == [f"{metric} {expected}"], f"expected {metric} {expected}")
 
 
 def smoke(server, shadow, since):
@@ -115,6 +127,7 @@ def smoke(server, shadow, since):
     workers = pool(19791, server["PM_VERIFY_SUBMIT_TOKEN"], env)
     require(any(w["member_id"].lower() in members and w["last_seen"] >= since and
                 w.get("worker_version", "").startswith("pmev-") for w in workers), "no fresh candidate worker")
+    check_metrics(request(19793, "/metrics", server["PM_VERIFY_ADMIN_TOKEN"]), env)
 
 
 def activate(path, server, shadow):
@@ -147,6 +160,8 @@ def deploy(command):
     token, key = server["PM_VERIFY_SUBMIT_TOKEN"], server["PM_VERIFY_RECEIPT_KEY"]
     require(token == shadow["PM_SHADOW_L1_CANDIDATE_TOKEN"] and key == shadow["PM_SHADOW_L1_CANDIDATE_RECEIPT_KEYS"]
             and not {primary, *keys}.intersection((token, key)) and key != token, "candidate credentials")
+    require(server["PM_VERIFY_ADMIN_TOKEN"] not in {primary, *keys, token, key, server["PM_VERIFY_HOST_CALLBACK_TOKEN"]},
+            "admin credentials must be independent")
     with (BASE / ".lock").open("a") as lock, tempfile.TemporaryDirectory(dir=BASE) as work:
         fcntl.flock(lock, fcntl.LOCK_EX)
         dest = Path(work)
@@ -154,7 +169,7 @@ def deploy(command):
         require(any(w["trusted_dispatch"] for w in pool(8791, primary, server["PM_VERIFY_ENVIRONMENT"])),
                 "old primary not ready")
         for role in ROLES:
-            unit = Path("/etc/systemd/system") / service(role)
+            unit = UNITS / service(role)
             require(unit.read_bytes() == (dest / "templates" / service(role)).read_bytes(), "install reviewed units first")
         previous = CURRENT.resolve(strict=True) if CURRENT.is_symlink() else None
         release = BASE / f"{revision}-{digest}"
