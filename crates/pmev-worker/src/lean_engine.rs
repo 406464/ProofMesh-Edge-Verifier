@@ -43,6 +43,8 @@ use crate::pch_cache::{
 use crate::verdict::{classify, rejected, stopped_by_limits, Expectation, Redactor, Verdict};
 
 mod base_gate;
+mod dag;
+use dag::{DagJob, DAG_MODULE};
 #[cfg(target_os = "linux")]
 mod base_integrity;
 mod upload;
@@ -50,7 +52,7 @@ pub(crate) use upload::open_regular_file;
 use upload::upload;
 
 /// 正式档能力，只有接入导出器后才声明。
-const FORMAL_CAPABILITIES: [&str; 2] = ["lean4:l1", "lean4:l1-glue"];
+const FORMAL_CAPABILITIES: [&str; 3] = ["lean4:l1", "lean4:l1-glue", DAG_MODULE];
 const JOB_PREFIX: &str = "pmev-job-";
 const BASE_VIEW_PREFIX: &str = "base-";
 /// Default to 1 active base view so a base-pack upgrade on 10-16 GiB edge nodes
@@ -70,6 +72,8 @@ pub struct ExportRequest<'a> {
     pub base_lib: Option<&'a Path>,
     /// 中心装配好的源码，不得增删内容。
     pub source: &'a [u8],
+    /// DAG targets are compiled from a named, read-only file instead of stdin.
+    pub named_source: Option<(&'a str, &'a Path)>,
     /// `lean` 的公共参数（`-M`、`-j`、`--json` 等）。编译时必须原样带上，否则无法归类。
     pub lean_args: &'a [OsString],
     /// 两次沙箱运行合计的上限。
@@ -351,9 +355,12 @@ struct SourceBuild {
 }
 
 impl SourceBuild {
-    fn prepare(module: &SourceModule) -> Option<Self> {
+    fn prepare(module: &SourceModule, dag: Option<&mut DagJob>) -> Option<Self> {
         // start 之前必须逐份解码并校验长度和 UTF-8，包括可能命中缓存的依赖。
-        LeanEngine::decode_source(&module.source_zst_b64)?;
+        let source = LeanEngine::decode_source(&module.source_zst_b64)?;
+        if let Some(dag) = dag {
+            dag.check_dependency(&module.module, &source)?;
+        }
         Some(Self {
             module: module.module.clone(),
             encoded_hash: blake3::hash(module.source_zst_b64.as_bytes()),
@@ -376,6 +383,7 @@ pub struct PreparedJob {
     files: Vec<ResolvedFile>,
     base_view: Option<Arc<CachedBaseView>>,
     builds: Vec<SourceBuild>,
+    dag: Option<DagJob>,
     source: Vec<u8>,
 }
 
@@ -493,6 +501,7 @@ impl LeanEngine {
         let request = ExportRequest {
             toolchain,
             workspace: &workspace,
+            named_source: None,
             base_lib: None,
             source: b"theorem t : True := trivial\n",
             lean_args: &["--json".into()],
@@ -1055,8 +1064,13 @@ impl LeanEngine {
             }
         }
         let key = (build.module.clone(), build.expected);
-        if let Some(files) = self.remembered(&key, &relative) {
-            return Ok(files);
+        // The regular source cache is keyed by public .olean alone. Never import
+        // cached private artifacts from another lease or toolchain in a DAG.
+        let dag = run.spec.capability == DAG_MODULE;
+        if !dag {
+            if let Some(files) = self.remembered(&key, &relative) {
+                return Ok(files);
+            }
         }
         let path = {
             let source = build
@@ -1093,6 +1107,17 @@ impl LeanEngine {
         if report.termination != Termination::Exited(0) {
             // 中心保证这些依赖能编译，所以失败不能算到提交者头上。
             return Err(environment("a dependency failed to compile from source"));
+        }
+        // Classic DAG sources cannot use the module system. The current
+        // DispatchBundle commits only the public .olean. Fail closed on other
+        // outputs until the center supplies their digests as well.
+        if dag
+            && report
+                .outputs
+                .iter()
+                .any(|file| file != Path::new("module.olean"))
+        {
+            return Err(environment("unexpected unsigned DAG dependency sidecar"));
         }
         let mut files = Vec::new();
         for kind in FileKind::ALL {
@@ -1152,6 +1177,9 @@ impl LeanEngine {
             .is_none_or(|file| file.kind != FileKind::Olean)
         {
             return Err(environment("a dependency produced no olean"));
+        }
+        if dag {
+            return Ok(files);
         }
         let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
         if builds.len() >= MAX_REMEMBERED_BUILDS {
@@ -1557,6 +1585,14 @@ impl LeanEngine {
         control: &JobControl,
     ) -> Result<Submission, Submission> {
         let spec = &job.execution_spec;
+        if prepared.dag.as_ref().map(|d| d.matches(job))
+            != (spec.capability == DAG_MODULE).then_some(true)
+        {
+            return Err(infra_fault(
+                FailureClass::Environment,
+                "DAG assignment changed after preparation",
+            ));
+        }
         let toolchain = self.toolchains.get(&spec.toolchain).ok_or_else(|| {
             infra_fault(FailureClass::Environment, "the toolchain is not installed")
         })?;
@@ -1620,6 +1656,7 @@ impl LeanEngine {
             lean_version: &toolchain.version,
             allow_sorry: spec.allow_sorry,
             targets: &job.target_payload.target_constants,
+            seals: prepared.dag.as_ref().map(|dag| &dag.seals),
         };
         let diagnostics = match classify(&compile, &want, &run.redact) {
             Verdict::Passed(diagnostics) => diagnostics,
@@ -1669,7 +1706,22 @@ impl LeanEngine {
             )
         })?;
         let base_args = self.lean_args_for_target(run.spec);
-        let pch = self.acquire_pch(run, prepared, base_lib, &prepared.source, &base_args);
+        let target = if let Some(dag) = &prepared.dag {
+            let file = format!("{}.lean", dag.target.replace('.', "/"));
+            let path = prepared
+                .workspace
+                .write_source(&file, &prepared.source)
+                .map_err(|error| run.sandbox_fault(&error))?;
+            Some((dag.target.as_str(), path))
+        } else {
+            None
+        };
+        let named_source = target.as_ref().map(|(name, path)| (*name, path.as_path()));
+        let pch = if named_source.is_none() {
+            self.acquire_pch(run, prepared, base_lib, &prepared.source, &base_args)
+        } else {
+            None
+        };
         fresh_dir(&prepared.workspace.scratch_dir())
             .map_err(|error| run.sandbox_fault(&SandboxError::io("reset scratch")(error)))?;
 
@@ -1694,6 +1746,7 @@ impl LeanEngine {
             workspace: &prepared.workspace,
             base_lib,
             source: &prepared.source,
+            named_source,
             lean_args: &lean_args,
             limits: run.limits()?,
             extra_read_only: &extra_ro,
@@ -1725,6 +1778,7 @@ impl LeanEngine {
                         workspace: &prepared.workspace,
                         base_lib,
                         source: &prepared.source,
+                        named_source,
                         lean_args: &base_args,
                         limits: run.limits()?,
                         extra_read_only: &[],
@@ -1753,6 +1807,7 @@ impl LeanEngine {
                 workspace: &prepared.workspace,
                 base_lib,
                 source: &prepared.source,
+                named_source,
                 lean_args: &serial_args,
                 limits: run.limits()?,
                 extra_read_only: &[],
@@ -2305,10 +2360,10 @@ impl JobEngine for LeanEngine {
     ) -> Result<PreparedJob, DeclineReason> {
         let spec = &job.execution_spec;
         let lease = &job.lease.lease_id;
-        if !self.toolchains.contains_key(&spec.toolchain) {
+        let Some(toolchain) = self.toolchains.get(&spec.toolchain) else {
             log!("{lease}: toolchain {} is not installed", spec.toolchain);
             return Err(DeclineReason::UnsupportedEnvironment);
-        }
+        };
         // 只交回执要在本机复核凭证，尚未实现。
         if spec.delivery_mode == DeliveryMode::QuorumReceipt {
             log!("{lease}: quorum receipts are not supported");
@@ -2320,12 +2375,23 @@ impl JobEngine for LeanEngine {
         };
         let source = Self::decode_source(&job.target_payload.assembled_lean_source_zst_b64)
             .ok_or_else(invalid_source)?;
+        let mut dag = if spec.capability == DAG_MODULE {
+            if self.exporter.is_none() {
+                return Err(DeclineReason::UnsupportedEnvironment);
+            }
+            Some(DagJob::new(job).ok_or_else(invalid_source)?)
+        } else {
+            None
+        };
         let builds = job
             .dependency_plan
             .compile_from_source_modules
             .iter()
-            .map(|module| SourceBuild::prepare(module).ok_or_else(invalid_source))
+            .map(|module| SourceBuild::prepare(module, dag.as_mut()).ok_or_else(invalid_source))
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(dag) = &mut dag {
+            dag.check_target(&source).ok_or_else(invalid_source)?;
+        }
         let (base_view, files) = self
             .fetch_overlay(&job.dependency_plan, &spec.toolchain, control)
             .map_err(|failure| {
@@ -2340,16 +2406,24 @@ impl JobEngine for LeanEngine {
                 }
                 failure.reason()
             })?;
+        if dag
+            .as_ref()
+            .is_some_and(|dag| !dag.imports_available(toolchain, base_view.as_deref()))
+        {
+            log!("{lease}: DAG import absent from the toolchain and signed base");
+            return Err(DeclineReason::DependencyUnavailable);
+        }
         if let Some(base) = &base_view {
-            for build in &builds {
-                let relative = build.module.replace('.', "/");
+            for module in builds
+                .iter()
+                .map(|build| &build.module)
+                .chain(dag.iter().map(|job| &job.target))
+            {
+                let relative = module.replace('.', "/");
                 for kind in FileKind::ALL {
                     let target = format!("{relative}{}", kind.extension()).to_ascii_lowercase();
                     if base.file_hashes.contains_key(&target) {
-                        log!(
-                            "{lease}: source dependency {} conflicts with immutable base pack",
-                            build.module
-                        );
+                        log!("{lease}: source module {module} conflicts with immutable base pack");
                         return Err(DeclineReason::UnsupportedEnvironment);
                     }
                 }
@@ -2369,6 +2443,7 @@ impl JobEngine for LeanEngine {
             files,
             base_view,
             builds,
+            dag,
             source,
         })
     }
@@ -2480,7 +2555,7 @@ mod source_build_tests {
         let builds: Vec<_> = (0..8)
             .map(|i| {
                 module.module = format!("Dep.M{i}");
-                SourceBuild::prepare(&module).unwrap()
+                SourceBuild::prepare(&module, None).unwrap()
             })
             .collect();
         let changed = pack(b"def changed := 1");
@@ -2505,12 +2580,12 @@ mod source_build_tests {
             source_zst_b64: pack(b"def a := 1"),
             expected_public_olean_blake3: "invalid".into(),
         };
-        assert!(SourceBuild::prepare(&module).is_none());
+        assert!(SourceBuild::prepare(&module, None).is_none());
         module.expected_public_olean_blake3 = blake3::hash(b"olean").to_hex().to_string();
         let oversized = pack(&vec![b' '; MAX_EDGE_SOURCE_BYTES + 1]);
         for input in ["***".into(), "AAAA".into(), pack(&[0xff]), oversized] {
             module.source_zst_b64 = input;
-            assert!(SourceBuild::prepare(&module).is_none());
+            assert!(SourceBuild::prepare(&module, None).is_none());
         }
     }
 }

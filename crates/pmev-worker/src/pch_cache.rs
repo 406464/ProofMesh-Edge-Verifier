@@ -875,15 +875,23 @@ fn set_file_read_only(path: &Path) -> io::Result<()> {
 }
 
 fn remove_cached_file(path: &Path) {
+    #[cfg(not(windows))]
+    let _ = fs::remove_file(path);
     #[cfg(windows)]
-    if let Ok(meta) = fs::symlink_metadata(path) {
+    if fs::remove_file(path).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
         let mut perms = meta.permissions();
-        if perms.readonly() {
+        if meta.is_file() && perms.readonly() {
+            // Windows uses a file attribute. Never change Unix mode bits here.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+            if fs::set_permissions(path, perms).is_ok() && fs::remove_file(path).is_err() {
+                let _ = fs::set_permissions(path, meta.permissions());
+            }
         }
     }
-    let _ = fs::remove_file(path);
 }
 
 /// 启动时清理上次进程异常退出残留的 `*.tmp` 与不配对的 `.snap` / `.deps` 文件。
@@ -1239,6 +1247,19 @@ mod tests {
                 "snapshot/IO error must poison PCH: {io_err}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_removes_a_readonly_windows_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.snap");
+        fs::write(&path, b"cache").unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+        remove_cached_file(&path);
+        assert!(!path.try_exists().unwrap());
     }
 
     #[test]

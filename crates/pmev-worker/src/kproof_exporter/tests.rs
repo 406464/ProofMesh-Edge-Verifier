@@ -120,6 +120,7 @@ fn export(
     let request = ExportRequest {
         toolchain,
         workspace,
+        named_source: None,
         base_lib: None,
         source,
         lean_args: &lean_args,

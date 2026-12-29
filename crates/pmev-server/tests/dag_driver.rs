@@ -497,7 +497,10 @@ async fn multi_module_dag_end_to_end_passes_with_verified_receipt_and_hides_modu
     let clock = Arc::new(AtomicU64::new(now));
     let clock_ref = clock.clone();
     let driver = DagDriver::new(
-        DagDriverConfig::new(LANE, ENV),
+        DagDriverConfig {
+            dispatch_scope: Some("test-scope".into()),
+            ..DagDriverConfig::new(LANE, ENV)
+        },
         store.clone(),
         make_signer(dir.path()),
         dir.path().to_path_buf(),
@@ -538,9 +541,64 @@ async fn multi_module_dag_end_to_end_passes_with_verified_receipt_and_hides_modu
     assert_eq!(bundle_a.source_modules.len(), 1);
     assert_eq!(bundle_a.source_modules[0].module, "Big.Defs");
 
+    // Before the D39 conclusion, only the exact live order is usable.
+    let mut payload = store.load_payload(LANE, &mod_a_id).unwrap();
+    assert!(payload.submitter_member_id.is_some());
+    assert!(driver.checked_dispatch(&payload, "test-scope").is_err());
+    // Match Store::leased_payload, preserving the submitter only in the center.
+    payload.submitter_member_id = None;
+    assert_eq!(
+        driver.checked_dispatch(&payload, "test-scope").unwrap(),
+        bundle_a
+    );
+    assert!(driver
+        .checked_dispatch(&payload, "other-toolchain")
+        .is_err());
+    let mut swapped = payload.clone();
+    swapped.request.request_id = "dag-different".into();
+    assert!(driver.checked_dispatch(&swapped, "test-scope").is_err());
+    swapped = payload.clone();
+    swapped.source.push_str("\n-- stale");
+    assert!(driver.checked_dispatch(&swapped, "test-scope").is_err());
+    let dir_a = driver.dag_dir("dag-pass-1");
+    let dispatch_path = dir_a
+        .join("dispatch")
+        .join(format!("{}.json", sha(mod_a_id.as_bytes())));
+    let original = std::fs::read(&dispatch_path).unwrap();
+    for variant in ["missing", "swap", "digest", "drop", "other-parent"] {
+        let mut changed = bundle_a.clone();
+        match variant {
+            "swap" => changed.module_name = "Big.Root".into(),
+            "digest" => changed.source_modules[0].expected_public_olean_blake3 = "0".repeat(64),
+            "drop" => changed.source_modules.clear(),
+            "other-parent" => changed.parent_request_id = "other".into(),
+            _ => {}
+        }
+        if variant == "missing" {
+            std::fs::remove_file(&dispatch_path).unwrap();
+        } else {
+            std::fs::write(&dispatch_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        }
+        assert!(
+            driver.checked_dispatch(&payload, "test-scope").is_err(),
+            "{variant}"
+        );
+    }
+    std::fs::write(&dispatch_path, original).unwrap();
+    let defs = dir_a
+        .join("modules")
+        .join(sha(b"Big.Defs"))
+        .join("olean/Big");
+    let hidden = defs.join("Defs.olean.private");
+    std::fs::write(&hidden, b"unapproved").unwrap();
+    assert!(driver.checked_dispatch(&payload, "test-scope").is_err());
+    std::fs::remove_file(hidden).unwrap();
+    assert!(driver.checked_dispatch(&payload, "test-scope").is_ok());
+
     // Pass 2: reviews Big.A closure, compiles Big.A seal, retires Big.A, dispatches Big.Root.
     clock.store(now + 200, Ordering::Relaxed);
     assert_eq!(driver.pass().unwrap(), 1);
+    assert!(driver.checked_dispatch(&payload, "test-scope").is_err());
     assert_eq!(
         store.job(LANE, &mod_a_id).unwrap().unwrap().state,
         InternalJobState::Exhausted
@@ -1024,6 +1082,180 @@ fn overall_deadline_expiry_respects_d29_clock_and_retires_inflight_modules() {
         store.job(LANE, &mod_b).unwrap().unwrap().state,
         InternalJobState::Exhausted
     );
+}
+
+#[test]
+fn recovery_preflight_checks_pending_scope_without_reissuing_a_completed_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let now = 1_700_000_000_000u64;
+    let (manifest, sources) = single_proof_manifest();
+    let open = || Store::open(&state.join("store"), StoreOptions::default()).unwrap();
+    let driver = |store: &Store, env: &str, scope: &str| {
+        let mut config = DagDriverConfig::new(LANE, env);
+        config.max_open_dags_per_pass = 1;
+        config.dispatch_scope = Some(scope.into());
+        DagDriver::new(
+            config,
+            store.clone(),
+            make_signer(state),
+            state.to_owned(),
+            Arc::new(RecordingCompiler::default()),
+            Arc::new(ScriptedReviewer::pass_all()),
+            Arc::new(Metrics::default()),
+            Arc::new(Notify::new()),
+        )
+        .unwrap()
+        .with_clock(Arc::new(move || now + 1000))
+    };
+    let signed = {
+        let store = open();
+        register_worker(&store, "draft-0123456789ab", "member-worker", now);
+        enqueue_dag_direct(&store, "finished", &manifest, &sources, now);
+        let first = driver(&store, ENV, "base-A");
+        first.check_recovery().unwrap();
+        assert_eq!(first.pass().unwrap(), 1);
+        edge_complete_module_with_kproof(
+            &store,
+            state,
+            "draft-0123456789ab",
+            None,
+            b"KPRF\x01finished",
+            now + 1100,
+        );
+        assert_eq!(first.pass().unwrap(), 1);
+        assert_eq!(
+            parse_receipt_from_status(&store, &make_signer(state), "finished").outcome,
+            Outcome::Passed
+        );
+        // A terminal DAG does not pin an old environment.
+        driver(&store, "other-env", "base-B")
+            .check_recovery()
+            .unwrap();
+        for id in ["pending-one", "pending-two"] {
+            enqueue_dag_direct(&store, id, &manifest, &sources, now + 1200);
+        }
+        store
+            .job_status(LANE, "finished")
+            .unwrap()
+            .unwrap()
+            .view
+            .signed
+            .unwrap()
+    };
+    let store = open();
+    assert!(driver(&store, "other-env", "base-B")
+        .check_recovery()
+        .is_err());
+    let restarted = driver(&store, ENV, "base-A");
+    restarted.check_recovery().unwrap();
+    for id in ["pending-one", "pending-two"] {
+        assert_eq!(restarted.pass().unwrap(), 1);
+        let rec = store.dag(LANE, id).unwrap().unwrap();
+        let plan = Plan::parse(&rec.payload.source).unwrap();
+        assert_eq!(
+            Progress::from_json(&plan, &rec.progress)
+                .unwrap()
+                .running(&plan),
+            ["Solo.Root"]
+        );
+    }
+    let previous = store
+        .job_status(LANE, "finished")
+        .unwrap()
+        .unwrap()
+        .view
+        .signed
+        .unwrap();
+    assert_eq!(previous, signed);
+    assert_eq!(store.lease_history(LANE, "finished").unwrap().len(), 1);
+
+    restarted.check_recovery().unwrap();
+    let other = driver(&store, ENV, "base-B");
+    let err = other.check_recovery().unwrap_err();
+    assert!(err.to_string().contains("base packs"), "{err}");
+    let scope = restarted.dag_dir("pending-one").join("order-scope.json");
+    let saved = std::fs::read(&scope).unwrap();
+    std::fs::remove_file(&scope).unwrap();
+    assert!(restarted.check_recovery().is_err());
+    std::fs::write(&scope, saved).unwrap();
+    restarted.check_recovery().unwrap();
+
+    // Older binaries could persist a proposal now barred by the module policy.
+    // Refuse it before any listener or compiler can pick it up on restart.
+    let (manifest, mut sources) = chain_manifest();
+    let raw = "set_option autoImplicit true\ndef Big.two : Nat := 2\n";
+    let old = sha(DEFS_SRC.as_bytes());
+    let new = sha(raw.as_bytes());
+    sources.remove(&old);
+    sources.insert(new.clone(), raw.into());
+    enqueue_dag_direct(
+        &store,
+        "legacy",
+        &manifest.replace(&old, &new),
+        &sources,
+        now + 1400,
+    );
+    let err = restarted.check_recovery().unwrap_err();
+    assert!(err.to_string().contains("module policy"), "{err}");
+    assert!(store.lease_history(LANE, "legacy").unwrap().is_empty());
+}
+
+#[test]
+fn closure_review_rechecks_each_upstream_against_the_dispatched_order() {
+    let worker = "draft-0123456789ab";
+    let now = 1_700_000_000_000u64;
+    let (manifest, sources) = chain_manifest();
+    for (name, file, field, change_label) in [
+        ("Big.Defs", "raw.kproof", "raw_kproof_sha256", true),
+        ("Big.Defs", "raw.kproof", "raw_kproof_sha256", false),
+        ("Big.A", "seal.kproof", "seal_kproof_sha256", true),
+        ("Big.A", "seal.kproof", "seal_kproof_sha256", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+        register_worker(&store, worker, "member-worker", now);
+        enqueue_dag_direct(&store, "dag-version", &manifest, &sources, now);
+        let reviewer = Arc::new(ScriptedReviewer::pass_all());
+        let driver = DagDriver::new(
+            DagDriverConfig::new(LANE, ENV),
+            store.clone(),
+            make_signer(dir.path()),
+            dir.path().to_path_buf(),
+            Arc::new(RecordingCompiler::default()),
+            reviewer.clone(),
+            Arc::new(Metrics::default()),
+            Arc::new(Notify::new()),
+        )
+        .unwrap()
+        .with_clock(Arc::new(move || now));
+        assert_eq!(driver.pass().unwrap(), 1);
+        edge_complete_module_with_kproof(&store, dir.path(), worker, None, b"KPRF\x01a", now);
+        assert_eq!(driver.pass().unwrap(), 1);
+        edge_complete_module_with_kproof(&store, dir.path(), worker, None, b"KPRF\x01root", now);
+
+        // After root dispatch, replace a transitive definition or direct seal
+        // with a different revision and a locally consistent file digest.
+        let module = driver
+            .dag_dir("dag-version")
+            .join("modules")
+            .join(sha(name.as_bytes()));
+        let path = module.join("meta.json");
+        let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let other = b"KPRF\x01different-revision";
+        fs::write(module.join(file), other).unwrap();
+        meta[field] = json!(sha(other));
+        if change_label {
+            meta["artifact_sha256"] = json!(sha(other));
+        }
+        fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        assert_eq!(driver.pass().unwrap(), 1);
+        assert_eq!(reviewer.calls.lock().unwrap().as_slice(), ["Big.A"]);
+        let receipt = parse_receipt_from_status(&store, &make_signer(dir.path()), "dag-version");
+        assert_eq!(receipt.outcome, Outcome::InfraFault);
+        assert_eq!(receipt.failure_class, Some(FailureClass::Environment));
+    }
 }
 
 #[test]

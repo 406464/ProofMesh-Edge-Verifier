@@ -14,6 +14,31 @@ use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
 use pmev_store::{ClaimedJob, WorkerProfile};
 use serde::Deserialize;
 
+use crate::dag_driver::{DagDriver, DagDriverError};
+
+/// Only the durable order reconstructed by the driver may supply DAG imports.
+pub(super) fn dag_dependencies(
+    driver: &DagDriver,
+    claimed: &ClaimedJob,
+    payload: &LeanPayload,
+    environment: &EdgeEnvironment,
+) -> Result<ResolvedDependencies, DagDriverError> {
+    if claimed.job.lane_id != driver.lane_id()
+        || claimed.job.request != payload.request
+        || claimed.lease.request_id != payload.request.request_id
+        || claimed.job.allow_sorry
+        || claimed.job.schedule.canary_kind.is_some()
+    {
+        return Err(DagDriverError::Config("DAG job scope mismatch"));
+    }
+    let bundle = driver.checked_dispatch(payload, &environment.dag_scope())?;
+    Ok(ResolvedDependencies {
+        precompiled_modules: vec![],
+        compile_from_source_modules: bundle.source_modules,
+        decisions: vec![],
+    })
+}
+
 /// Smallest cap the protocol can express.
 pub const MIN_MEMORY_CAP_MB: u32 = 256;
 /// Matches `-DmaxHeartbeats` in `guard_v2::LEAN_OPTIONS`.
@@ -30,6 +55,19 @@ pub struct EdgeEnvironment {
     /// Optional signed community/project extension packs used by Strategy-B (D38).
     #[serde(default)]
     pub extension_packs: Vec<PackRef>,
+}
+
+impl EdgeEnvironment {
+    /// Exclude temporary transport URLs and peers. Bind immutable content and order.
+    pub fn dag_scope(&self) -> String {
+        let roots: Vec<_> = self
+            .base_packs
+            .iter()
+            .map(|pack| (&pack.pack_id, &pack.bao_root, pack.size))
+            .collect();
+        let bytes = serde_json::to_vec(&(&self.toolchain, roots)).expect("serializable scope");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
 }
 
 /// Why a job cannot be handed out. Both end it, so it is not tried forever.
@@ -115,6 +153,14 @@ pub fn build_assignment_with_dependencies(
     memory_cap_mb: u32,
     extra_plan: Option<ResolvedDependencies>,
 ) -> Result<ClaimAssignment, Refusal> {
+    if payload.request.capability == pmev_scheduler::dag_l2::MODULE_CAPABILITY
+        && (extra_plan.is_none()
+            || payload.target_module.is_none()
+            || !payload.required_modules.is_empty()
+            || payload.allow_sorry)
+    {
+        return Err(Refusal::Fault("dag_dispatch_unavailable".into()));
+    }
     if !payload.required_modules.is_empty() && extra_plan.is_none() {
         // Project modules cannot be satisfied without a resolved Strategy-B plan.
         // Without them the compile would fail on an import and look like a bad proof.

@@ -19,11 +19,15 @@
 //!   overall deadlines from the first started module, and signing receipts exclusively for
 //!   `lean4:dag-l2` (never for internal `lean4:dag-module` jobs).
 
+mod dispatch;
+
 use crate::edge_api::certificate_dir;
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::metrics::Metrics;
 use crate::now_ms;
-use crate::statement_compiler::{platform, prepare_work_dir, CompilerLimits, LeanInstall, Runner};
+use crate::statement_compiler::{
+    platform, prepare_work_dir, CompileGate, CompilerLimits, LeanInstall, Runner,
+};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use pmev_arbiter::dag_closure::{assemble, merge, ClosureError, ClosureModule, ModuleKind};
@@ -59,12 +63,14 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::{watch, Notify};
 
 /// Default overall DAG deadline from the first started module (24 hours, per D29).
@@ -234,6 +240,8 @@ impl CompiledSeal {
 #[derive(Debug, Clone)]
 pub struct StatementCompileRequest {
     pub environment_id: String,
+    /// The same Lean module path used for the edge proof, from the center's plan.
+    pub module_name: String,
     /// Complete frozen statement source (`FrozenStatement::source`).
     pub frozen_source: String,
     /// Read-only directories holding center-compiled upstream `.olean` trees.
@@ -261,8 +269,7 @@ pub struct SandboxDagCompiler {
     limits: CompilerLimits,
     sandbox: Box<dyn Runner>,
     stop: Arc<AtomicBool>,
-    running: Mutex<usize>,
-    turn: Condvar,
+    gate: Arc<CompileGate>,
 }
 
 struct ExportedBuild {
@@ -306,11 +313,10 @@ impl SandboxDagCompiler {
         Ok(Self {
             installs,
             work,
+            gate: CompileGate::new(limits.parallel),
             limits,
             sandbox,
             stop,
-            running: Mutex::new(0),
-            turn: Condvar::new(),
         })
     }
 
@@ -347,28 +353,10 @@ impl SandboxDagCompiler {
         args
     }
 
-    fn wait_for_turn(&self) -> Result<CompileTurn<'_>, CompileError> {
-        let ends = Instant::now() + self.limits.queue_timeout;
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= self.limits.parallel {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(CompileError::Shutdown);
-            }
-            let left = ends.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(CompileError::ResourceLimit(
-                    "no free center compilation slot before queue timeout".into(),
-                ));
-            }
-            let nap = left.min(Duration::from_millis(100));
-            running = self
-                .turn
-                .wait_timeout(running, nap)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        *running += 1;
-        Ok(CompileTurn(self))
+    /// Share the memory budget with statement compilation and canary generation.
+    pub(crate) fn with_compile_gate(mut self, gate: Arc<CompileGate>) -> Self {
+        self.gate = gate;
+        self
     }
 
     /// Compiles `source` in the sandbox with `upstream_olean_dirs` staged read-only in
@@ -393,7 +381,18 @@ impl SandboxDagCompiler {
         if self.stop.load(Ordering::Relaxed) {
             return Err(CompileError::Shutdown);
         }
-        let _turn = self.wait_for_turn()?;
+        let _turn = self
+            .gate
+            .acquire(self.limits.queue_timeout, &self.stop)
+            .map_err(|_| {
+                if self.stop.load(Ordering::Relaxed) {
+                    CompileError::Shutdown
+                } else {
+                    CompileError::ResourceLimit(
+                        "no free center compilation slot before queue timeout".into(),
+                    )
+                }
+            })?;
         let io_err = |what: &str, err: io::Error| {
             tracing::warn!(%err, what, "DAG center compiler workspace error");
             CompileError::Inconclusive(format!("cannot prepare {what}"))
@@ -574,20 +573,6 @@ impl SandboxDagCompiler {
     }
 }
 
-struct CompileTurn<'a>(&'a SandboxDagCompiler);
-
-impl Drop for CompileTurn<'_> {
-    fn drop(&mut self) {
-        let mut running = self
-            .0
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *running -= 1;
-        self.0.turn.notify_one();
-    }
-}
-
 impl DagCompiler for SandboxDagCompiler {
     fn compile_definition(
         &self,
@@ -634,9 +619,10 @@ impl DagCompiler for SandboxDagCompiler {
     }
 
     fn compile_statement(&self, req: StatementCompileRequest) -> Result<Vec<u8>, CompileError> {
+        let rel_base = module_relative_base(&req.module_name)?;
         let built = self.compile_and_export(
             &req.environment_id,
-            None,
+            Some((&req.module_name, &rel_base)),
             &req.frozen_source,
             &req.upstream_olean_dirs,
             true,
@@ -1613,6 +1599,7 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
         //    read-only in `LEAN_PATH`.
         let statement_kproof = match self.compiler.compile_statement(StatementCompileRequest {
             environment_id: req.environment_id.clone(),
+            module_name: req.module_name.clone(),
             frozen_source: frozen_stmt.source.clone(),
             upstream_olean_dirs: req.upstream_olean_dirs.clone(),
         }) {
@@ -1636,10 +1623,11 @@ impl DagClosureReviewer for ArbiterDagClosureReviewer {
             .iter()
             .map(|d| d.raw_kproof_bytes.as_slice())
             .collect();
-        let frozen_lock = match Frozen::from_kproofs(
+        let frozen_lock = match Frozen::from_module_kproofs(
             &statement_kproof,
             &center_def_kproofs,
             &frozen_stmt.targets,
+            &req.module_name,
         ) {
             Ok(frozen) => frozen,
             Err(LockError::Unconfirmed(why) | LockError::Refused(why)) => {
@@ -2045,6 +2033,8 @@ struct ModuleArtifactMeta {
     seal_kproof_sha256: Option<String>,
     #[serde(default)]
     olean_rel_paths: Vec<String>,
+    #[serde(default)]
+    olean_digests: BTreeMap<String, String>,
 }
 
 /// Persisted dependency payload for edge workers claiming a `lean4:dag-module` job
@@ -2064,6 +2054,8 @@ pub struct DispatchBundle {
 
 #[derive(Debug, Clone)]
 pub struct DagDriverConfig {
+    /// Toolchain and immutable base roots configured for edge execution.
+    pub dispatch_scope: Option<String>,
     pub lane_id: String,
     pub environment_id: String,
     pub canonical_worker_id: String,
@@ -2081,6 +2073,7 @@ impl DagDriverConfig {
     pub fn new(lane_id: impl Into<String>, environment_id: impl Into<String>) -> Self {
         Self {
             lane_id: lane_id.into(),
+            dispatch_scope: None,
             environment_id: environment_id.into(),
             canonical_worker_id: DEFAULT_CANONICAL_WORKER_ID.into(),
             deadline_ms: DEFAULT_DAG_DEADLINE_MS,
@@ -2209,6 +2202,64 @@ impl DagDriver {
     pub fn with_center_can_run(mut self, can_run: CenterCanRunFn) -> Self {
         self.center_can_run = Some(can_run);
         self
+    }
+
+    pub fn lane_id(&self) -> &str {
+        &self.config.lane_id
+    }
+
+    pub fn environment_id(&self) -> &str {
+        &self.config.environment_id
+    }
+
+    /// Check every unfinished order before serving claims. In particular an environment
+    /// change on restart must not leave earlier orders silently skipped by `drive_one`.
+    pub fn check_recovery(&self) -> Result<(), DagDriverError> {
+        let mut cursor = None;
+        loop {
+            let page = self.store.open_dags_after(
+                self.lane_id(),
+                cursor.as_deref(),
+                self.config.max_open_dags_per_pass,
+            )?;
+            for request_id in &page {
+                let Some(dag) = self.store.dag(self.lane_id(), request_id)? else {
+                    return Err(DagDriverError::Config("cannot reload unfinished DAG"));
+                };
+                if dag.payload.request.capability != DAG_CAPABILITY
+                    || dag.payload.request.environment_id != self.environment_id()
+                {
+                    return Err(DagDriverError::Config(
+                        "unfinished DAG has a different scope",
+                    ));
+                }
+                self.check_order_scope(&dag.payload, dag.revision, false)?;
+                // Reapply current admission rules to orders persisted by earlier binaries.
+                let plan = Plan::parse(&dag.payload.source)
+                    .map_err(|_| DagDriverError::Config("invalid pending DAG manifest"))?;
+                Progress::from_json(&plan, &dag.progress)
+                    .map_err(|_| DagDriverError::Config("invalid pending DAG progress"))?;
+                let mut sources = BTreeMap::new();
+                for module in plan.modules() {
+                    let digest = &module.source_sha256;
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        sources.entry(digest.clone())
+                    {
+                        let raw = self.store.dag_source(self.lane_id(), request_id, digest)?;
+                        entry.insert(raw);
+                    }
+                }
+                plan.check_sources(&sources)
+                    .map_err(|_| DagDriverError::Config("invalid pending DAG sources"))?;
+                crate::dag_api::mode_m::check(&plan, &sources).map_err(|_| {
+                    DagDriverError::Config("pending DAG violates current module policy")
+                })?;
+            }
+            if page.len() < self.config.max_open_dags_per_pass as usize {
+                return Ok(());
+            }
+            cursor = page.into_iter().last();
+        }
     }
 
     /// Artifact root directory for a specific DAG request:
@@ -2370,6 +2421,8 @@ impl DagDriver {
                 );
             }
         };
+
+        self.check_order_scope(&record.payload, record.revision, true)?;
 
         // If already decided before a crash, finish settlement immediately.
         if progress.outcome(&plan).is_some() {
@@ -3732,6 +3785,7 @@ impl DagDriver {
             public_olean_blake3: Some(compiled.public_olean_blake3.clone()),
             raw_kproof_sha256: sha256_hex(&compiled.raw_kproof_bytes),
             seal_kproof_sha256: None,
+            olean_digests: dispatch::digests(&compiled.olean_files),
             olean_rel_paths,
         };
         let meta_bytes = serde_json::to_vec(&meta)
@@ -3779,6 +3833,7 @@ impl DagDriver {
             public_olean_blake3: Some(seal.public_olean_blake3.clone()),
             raw_kproof_sha256: raw_kproof_sha256.to_owned(),
             seal_kproof_sha256: Some(sha256_hex(&seal.seal_kproof_bytes)),
+            olean_digests: dispatch::digests(&seal.olean_files),
             olean_rel_paths,
         };
         let meta_bytes = serde_json::to_vec(&meta)
@@ -3811,6 +3866,7 @@ impl DagDriver {
             raw_kproof_sha256: raw_kproof_sha256.to_owned(),
             seal_kproof_sha256: None,
             olean_rel_paths: Vec::new(),
+            olean_digests: BTreeMap::new(),
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|err| DagDriverError::CorruptArtifact(err.to_string()))?;
@@ -3861,6 +3917,8 @@ impl DagDriver {
                     upstream.module_name
                 )));
             }
+            let artifact = self.load_module_meta(request_id, &upstream.module_name)?;
+            dispatch::verify_tree(&olean_dir, &artifact)?;
             dirs.push(olean_dir);
         }
         Ok(dirs)
@@ -3915,7 +3973,7 @@ impl DagDriver {
         let path = dispatch_dir.join(format!("{}.json", sha256_hex(module_request_id.as_bytes())));
         write_atomic(&path, &bytes)
             .map_err(|err| DagDriverError::Io("write dispatch bundle".into(), err))?;
-        Ok(())
+        self.bind_dispatch(request_id, module_request_id, &bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3957,6 +4015,22 @@ impl DagDriver {
         for upstream in transitive_upstream_modules(plan, &module.module_name) {
             let dir = self.module_dir(request_id, &upstream.module_name);
             let meta = self.load_module_meta(request_id, &upstream.module_name)?;
+            // The driver may have restarted since dispatch. A local file and its
+            // metadata can agree with each other but belong to a different order.
+            let artifact = match upstream.role {
+                Role::Definitions => Some(&meta.raw_kproof_sha256),
+                Role::Proof => meta.seal_kproof_sha256.as_ref(),
+            };
+            if meta.role != upstream.role
+                || artifact != Some(&meta.artifact_sha256)
+                || order.dependencies.get(&upstream.module_name) != Some(&meta.artifact_sha256)
+            {
+                return Err(DagDriverError::CorruptArtifact(format!(
+                    "upstream revision mismatch for {}",
+                    upstream.module_name
+                )));
+            }
+            dispatch::verify_tree(&dir.join("olean"), &meta)?;
             let raw_kproof_bytes =
                 read_verified_kproof(&dir.join("raw.kproof"), &meta.raw_kproof_sha256)
                     .map_err(DagDriverError::CorruptArtifact)?;
@@ -4148,7 +4222,9 @@ fn ensure_dir_no_symlink(dir: &Path) -> Result<(), DagDriverError> {
                     ensure_dir_no_symlink(parent)?;
                 }
             }
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder = builder;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -4460,7 +4536,9 @@ mod tests {
         ClosureReviewRequest {
             environment_id: "env-dag".into(),
             parent_request_id: "dag-parent-1".into(),
-            module_name: "Big.Main".into(),
+            // The pinned closure samples were exported by Lean --stdin. This
+            // identifier is the root module of that fixture, not its namespace.
+            module_name: SUBMISSION_MODULE.into(),
             module_payload: payload,
             worker_id: "draft-0123456789ab".into(),
             submitted_kproof_path: submitted_path,
@@ -5107,22 +5185,25 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_dag_compiler_keeps_the_hard_limit_for_stdin_statements() {
+    fn sandbox_dag_compiler_binds_the_frozen_statement_to_the_named_proof_module() {
         const SOURCE: &str = "import Init\naxiom statement : True\n";
         let (_inst_dir, install) = toy_install();
         let work = tempfile::tempdir().unwrap();
         let runner = ScriptedRunner::new(vec![
             Box::new(|spec, limits| {
                 assert_dag_lean_limits(spec, limits, 3072, 11_264);
-                assert!(spec.args.iter().any(|arg| arg == "--stdin"));
-                assert!(spec.args.iter().all(|arg| arg != "-R"));
-                assert_eq!(spec.stdin, SOURCE.as_bytes());
+                assert!(spec.args.iter().any(|arg| arg == "-R"));
+                assert!(spec.args.iter().all(|arg| arg != "--stdin"));
+                assert!(spec.stdin.is_empty());
+                let file = Path::new(spec.args.last().unwrap());
+                assert!(file.ends_with("Big/Root.lean"));
+                assert_eq!(fs::read(file).unwrap(), SOURCE.as_bytes());
                 fs::write(spec.scratch.join(OLEAN_OUT), b"statement-olean").unwrap();
                 Ok(report_ok(vec![OLEAN_OUT.into()]))
             }),
             Box::new(|spec, limits| {
                 assert_eq!(limits.memory_bytes, 3072 * MIB);
-                assert_eq!(spec.args[0], SUBMISSION_MODULE);
+                assert_eq!(spec.args[0], "Big.Root");
                 fs::write(spec.scratch.join(KPROOF_OUT), SAMPLE_STATEMENT).unwrap();
                 Ok(report_ok(vec![KPROOF_OUT.into()]))
             }),
@@ -5141,6 +5222,7 @@ mod tests {
         let statement = compiler
             .compile_statement(StatementCompileRequest {
                 environment_id: "env-dag".into(),
+                module_name: "Big.Root".into(),
                 frozen_source: SOURCE.into(),
                 upstream_olean_dirs: vec![],
             })

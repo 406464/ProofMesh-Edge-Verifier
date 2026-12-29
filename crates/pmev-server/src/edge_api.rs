@@ -12,6 +12,7 @@ mod auth;
 pub(crate) mod canary;
 mod chunks;
 pub(crate) mod dispatch;
+mod extensions;
 mod handle;
 mod limits;
 pub mod p2p_directory;
@@ -514,8 +515,12 @@ pub struct Center {
     pub can_run: Box<CanRun>,
 }
 
+type DagHook = Arc<std::sync::OnceLock<Arc<crate::dag_driver::DagDriver>>>;
+
 #[derive(Default)]
 pub struct EdgeHooks {
+    /// Empty until startup has validated the independent DAG lane.
+    pub dag_driver: Option<DagHook>,
     pub review: Option<Arc<dyn FinalReview>>,
     /// Optional targeted `/v1/status` long-poll wakeup registry.
     pub status_waiters: Option<Arc<StatusWaiters>>,
@@ -712,6 +717,8 @@ struct EdgeLane {
 }
 
 struct Edge {
+    extensions: extensions::Extensions,
+    dag_driver: Option<DagHook>,
     config: EdgeConfig,
     lanes: Vec<EdgeLane>,
     store: Store,
@@ -969,6 +976,8 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let settle = hooks.settle.unwrap_or_else(|| Arc::new(Notify::new()));
     let edge = Arc::new(Edge {
         r2_uploads: r2_upload::Uploads::new(&config, state_dir)?,
+        extensions: extensions::Extensions::new(state_dir, &config),
+        dag_driver: hooks.dag_driver,
         lanes: served,
         auth: HostAuth::new(host_origin, config.auth_ttl)
             .map_err(|_| EdgeSetupError::HostClient)?,
@@ -1486,6 +1495,17 @@ impl Edge {
         self.lanes
             .iter()
             .filter(|lane| private_packs || !lane.private_packs)
+            .filter(|lane| match lane.capability.as_str() {
+                pmev_scheduler::dag_l2::DAG_CAPABILITY => false,
+                pmev_scheduler::dag_l2::MODULE_CAPABILITY => self
+                    .dag_driver
+                    .as_ref()
+                    .and_then(|hook| hook.get())
+                    .is_some_and(|driver| {
+                        driver.lane_id() == lane.id && driver.environment_id() == lane.environment
+                    }),
+                _ => true,
+            })
             .filter(|lane| {
                 let environment = self.config.environments.get(&lane.environment);
                 environment.is_some_and(|e| request.toolchains.contains(&e.toolchain))
@@ -2036,42 +2056,65 @@ impl Edge {
             let env_id = &claimed.job.request.environment_id;
             let assembled = match edge.config.environments.get(env_id) {
                 Some(environment) => {
-                    let extra_plan = if payload.required_modules.is_empty() {
+                    let dag = payload.request.capability == pmev_scheduler::dag_l2::MODULE_CAPABILITY;
+                    let extra_plan = if dag {
+                        let driver = edge.dag_driver.as_ref().and_then(|hook| hook.get());
+                        let Some(driver) = driver else {
+                            return Ok(Prepared::Trouble);
+                        };
+                        match assign::dag_dependencies(driver, &claimed, &payload, environment) {
+                            Ok(deps) => Some(deps),
+                            Err(crate::dag_driver::DagDriverError::Store(err)) if is_trouble(&err) => {
+                                return Ok(Prepared::Trouble);
+                            }
+                            Err(_) => return Ok(Prepared::Refused(Refusal::Fault(
+                                "dag_dispatch_unavailable".into(),
+                            ))),
+                        }
+                    } else if payload.required_modules.is_empty() {
                         None
                     } else {
-                        let req = strategy_b::PlanRequest {
-                            store: &edge.store,
-                            environment_id: env_id,
-                            environment,
-                            extension_packs: &environment.extension_packs,
-                            required_modules: &payload.required_modules,
-                            pack_index: edge.packs.as_deref(),
-                            catalog: edge.module_catalog.as_deref(),
-                            policy: ArtifactFetchPolicy::default(),
-                            // D20 / D38 §2-3 / Audit HIGH #4: keep source-compile disabled
-                            // on live relocated packs until worker-side relocation + full D7
-                            // triad verification and fallback-to-pack download are wired.
-                            allow_source_compile: false,
-                        };
-                        match strategy_b::plan_dependencies(&req, |key| {
-                            edge.scheduler.worker_has_key(&lease.worker_id, key)
-                        }) {
-                            Ok(plan) => Some(plan),
-                            Err(strategy_b::StrategyBError::DependencyUnavailable(_)) => {
-                                return Ok(Prepared::Refused(Refusal::Fault(
-                                    "dependency_unavailable".into(),
-                                )));
-                            }
-                            Err(strategy_b::StrategyBError::ManifestsPending(_)) => {
-                                tracing::warn!(
-                                    environment = %env_id,
-                                    "base pack manifests not yet loaded; postponing job with required_modules"
-                                );
-                                return Ok(Prepared::Trouble);
-                            }
-                            Err(strategy_b::StrategyBError::Store(_)) => {
-                                tracing::error!("strategy-b module lookup failed");
-                                return Ok(Prepared::Trouble);
+                        match edge.extensions.plan(
+                            edge.packs.as_deref(), environment, &payload, lease, now_ms(),
+                        ) {
+                            Ok(Some(plan)) => Some(plan),
+                            Err(()) => return Ok(Prepared::Trouble),
+                            Ok(None) => {
+                                let req = strategy_b::PlanRequest {
+                                    store: &edge.store,
+                                    environment_id: env_id,
+                                    environment,
+                                    extension_packs: &environment.extension_packs,
+                                    required_modules: &payload.required_modules,
+                                    pack_index: edge.packs.as_deref(),
+                                    catalog: edge.module_catalog.as_deref(),
+                                    policy: ArtifactFetchPolicy::default(),
+                                    // D20 / D38 §2-3 / Audit HIGH #4: keep source-compile disabled
+                                    // on live relocated packs until worker-side relocation + full D7
+                                    // triad verification and fallback-to-pack download are wired.
+                                    allow_source_compile: false,
+                                };
+                                match strategy_b::plan_dependencies(&req, |key| {
+                                    edge.scheduler.worker_has_key(&lease.worker_id, key)
+                                }) {
+                                    Ok(plan) => Some(plan),
+                                    Err(strategy_b::StrategyBError::DependencyUnavailable(_)) => {
+                                        return Ok(Prepared::Refused(Refusal::Fault(
+                                            "dependency_unavailable".into(),
+                                        )));
+                                    }
+                                    Err(strategy_b::StrategyBError::ManifestsPending(_)) => {
+                                        tracing::warn!(
+                                            environment = %env_id,
+                                            "base pack manifests not yet loaded; postponing job with required_modules"
+                                        );
+                                        return Ok(Prepared::Trouble);
+                                    }
+                                    Err(strategy_b::StrategyBError::Store(_)) => {
+                                        tracing::error!("strategy-b module lookup failed");
+                                        return Ok(Prepared::Trouble);
+                                    }
+                                }
                             }
                         }
                     };
@@ -2121,6 +2164,12 @@ impl Edge {
                 }
                 None => Err(Refusal::Fault("environment_not_configured".into())),
             };
+            // A large closure can outlive the reservation during assembly.
+            if payload.request.capability == pmev_scheduler::dag_l2::MODULE_CAPABILITY
+                && assembled.is_ok()
+            {
+                edge.store.leased_payload(&lease.lease_ref(), &lease.worker_id, now_ms())?;
+            }
             Ok(assembled.map_or_else(Prepared::Refused, |(bytes, count)| Prepared::Ready(bytes, count)))
         })
         .await
@@ -2187,9 +2236,11 @@ async fn start(
     let shared = edge.clone();
     let expires_at_ms = blocking(&edge.writes, move || {
         let lease = shared.resolve(&request.lease)?;
-        Ok(shared
+        let expires = shared
             .store
-            .start(&lease, &request.worker_id, RUN_TTL_MS, now_ms())?)
+            .start(&lease, &request.worker_id, RUN_TTL_MS, now_ms())?;
+        shared.extensions.renew(&lease.lease_id, expires);
+        Ok(expires)
     })
     .await?;
     message(&StartResponse {
@@ -2451,6 +2502,7 @@ impl Edge {
             return Err(EdgeError::STALE);
         }
         let expires = self.store.renew(lease, worker_id, ttl, now)?;
+        self.extensions.renew(&lease.lease_id, expires);
         // The store caps the total time. Close to the cap, another renewal is no use.
         let cancel = expires < now + ttl.min(u64::from(RENEW_INTERVAL_SECS) * 1000);
         Ok((expires, cancel))

@@ -115,6 +115,34 @@ Environment=PMEV_R2_UPLOAD_ENDPOINT=https://<account-id>.r2.cloudflarestorage.co
 
 仅有草稿的通道不会自动生成正式金丝雀。`canaries_ready=0` 不能单独说明两个节点离线，库存充足也不能证明某节点满足派单条件。
 
+## R03 迁移后离线复核
+
+只处理获授权的隔离副本。先核对源端和接收端的文件清单、字节数与单独保存的 SHA-256。保留原始归档，对工作副本运行 SQLite 完整性检查。源机使用 WAL 时，优先通过 SQLite Online Backup API 从只读源取得一致性快照。若只有主文件及其 WAL，先在隔离副本恢复并重新导出完整的单文件快照。直接丢弃 WAL 可能丢失最近提交。遇到独立挂载的服务，先比对服务实际打开的文件和取数路径的设备号及 inode。
+
+[离线核对脚本](../deploy/scripts/audit_r03.py)只接受单个正式 L1 小证明的工作目录。材料需来自同一中心和同一获胜租约。目录内使用以下固定文件名，两个 JSON 均为 UTF-8 对象，仅包含表中字段。不要传入签名 URL、票据全文、认证头、令牌或回执密钥。
+
+| 文件 | 来源与字段 |
+| --- | --- |
+| `pmev.sqlite3` | 已关闭的中心一致性快照。脚本以 `mode=ro&immutable=1` 打开，遇见 WAL、SHM 或回滚日志即停止。禁止指向在用库。 |
+| `upload.json` | 根据受限作业记录与原上传记录整理。字段为 `job_id`（整数）、`request_sha256`、`lease_sha256`、`object_sha256`、`encoding`、`encoded_size_bytes`（整数）和 `encoded_sha256`。编码信息取自成功的完成请求及相应 PUT 记录。 |
+| `readback.json` | 独立回读记录。字段为 `object_sha256`、`http_status`（整数 200）、`content_length`（整数）、`metadata_sha256`（响应的 `x-amz-meta-sha256`）、`content_range` 与 `content_encoding`（二者均须为 `null`，对应响应中无此头）。 |
+| `readback.bin` | 上述独立 GET 留存的完整响应体，保留上传时的编码。无独立回读或缺失上传摘要则记为证据缺失，不能用重压缩、解码后的副本、ETag 或累计字节数补填。 |
+
+摘要统一为 SHA-256 小写十六进制。以下三个字段由受限记录的保管人在本地生成。每条记录都应从各自来源独立提取，禁止把一侧值直接抄到另一侧。
+
+- `request_sha256` 对 Host 请求号的 UTF-8 原文取摘要，无换行。此字段仅用于定位作业。边缘票据的请求号为不透明句柄，不能直接与 Host 编号对照。
+- `lease_sha256` 对上传记录的 `[worker_id, lease_id]` 取摘要。脚本用数据库的获胜租约核对，中心真实代次以 `jobs.winner_epoch` 和 `job_leases.epoch` 为准。
+- `object_sha256` 对 `[账户源, 桶名, 完整对象键]` 取摘要。账户源使用无尾斜杠的规范 HTTPS 源，键含前缀、不带起始斜杠，保留大小写，用原始键名，不附查询串。两个数组均按 `json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")` 序列化。
+
+```sh
+python3 -B deploy/scripts/test_audit_r03.py
+python3 -B deploy/scripts/audit_r03.py /path/to/isolated-working-copy
+```
+
+仅覆盖解码后小于 32 KiB、编码为 `identity` 或单帧 `zstd` 的直传。Zstd 需 Python 3.14 或更新版本的 `compression.zstd`。脚本按调度器的 ASCII 大小写不敏感规则排除提交人，核对非零规范租约编号、禁用草稿占位符的策略、无失败分类的通过结果及签名记录、中心已启动复核、来源与租约匹配。随后比较 GET 原始字节、响应元数据和原上传编码摘要，再将解码后证明与租约中的 `kproof_sha256`、`kproof_size_bytes` 对照。`submission_sha256` 覆盖提交消息，不能代替编码摘要。
+
+退出码 0 只表示这些记录与字节一致。1 表示不匹配，2 表示材料缺失、输入无效或编码不支持。脚本不能证明 GET 的独立性、验证历史 HMAC 或替代内核重放。迁移后仍需核对受限访问记录的对象与时间，用受控验签环境复查原编号和回执，确认 19 个字段及签名不变。旧对象已清理且原始记录不足时，保留未决结论，另获授权后用新编号单独复测。
+
 ## 回滚
 
 先停止向试点环境入新单，保留在途租约与中心复核所需的服务。等回传结束后，移除节点上传源，关闭中心上传开关，恢复上一个可用环境及其信任根配置。仅关闭下载开关还会留下无授权的私有 URL，需一并恢复此前的包地址。保留状态目录、已验证凭证和回执。泄露时立即撤销相应密钥并按故障流程恢复。不要将桶改成公开访问来排障。

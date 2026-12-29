@@ -3,6 +3,8 @@
 #[path = "edge_api/canary_inventory.rs"]
 mod canary_inventory;
 mod common;
+#[path = "edge_api/extensions.rs"]
+mod extensions;
 #[path = "edge_api/r2.rs"]
 mod r2;
 

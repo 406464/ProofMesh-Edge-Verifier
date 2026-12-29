@@ -160,6 +160,16 @@ impl Node {
     }
 
     async fn submit(&self, lease: LeaseRef, result: EdgeResult, certificate: Option<&[u8]>) {
+        let (status, body) = self.try_submit(lease, result, certificate).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    }
+
+    async fn try_submit(
+        &self,
+        lease: LeaseRef,
+        result: EdgeResult,
+        certificate: Option<&[u8]>,
+    ) -> (u16, Vec<u8>) {
         let report = SubmitResultRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
             worker_id: self.worker_id.clone(),
@@ -181,7 +191,7 @@ impl Node {
         let kind = "multipart/form-data; boundary=b";
         let (status, body) = self.send(PATH_SUBMIT_RESULT, kind, form).await;
         check_redacted(&String::from_utf8_lossy(&body));
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        (status, body)
     }
 
     /// Claim the job and hand in a certificate that proves nothing.
@@ -488,6 +498,8 @@ async fn upgrade_and_rollback_preserve_votes_receipts_and_queued_work() {
         }
     }
     let receipt = host.status("wrong").await;
+    assert_eq!(receipt.0, 200);
+    assert!(mac_is_valid(RECEIPT, &receipt.1["signed"]));
     let queued = job(
         "later",
         FORMAL,
@@ -496,21 +508,163 @@ async fn upgrade_and_rollback_preserve_votes_receipts_and_queued_work() {
         &[],
     );
     assert_eq!(host.enqueue(&queued).await.1["status"], "enqueued");
+    let switch = Instant::now();
     drop(server);
 
     for binary in [&old, &next] {
         let (_server, host) = boot(binary);
+        let ready = switch.elapsed();
         assert_eq!(host.status("wrong").await, receipt);
         assert!(matches!(
             judged(&host, &wrong).await,
             TrustedJobStatus::Completed { .. }
         ));
+        if binary == &old {
+            println!(
+                "[rollback] ready_ms={} verified_ms={}",
+                ready.as_millis(),
+                switch.elapsed().as_millis()
+            );
+        }
         assert_eq!(host.enqueue(&queued).await.1["status"], "replayed");
         assert!(matches!(
             judged(&host, &queued).await,
             TrustedJobStatus::Pending { .. }
         ));
     }
+}
+
+/// R05 uses a synthetic silent client, never a signal against a service. The
+/// successor and center perform a real formal review on an isolated loopback.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PMEV_PREVIOUS_SERVER, real worker, Lean, exporter, replay and 120s real lease expiry"]
+async fn real_expiry_late_post_and_rollback_on_a_fresh_snapshot() {
+    let previous = setting("PMEV_PREVIOUS_SERVER");
+    assert_ne!(sha256(&previous), sha256(&common::real_server_binary()));
+    let RealChain {
+        server,
+        host,
+        dir,
+        _central,
+        home,
+        config,
+        ..
+    } = real_chain(false).await;
+    let good = job(
+        "handover",
+        FORMAL,
+        "theorem Demo.ok : Chain.two + Chain.two = 4",
+        "rfl",
+        &["Chain.Base"],
+    );
+    assert_eq!(host.enqueue(&good).await.0, 200);
+    let first = Node::new(&server, OTHER_TOKEN);
+    let lease = first.begin().await;
+    let silent = Instant::now();
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    let worker = start_worker(home.path(), &config);
+    let verdict = until(
+        240,
+        "successor did not finish",
+        [&server, &worker],
+        async || {
+            let status = judged(&host, &good).await;
+            (!matches!(status, TrustedJobStatus::Pending { .. })).then_some(status)
+        },
+    )
+    .await;
+    assert!(says_passed(&verdict));
+    let elapsed = silent.elapsed();
+    drop(worker);
+    let before = host.status("handover").await;
+    assert_eq!(before.0, 200);
+    let check = |view: &Value| {
+        assert!(mac_is_valid(RECEIPT, &view["signed"]));
+        let payload: Value =
+            serde_json::from_str(view["signed"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 19);
+        assert_eq!(payload["worker_id"], edge_worker_id(WORKER_TOKEN));
+        assert_eq!(payload["attempt"], view["attempts"]);
+        assert_eq!(payload["content_sha256"], good["request"]["content_sha256"]);
+        assert_eq!(payload["outcome"], "passed");
+    };
+    check(&before.1);
+    let (code, reply) = first
+        .try_submit(
+            lease,
+            EdgeResult::Failed(FailedReport {
+                diagnostics: "late".into(),
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(code, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply).unwrap()["error"],
+        "stale_lease"
+    );
+    assert_eq!(host.status("handover").await, before);
+
+    // Quiescent test state. Build a consistent, independent SQLite image
+    // without copying a live WAL or replacing files in the source directory.
+    let snapshot = tempfile::tempdir().unwrap();
+    let target = snapshot.path().join("store");
+    fs::create_dir(&target).unwrap();
+    let source = dir.path().join("store");
+    let backup = Instant::now();
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            source.join(DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (epoch, expired, winners):(i64,i64,i64)=db.query_row(
+            "SELECT j.winner_epoch, SUM(l.lease_state='expired' AND l.reported_failure_class='timeout'), SUM(l.lease_id=j.winner_lease_id)
+             FROM jobs j JOIN job_leases l USING(job_id) WHERE j.request_id='handover' GROUP BY j.job_id",[],
+             |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((epoch, expired, winners), (2, 1, 1));
+        db.execute("VACUUM INTO ?1", [target.join(DATABASE).to_str().unwrap()])
+            .unwrap();
+    }
+    let snapshot_time = backup.elapsed();
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            target.join(DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let result: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(result, "ok");
+    }
+    // Only the test store's sidecars accompany the copy. The old server
+    // runs in status-only use, with no edge port or external callbacks.
+    for entry in fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target.join(entry.file_name()));
+        }
+    }
+    let clock = Instant::now();
+    drop(server);
+    let mut cmd = Command::new(previous);
+    cmd.env_clear().envs(common::vars(snapshot.path()));
+    let old = Process::spawn(cmd);
+    let restored = Host::new(old.address("L1"), SUBMIT);
+    assert_eq!(restored.get("/healthz").await.0, 200);
+    let ready = clock.elapsed();
+    let after = restored.status("handover").await;
+    assert_eq!(after, before);
+    check(&after.1);
+    assert!(says_passed(&judged(&restored, &good).await));
+    println!(
+        "[r05] lease_to_receipt_ms={} stale_status={code} sqlite_ms={} ready_ms={} verified_ms={}",
+        elapsed.as_millis(),
+        snapshot_time.as_millis(),
+        ready.as_millis(),
+        clock.elapsed().as_millis()
+    );
 }
 
 // ------------------------------------------------------------- the real worker
@@ -721,15 +875,25 @@ struct RealChain {
     _central: tempfile::TempDir,
     home: tempfile::TempDir,
     config: PathBuf,
+    vars: Vars,
 }
 
 async fn real_chain(with_sieve: bool) -> RealChain {
+    real_chain_mode(with_sieve, false).await
+}
+
+async fn real_chain_mode(with_sieve: bool, enable_dag: bool) -> RealChain {
     let published = publish().await;
     let dir = tempfile::tempdir().unwrap();
     let origin = identity_host().await;
-    // Next to the test program, on the disk that holds the build: about 600 MB.
-    let program = std::env::current_exe().unwrap();
-    let central = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+    // The private Lean copy needs about 600 MB. DAG tests can place all their
+    // files on a dedicated temporary volume, including a per-user tmpfs.
+    let central = if enable_dag {
+        tempfile::tempdir().unwrap()
+    } else {
+        let program = std::env::current_exe().unwrap();
+        tempfile::tempdir_in(program.parent().unwrap()).unwrap()
+    };
     let modules = [("Chain.Base", &published.object[..])];
     let review = if with_sieve {
         install(
@@ -758,9 +922,10 @@ async fn real_chain(with_sieve: bool) -> RealChain {
     ] {
         vars.insert(name.into(), file.to_str().unwrap().into());
     }
-    let mut command = sandboxing(&common::real_server_binary());
-    command.envs(&vars);
-    let server = Process::spawn(command);
+    if enable_dag {
+        enable_dag_lane(&mut vars);
+    }
+    let server = launch_real_center(&vars).await;
     let host = Host::new(server.address("L1"), SUBMIT);
 
     let home = tempfile::tempdir().unwrap();
@@ -786,7 +951,221 @@ async fn real_chain(with_sieve: bool) -> RealChain {
         _central: central,
         home,
         config,
+        vars,
     }
+}
+
+fn enable_dag_lane(vars: &mut Vars) {
+    for (name, value) in [
+        ("PM_VERIFY_DAG_ENABLED", "1"),
+        ("PM_VERIFY_DAG_ENVIRONMENT", "env-v1"),
+        ("PM_VERIFY_DAG_BIND", "127.0.0.1:0"),
+        ("PM_VERIFY_DAG_WORKER_ID", "dag-center"),
+        ("PM_VERIFY_DAG_SUBMIT_TOKEN", DAG_SUBMIT.as_str()),
+        ("PM_VERIFY_DAG_RECEIPT_KEY", DAG_KEY.as_str()),
+    ] {
+        vars.insert(name.into(), value.into());
+    }
+}
+
+async fn launch_real_center(vars: &Vars) -> Process {
+    let mut command = sandboxing(&common::real_server_binary());
+    command.envs(vars);
+    let mut server = Process::spawn(command);
+    if vars.contains_key("PM_VERIFY_DAG_ENABLED") {
+        // The opt-in listener waits for the full compiler and kernel preflight.
+        let end = Instant::now() + Duration::from_secs(420);
+        while !server.log().contains("listener=\"edge\"") {
+            assert!(
+                server.child.try_wait().unwrap().is_none() && Instant::now() < end,
+                "DAG center did not become ready: {}",
+                checked_log(&server)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    server
+}
+
+// Generate independent ephemeral credentials for this test process.
+// A restarted test center and its client must see the same pair.
+fn ephemeral_value() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    hex::encode(bytes)
+}
+
+static DAG_SUBMIT: std::sync::LazyLock<String> = std::sync::LazyLock::new(ephemeral_value);
+static DAG_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(ephemeral_value);
+
+fn dag_diamond(id: &str) -> Value {
+    let mut modules = Vec::new();
+    let mut sources = serde_json::Map::new();
+    let defs = "def Big.two : Nat := 2\n";
+    let hash = |source: &str| hex::encode(Sha256::digest(source.as_bytes()));
+    sources.insert(hash(defs), defs.into());
+    modules.push(json!({
+        "role":"definitions", "module_name":"Big.Defs",
+        "source_sha256":hash(defs), "imports":["Init", "Init.Prelude"]
+    }));
+    for (name, deps, proposition, proof) in [
+        ("Big.A", vec!["Big.Defs"], "Big.two = 2", "rfl"),
+        ("Big.B", vec!["Big.Defs"], "2 = Big.two", "rfl"),
+        (
+            "Big.Root",
+            vec!["Big.A", "Big.B"],
+            "Big.two = Big.two",
+            "Eq.trans Big.A.main Big.B.main",
+        ),
+    ] {
+        let signature = format!("theorem {name}.main : {proposition}");
+        let source = format!("{signature} := {proof}\n");
+        modules.push(json!({
+            "role":"proof", "module_name":name, "source_sha256":hash(&source),
+            "imports":["Init"], "deps":deps, "signatures":[signature]
+        }));
+        sources.insert(hash(&source), source.into());
+    }
+    let manifest = json!({"schema_version":1, "root":"Big.Root", "modules":modules}).to_string();
+    let job = payload_for(id, "lean4:dag-l2", "env-v1", &manifest);
+    json!({"request":job["request"], "manifest":manifest, "sources":sources,
+        "submitter_member_id":job["submitter_member_id"]})
+}
+
+/// Observe the isolated test database with a fresh short-lived read-only connection.
+fn dag_modules(state: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        state.join("store").join(DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = db.prepare(
+        "SELECT request_id FROM jobs WHERE capability='lean4:dag-module' AND signed_payload IS NULL"
+    ).unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+async fn await_dag(
+    host: &Host,
+    job: &Value,
+    server: &Process,
+    worker: &Process,
+    seconds: u64,
+) -> Value {
+    let id = job["request"]["request_id"].as_str().unwrap();
+    let view = until(seconds, "no DAG receipt", [server, worker], async || {
+        let (code, view) = host.status(id).await;
+        assert_eq!(code, 200);
+        (!view["signed"].is_null()).then_some(view)
+    })
+    .await;
+    assert!(mac_is_valid(&DAG_KEY, &view["signed"]));
+    let receipt: Value = serde_json::from_str(view["signed"]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        receipt["outcome"],
+        "passed",
+        "{receipt}\nserver: {}\nworker: {}",
+        checked_log(server),
+        checked_log(worker)
+    );
+    assert_eq!(receipt.as_object().unwrap().len(), 19);
+    assert_eq!(receipt["attempt"], view["attempts"]);
+    assert_eq!(receipt["content_sha256"], job["request"]["content_sha256"]);
+    assert_eq!(receipt["worker_id"], "dag-center");
+    assert_eq!(receipt["request_id"], id);
+    assert_eq!(receipt["capability"], "lean4:dag-l2");
+    assert_eq!(receipt["trusted"], true);
+    view["signed"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PMEV_TEST_WORKER, PMEV_TEST_LEAN, PMEV_KPROOF_EXPORT, PMEV_REPLAY and a sandbox"]
+async fn real_dag_diamond_restart_official_only() {
+    let RealChain {
+        server,
+        host,
+        dir,
+        _central,
+        home,
+        config,
+        vars,
+    } = real_chain_mode(false, true).await;
+    // The signed Init base must include a real private sidecar. This tests
+    // preflight of the inherited library, not user-supplied private artifacts.
+    let sidecar = _central
+        .path()
+        .join("lean/lib/lean/Init/Prelude.olean.private");
+    assert!(sidecar.is_file());
+    let dag = Host::new(server.address("DAG_L2"), DAG_SUBMIT.as_str());
+    let first = dag_diamond("diamond-one");
+    assert_eq!(host.post_bytes("/v1/enqueue-dag", vec![]).await.0, 404);
+    assert_eq!(dag.post("/v1/enqueue-dag", &first).await.0, 200);
+    let worker = start_worker(home.path(), &config);
+    let receipt = await_dag(&dag, &first, &server, &worker, 300).await;
+    drop(worker);
+    assert_eq!(dag_modules(dir.path()).len(), 3);
+    let second = dag_diamond("diamond-two");
+    assert_eq!(dag.post("/v1/enqueue-dag", &second).await.0, 200);
+    until(
+        120,
+        "parallel branches not dispatched",
+        [&server, &server],
+        async || (dag_modules(dir.path()).len() == 5).then_some(()),
+    )
+    .await;
+    // Legacy nodes cannot see the two waiting branches.
+    assert_eq!(Node::new(&server, OTHER_TOKEN).claim(1).await.0, 204);
+    drop(server);
+
+    let restarted = launch_real_center(&vars).await;
+    let dag = Host::new(restarted.address("DAG_L2"), DAG_SUBMIT.as_str());
+    let ordinary = Host::new(restarted.address("L1"), SUBMIT);
+    assert_eq!(dag.status("diamond-one").await.1["signed"], receipt);
+    assert_eq!(
+        dag.post("/v1/enqueue-dag", &second).await.1["status"],
+        "replayed"
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["server_url"] = format!("http://{}", restarted.address("edge")).into();
+    fs::write(&config, settings.to_string()).unwrap();
+    let worker = start_worker(home.path(), &config);
+    await_dag(&dag, &second, &restarted, &worker, 300).await;
+    assert_eq!(dag.status("diamond-one").await.1["signed"], receipt);
+    let modules = dag_modules(dir.path());
+    assert_eq!(modules.len(), 6);
+    for module in modules {
+        assert_eq!(dag.status(&module).await.0, 404);
+        assert_eq!(ordinary.status(&module).await.0, 404);
+    }
+    drop(worker);
+    drop(restarted);
+
+    // Change exactly one byte of the private copy without changing the signed
+    // manifest or public .olean. No listener may open against the altered base.
+    let mut bytes = fs::read(&sidecar).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&sidecar, bytes).unwrap();
+    let mut command = sandboxing(&common::real_server_binary());
+    let mut altered = Process::spawn({
+        command.envs(&vars);
+        command
+    });
+    let end = Instant::now() + Duration::from_secs(120);
+    while altered.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < end,
+            "server accepted altered base: {}",
+            checked_log(&altered)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!altered.child.wait().unwrap().success());
+    let log = altered.rest();
+    assert!(
+        log.contains("DAG setup:") && !log.contains("listener="),
+        "{log}"
+    );
 }
 
 async fn run_full_chain(with_sieve: bool) {
@@ -797,6 +1176,7 @@ async fn run_full_chain(with_sieve: bool) {
         _central,
         home,
         config,
+        ..
     } = real_chain(with_sieve).await;
     let two = "theorem Demo.ok : Chain.two + Chain.two = 4";
     let five = "theorem Demo.bad : Chain.two + Chain.two = 5";
@@ -878,6 +1258,10 @@ async fn run_full_chain(with_sieve: bool) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs real sandboxed workers, PMEV_TEST_LEAN, PMEV_KPROOF_EXPORT and PMEV_REPLAY"]
 async fn consecutive_missing_parent_requires_independent_confirmation() {
+    drop(confirmed_consecutive_pair().await);
+}
+
+async fn confirmed_consecutive_pair() -> (RealChain, Value, Value) {
     let rig = real_chain(false).await;
     let host = &rig.host;
     let source = include_str!("../../../deploy/pilot/consecutive/Consecutive.lean");
@@ -965,9 +1349,213 @@ async fn consecutive_missing_parent_requires_independent_confirmation() {
     assert_eq!(votes(), 2);
     assert_eq!(host.enqueue(&good).await.1["status"], "replayed");
     assert_eq!(host.status("consecutive").await, original);
+    drop(other);
+    drop(database);
+    (rig, good, missing)
+}
+/// Check two signed decisions on a fresh snapshot only. This cannot assess
+/// the availability of historical keys or the state of another deployment.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PMEV_PREVIOUS_SERVER and the real two-member Lean test prerequisites"]
+async fn rollback_preserves_independently_confirmed_pair() {
+    let (rig, good, missing) = confirmed_consecutive_pair().await;
+    let host = &rig.host;
+    let original = host.status("consecutive").await;
+    let negative = host.status("missing-parent").await;
+    for (view, task, outcome) in [
+        (&original, &good, "passed"),
+        (&negative, &missing, "failed"),
+    ] {
+        assert_eq!(view.0, 200);
+        let signed = &view.1["signed"];
+        assert!(mac_is_valid(RECEIPT, signed));
+        let payload: Value = serde_json::from_str(signed["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 19);
+        assert_eq!(payload["outcome"], outcome);
+        assert!(payload["request_id"] == task["request"]["request_id"]);
+        assert!(payload["content_sha256"] == task["request"]["content_sha256"]);
+        assert_eq!(payload["attempt"], view.1["attempts"]);
+    }
+    let snapshot = tempfile::tempdir().unwrap();
+    let target = snapshot.path().join("store");
+    fs::create_dir(&target).unwrap();
+    let source = rig.dir.path().join("store");
+    let start = Instant::now();
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            source.join(DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.execute("VACUUM INTO ?1", [target.join(DATABASE).to_str().unwrap()])
+            .unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            target.join(DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+    for entry in fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target.join(entry.file_name()));
+        }
+    }
+    let backup = start.elapsed().as_millis();
+    let previous = setting("PMEV_PREVIOUS_SERVER");
+    assert_ne!(sha256(&previous), sha256(&common::real_server_binary()));
+    let clock = Instant::now();
+    drop(rig.server);
+    let mut cmd = Command::new(previous);
+    cmd.env_clear().envs(common::vars(snapshot.path()));
+    let old = Process::spawn(cmd);
+    let restored = Host::new(old.address("L1"), SUBMIT);
+    assert_eq!(restored.get("/healthz").await.0, 200);
+    let ready = clock.elapsed().as_millis();
+    for (id, before) in [("consecutive", &original), ("missing-parent", &negative)] {
+        let after = restored.status(id).await;
+        assert_eq!(after.0, 200);
+        assert!(after.1["signed"] == before.1["signed"]);
+        assert!(mac_is_valid(RECEIPT, &after.1["signed"]));
+    }
+    assert!(says_passed(&judged(&restored, &good).await));
+    assert!(
+        matches!(judged(&restored,&missing).await, TrustedJobStatus::Completed {
+        outcome, failure_class: Some(class), trusted: true, verified: false, ..
+    } if outcome=="failed" && class=="proof_rejected")
+    );
+    println!("[rollback-pair] passed=1 rejected=1 votes=2 sqlite_ms={backup} ready_ms={ready} verified_ms={}",clock.elapsed().as_millis());
 }
 
 // -------------------------------------------------- full Mathlib cross-process E2E
+
+const PRIME_LIBRARY: &str = "Mathlib.Data.Nat.Prime.Basic";
+const CHAIN_LEN: usize = 10;
+
+/// Every theorem uses the preceding one. The first uses a real Mathlib
+/// theorem, so substituting an Init-only library must fail.
+fn mathlib_chain() -> Value {
+    let mut modules = Vec::new();
+    let mut sources = serde_json::Map::new();
+    let mut add = |mut module: Value, source: String| {
+        let hash = hex::encode(Sha256::digest(source.as_bytes()));
+        module["source_sha256"] = json!(hash);
+        assert!(sources.insert(hash, source.into()).is_none());
+        modules.push(module);
+    };
+    add(
+        json!({"role":"definitions","module_name":"PrimeSeq.Defs","imports":[PRIME_LIBRARY]}),
+        "def PrimeSeq.two : Nat := 2\n".into(),
+    );
+    let mut dep = "PrimeSeq.Defs".to_owned();
+    let mut term = "Nat.prime_two".to_owned();
+    for i in 1..=CHAIN_LEN {
+        let name = format!("PrimeSeq.Link{i}");
+        let sig = format!("theorem {name}.main : Nat.Prime PrimeSeq.two");
+        add(
+            json!({"role":"proof","module_name":name,"imports":[PRIME_LIBRARY],"deps":[dep],"signatures":[sig]}),
+            format!("{sig} := {term}\n"),
+        );
+        term = format!("{name}.main");
+        dep = name;
+    }
+    let manifest = json!({"schema_version":1, "root":dep, "modules":modules}).to_string();
+    let job = payload_for("mathlib-chain", "lean4:dag-l2", "env-v1", &manifest);
+    json!({"request":job["request"], "manifest":manifest, "sources":sources,
+        "submitter_member_id":job["submitter_member_id"]})
+}
+
+#[test]
+fn mathlib_chain_has_a_real_dependency_at_every_step() {
+    let body = mathlib_chain();
+    let plan = pmev_scheduler::dag_l2::Plan::parse(body["manifest"].as_str().unwrap()).unwrap();
+    let sources: BTreeMap<String, String> =
+        serde_json::from_value(body["sources"].clone()).unwrap();
+    plan.check_sources(&sources).unwrap();
+    let modules: Vec<_> = plan.modules().collect();
+    assert_eq!(modules.len(), CHAIN_LEN + 1);
+    for (i, module) in modules.iter().enumerate().skip(1) {
+        let previous = &modules[i - 1].module_name;
+        assert_eq!(&module.deps, std::slice::from_ref(previous));
+        let term = if i == 1 {
+            "Nat.prime_two".to_string()
+        } else {
+            format!("{previous}.main")
+        };
+        assert!(sources[&module.source_sha256].ends_with(&format!(":= {term}\n")));
+    }
+}
+
+/// Linux, isolated loopback only. Include pack construction separately from
+/// request latency. RSS sums count shared mappings once per process.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real Lean 4.36, Mathlib, exporter, replay, worker, and delegated user scopes"]
+async fn real_dag_mathlib_chain_official_only() {
+    let dirs: Vec<_> = std::env::split_paths(&setting("PMEV_MATHLIB_PATH")).collect();
+    let start = Instant::now();
+    let published = publish_mathlib_closure(&dirs, &[PRIME_LIBRARY], false).await;
+    let packing = start.elapsed();
+    let state = tempfile::tempdir().unwrap();
+    let center = tempfile::tempdir().unwrap();
+    let review = install_mathlib_official_only(
+        center.path(),
+        "env-v1",
+        TOOLCHAIN,
+        &dirs,
+        &[PRIME_LIBRARY.into()],
+        &published.key,
+    );
+    let trust = state.path().join("trust.json");
+    fs::write(&trust, published.root.to_string()).unwrap();
+    let mut vars = edge_vars_packs(state.path(), &identity_host().await, &published.packs);
+    vars.insert(
+        "PM_VERIFY_EDGE_PACK_TRUST_ROOT".into(),
+        trust.to_str().unwrap().into(),
+    );
+    vars.insert(
+        "PM_VERIFY_CENTRAL_REVIEW".into(),
+        review.to_str().unwrap().into(),
+    );
+    enable_dag_lane(&mut vars);
+    let server = launch_real_center(&vars).await;
+    let dag = Host::new(server.address("DAG_L2"), DAG_SUBMIT.as_str());
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("worker.json");
+    let exporter = setting("PMEV_KPROOF_EXPORT");
+    let cfg = json!({
+        "server_url":format!("http://{}", server.address("edge")),
+        "toolchains": { TOOLCHAIN: setting("PMEV_TEST_LEAN") },
+        "pack_trust_root": published.root, "disk_reserve_gb": 1,
+        "yield": {"when_active":false, "pause_on_battery":false, "min_battery_percent":0},
+        "kproof_export":{"program":exporter, "sha256":sha256(&exporter),"lean_version":"4.36.0"}
+    });
+    fs::write(&config, cfg.to_string()).unwrap();
+    let body = mathlib_chain();
+    let monitor = ProcessTreeMonitor::start(server.child.id());
+    let setup = start.elapsed();
+    let request = Instant::now();
+    assert_eq!(dag.post("/v1/enqueue-dag", &body).await.0, 200);
+    let worker = start_worker(home.path(), &config);
+    monitor.set_worker_pid(worker.child.id());
+    let signed = await_dag(&dag, &body, &server, &worker, 1800).await;
+    let elapsed = request.elapsed();
+    let memory = monitor.finish();
+    assert_eq!(dag_modules(state.path()).len(), CHAIN_LEN);
+    assert_eq!(dag.status("mathlib-chain").await.1["signed"], signed);
+    assert!(memory.peak_server_tree_kib > 0 && memory.peak_worker_tree_kib > 0);
+    println!("[dag-mathlib] proofs={CHAIN_LEN} modules={} packs={} packing_ms={} setup_including_packing_ms={} request_ms={} server_rss_kib={} worker_rss_kib={} simultaneous_rss_kib={}",
+        published.module_count, published.packs.len(), packing.as_millis(), setup.as_millis(), elapsed.as_millis(),
+        memory.peak_server_tree_kib, memory.peak_worker_tree_kib, memory.peak_combined_tree_kib);
+}
 
 const MIB_U64: u64 = 1 << 20;
 
@@ -1791,4 +2379,188 @@ async fn run_mathlib(private: bool) {
             && !worker_log.contains(OTHER_TOKEN),
         "secret token leaked into logs"
     );
+}
+
+// A genuinely private dependency in a signed external base. User submissions
+// stay within Mode-M. The independent right branch only needs the definition.
+#[cfg(target_os = "linux")]
+fn private_base_diamond() -> Value {
+    let mut modules = vec![];
+    let mut sources = serde_json::Map::new();
+    let mut add = |mut module: Value, source: String| {
+        let hash = hex::encode(Sha256::digest(source.as_bytes()));
+        module["source_sha256"] = json!(hash);
+        assert!(sources.insert(hash, source.into()).is_none());
+        modules.push(module);
+    };
+    add(
+        json!({"module_name":"Trial.Defs","role":"definitions","imports":["Init"]}),
+        "def Trial.two : Nat := 1 + 1\n".to_owned(),
+    );
+    for (name, deps, import, prop, proof) in [
+        (
+            "Trial.Left",
+            vec!["Trial.Defs"],
+            "Vault",
+            "Vault.value = Trial.two",
+            "rfl",
+        ),
+        (
+            "Trial.Right",
+            vec!["Trial.Defs"],
+            "Init",
+            "Trial.two + 1 = 3",
+            "rfl",
+        ),
+        (
+            "Trial.Root",
+            vec!["Trial.Left", "Trial.Right"],
+            "Vault",
+            "Vault.value + 1 = 3",
+            "Eq.trans (congrArg (fun n : Nat => n + 1) Trial.Left.main) Trial.Right.main",
+        ),
+    ] {
+        let sig = format!("theorem {name}.main : {prop}");
+        add(
+            json!({"module_name":name,"role":"proof","imports":[import],"deps":deps,
+            "signatures":[sig]}),
+            format!("{sig} := {proof}\n"),
+        );
+    }
+    let manifest = json!({"schema_version":1,"root":"Trial.Root","modules":modules}).to_string();
+    let parent = payload_for("private-diamond", "lean4:dag-l2", "env-v1", &manifest);
+    json!({"request":parent["request"],"manifest":manifest,"sources":sources,
+            "submitter_member_id":parent["submitter_member_id"]})
+}
+
+#[cfg(target_os = "linux")]
+fn build_vault(path: &Path, n: u32) {
+    assert!(matches!(n, 2 | 3));
+    fs::create_dir(path).unwrap();
+    let source = format!(
+        "module\nprivate def secretN : Nat := {n}\npublic def Vault.value : Nat := secretN\n"
+    );
+    fs::write(path.join("Vault.lean"), source).unwrap();
+    let code = Command::new(setting("PMEV_TEST_LEAN").join("bin/lean"))
+        .current_dir(path)
+        .args(["-j1", "-o", "Vault.olean", "Vault.lean"])
+        .status()
+        .unwrap();
+    assert!(code.success());
+    for suffix in ["olean", "olean.server", "olean.private", "ir", "ir.sig"] {
+        assert!(
+            path.join(format!("Vault.{suffix}"))
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_changed_library_refused(vars: &Vars, label: &str) {
+    let mut cmd = sandboxing(&common::real_server_binary());
+    cmd.envs(vars);
+    let mut probe = Process::spawn(cmd);
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while probe.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline && !probe.log().contains("listener="),
+            "altered signed input unexpectedly served"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!probe.child.wait().unwrap().success());
+    let log = probe.rest();
+    assert!(!log.contains("listener="));
+    assert!(log.contains("DAG setup:"), "unrelated failure on {label}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Linux user scopes, real Lean, exporter, replay, server and worker"]
+async fn real_dag_private_base_and_sidecars() {
+    let lab = tempfile::tempdir().unwrap();
+    let base = lab.path().join("library");
+    let other = lab.path().join("changed");
+    build_vault(&base, 2);
+    build_vault(&other, 3);
+    let file = "Vault.olean.private";
+    for public in ["Vault.olean", "Vault.olean.server"] {
+        assert_eq!(sha256(&base.join(public)), sha256(&other.join(public)));
+    }
+    assert_ne!(sha256(&base.join(file)), sha256(&other.join(file)));
+    let sidecar_bytes = base.join(file).metadata().unwrap().len();
+    let dirs = [base.clone()];
+    let published = publish_mathlib_closure(&dirs, &["Vault"], false).await;
+    assert_eq!(published.module_count, 1);
+    assert_eq!(published.packs.len(), 1);
+    let state = tempfile::tempdir().unwrap();
+    let center = tempfile::tempdir().unwrap();
+    let review = install_mathlib_official_only(
+        center.path(),
+        "env-v1",
+        TOOLCHAIN,
+        &dirs,
+        &["Vault".to_owned()],
+        &published.key,
+    );
+    let trust = state.path().join("trust.json");
+    fs::write(&trust, published.root.to_string()).unwrap();
+    let mut vars = edge_vars_packs(state.path(), &identity_host().await, &published.packs);
+    vars.insert(
+        "PM_VERIFY_EDGE_PACK_TRUST_ROOT".to_owned(),
+        trust.to_str().unwrap().to_owned(),
+    );
+    vars.insert(
+        "PM_VERIFY_CENTRAL_REVIEW".to_owned(),
+        review.to_str().unwrap().to_owned(),
+    );
+    enable_dag_lane(&mut vars);
+    let server = launch_real_center(&vars).await;
+    let dag = Host::new(server.address("DAG_L2"), DAG_SUBMIT.as_str());
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("worker.json");
+    let exporter = setting("PMEV_KPROOF_EXPORT");
+    let cfg = json!({"server_url":format!("http://{}",server.address("edge")),
+        "toolchains": {TOOLCHAIN:setting("PMEV_TEST_LEAN")},
+        "pack_trust_root":published.root,"disk_reserve_gb":1,
+        "yield":{"when_active":false,"pause_on_battery":false,"min_battery_percent":0},
+        "kproof_export":{"program":exporter,"sha256":sha256(&exporter),"lean_version":"4.36.0"}});
+    fs::write(&config, cfg.to_string()).unwrap();
+    let body = private_base_diamond();
+    let t = Instant::now();
+    assert_eq!(dag.post("/v1/enqueue-dag", &body).await.0, 200);
+    let worker = start_worker(home.path(), &config);
+    let signed = await_dag(&dag, &body, &server, &worker, 600).await;
+    let request = t.elapsed();
+    let n = dag_modules(state.path()).len();
+    assert_eq!(n, 3);
+    assert_eq!(
+        dag.post("/v1/enqueue-dag", &body).await.1["status"],
+        "replayed"
+    );
+    assert!(dag.status("private-diamond").await.1["signed"] == signed);
+    assert_eq!(dag_modules(state.path()).len(), 3);
+    drop(worker);
+    drop(server);
+    // The original library is a disposable test copy. Never mix two compiled families.
+    let missing = lab.path().join("hold.private");
+    fs::rename(base.join(file), &missing).unwrap();
+    assert_changed_library_refused(&vars, "missing").await;
+    fs::rename(missing, base.join(file)).unwrap();
+    fs::rename(&base, lab.path().join("correct")).unwrap();
+    fs::rename(&other, &base).unwrap();
+    assert_changed_library_refused(&vars, "changed").await;
+    // Control: an unmodified base must reopen this same store with its original result.
+    fs::rename(&base, &other).unwrap();
+    fs::rename(lab.path().join("correct"), &base).unwrap();
+    let recovered = launch_real_center(&vars).await;
+    let dag = Host::new(recovered.address("DAG_L2"), DAG_SUBMIT.as_str());
+    let (code, view) = dag.status("private-diamond").await;
+    assert_eq!(code, 200);
+    assert!(view["signed"] == signed);
+    assert!(mac_is_valid(&DAG_KEY, &view["signed"]));
+    println!("[private-diamond] packs=1 proofs={n} private_bytes={sidecar_bytes} request_ms={} replayed=1 missing_refused=1 changed_refused=1",request.as_millis());
 }

@@ -133,6 +133,8 @@ impl Default for ConnectionLimits {
 pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub lanes: Vec<LaneConfig>,
+    /// A separate listener and signing domain, never part of the Host lane pool.
+    pub dag: Option<LaneConfig>,
     pub callback: Option<CallbackConfig>,
     pub admin: Option<AdminConfig>,
     pub edge: Option<EdgeConfig>,
@@ -238,9 +240,20 @@ impl ServerConfig {
             ),
         };
 
+        let dag = if env.flag("PM_VERIFY_DAG_ENABLED")? {
+            Some(lane_from(
+                &env,
+                "PM_VERIFY_DAG_",
+                pmev_scheduler::dag_l2::DAG_CAPABILITY.into(),
+                None,
+            )?)
+        } else {
+            None
+        };
         let config = Self {
             state_dir,
             lanes,
+            dag,
             callback,
             admin,
             edge,
@@ -256,7 +269,36 @@ impl ServerConfig {
             )?),
         };
         config.check_isolation(allow_non_loopback)?;
+        config.check_dag()?;
         Ok(config)
+    }
+
+    pub(crate) fn check_dag(&self) -> Result<(), ConfigError> {
+        let Some(lane) = &self.dag else {
+            return Ok(());
+        };
+        if lane.lane != LeanLane::DagL2
+            || lane.id != LeanLane::DagL2.name()
+            || lane.capability != pmev_scheduler::dag_l2::DAG_CAPABILITY
+            || lane.canonical_worker_id.is_none()
+        {
+            return err("invalid PM_VERIFY_DAG_* lane");
+        }
+        if self.callback.is_none()
+            || !self.edge.as_ref().is_some_and(|edge| {
+                edge.pack_trust.is_some() && edge.environments.contains_key(&lane.environment)
+            })
+        {
+            return err("PM_VERIFY_DAG_ENABLED needs authenticated edge service and a trusted edge environment");
+        }
+        if !self
+            .central
+            .as_ref()
+            .is_some_and(|envs| envs.contains_key(&lane.environment))
+        {
+            return err("PM_VERIFY_DAG_ENVIRONMENT must be present in PM_VERIFY_CENTRAL_REVIEW");
+        }
+        Ok(())
     }
 
     /// The Host requires separate addresses, workers and secrets per lane.
@@ -265,7 +307,7 @@ impl ServerConfig {
         let mut workers = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         let mut secrets: Vec<(&str, &Secret)> = Vec::new();
-        for lane in &self.lanes {
+        for lane in self.lanes.iter().chain(&self.dag) {
             if !ids.insert(lane.id.as_str()) {
                 return err(format!("lane {} is configured twice", lane.id));
             }
@@ -400,6 +442,7 @@ fn lane_from(
     }
     let lane = match LeanLane::from_scope(&capability, &environment) {
         // Drafts share the L1 lane; DAG jobs have an interface of their own.
+        Some(LeanLane::DagL2) if prefix == "PM_VERIFY_DAG_" => LeanLane::DagL2,
         Some(lane) if !lane.is_draft() && !lane.is_dag() => lane,
         _ => return err(format!("{prefix}* does not describe a supported lane")),
     };
@@ -687,6 +730,89 @@ mod tests {
         for value in vars.values().filter(|v| v.len() >= 32) {
             assert!(!error.contains(value.as_str()), "error quotes a value");
         }
+    }
+
+    #[test]
+    fn dag_requires_explicit_enablement_and_isolated_review_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vars, trust_file) = edge_fixture(&dir);
+        for (key, value) in [
+            ("PM_VERIFY_DAG_ENVIRONMENT", "env-v1"),
+            ("PM_VERIFY_DAG_BIND", "127.0.0.1:8793"),
+            ("PM_VERIFY_DAG_SUBMIT_TOKEN", AX_SUBMIT),
+            ("PM_VERIFY_DAG_RECEIPT_KEY", AX_RECEIPT),
+            ("PM_VERIFY_DAG_WORKER_ID", "dag-center"),
+        ] {
+            vars.insert(key.into(), value.into());
+        }
+        assert!(load(&vars).unwrap().dag.is_none());
+        vars.insert("PM_VERIFY_DAG_ENABLED".into(), "yes".into());
+        rejects(&vars, "0 or 1");
+        vars.insert("PM_VERIFY_DAG_ENABLED".into(), "1".into());
+        rejects(&vars, "trusted edge environment");
+        vars.insert(
+            "PM_VERIFY_EDGE_PACK_TRUST_ROOT".into(),
+            trust_file.display().to_string(),
+        );
+        rejects(&vars, "PM_VERIFY_CENTRAL_REVIEW");
+
+        let central = dir.path().join("central.json");
+        vars.insert(
+            "PM_VERIFY_CENTRAL_REVIEW".into(),
+            central.display().to_string(),
+        );
+        std::fs::write(&central, "{}").unwrap();
+        rejects(&vars, "PM_VERIFY_DAG_ENVIRONMENT");
+        let program =
+            serde_json::json!({"program": dir.path().join("fake"), "sha256": "ab".repeat(32)});
+        std::fs::write(
+            &central,
+            serde_json::json!({"env-v1": {
+                "lean": dir.path().join("lean"),
+                "native": {"bin/lean": "ab".repeat(32)},
+                "exporter": program,
+                "replay": program,
+                "library": [{"dir":dir.path().join("lib"),"manifests":[]}],
+                "preload":["Init"]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let config = load(&vars).unwrap();
+        assert_eq!(config.lanes.len(), 1);
+        assert_eq!(config.dag.as_ref().unwrap().lane, LeanLane::DagL2);
+        for (key, value, reason) in [
+            ("PM_VERIFY_CAPABILITY", "lean4:dag-l2", "supported lane"),
+            ("PM_VERIFY_CAPABILITY", "lean4:dag-module", "supported lane"),
+            ("PM_VERIFY_LANES", "DAG_L2", "unknown lane"),
+            ("PM_VERIFY_DAG_BIND", "127.0.0.1:8791", "reuses the address"),
+            (
+                "PM_VERIFY_DAG_SUBMIT_TOKEN",
+                SUBMIT,
+                "more than one purpose",
+            ),
+            (
+                "PM_VERIFY_DAG_RECEIPT_KEY",
+                RECEIPT,
+                "more than one purpose",
+            ),
+            ("PM_VERIFY_DAG_WORKER_ID", "", "required"),
+        ] {
+            let mut bad = vars.clone();
+            bad.insert(key.into(), value.into());
+            rejects(&bad, reason);
+        }
+
+        // Well-shaped but non-existent compiler files must fail before the DAG listener starts.
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(crate::app::start(config, shutdown)),
+            Err(crate::app::StartError::Dag(_))
+        ));
     }
 
     #[test]

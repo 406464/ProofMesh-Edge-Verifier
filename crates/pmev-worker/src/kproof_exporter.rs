@@ -91,6 +91,9 @@ impl KproofExporter for ExportTool {
         let started = Instant::now();
         let workspace = request.workspace;
         let scratch = workspace.scratch_dir();
+        let module = request
+            .named_source
+            .map_or(SUBMISSION_MODULE, |(name, _)| name);
         let olean = format!("{SUBMISSION_MODULE}.olean");
 
         let mut env = base_environment(&scratch)?;
@@ -109,7 +112,22 @@ impl KproofExporter for ExportTool {
         }
         read_only.extend(request.extra_read_only.iter().cloned());
         let mut args = request.lean_args.to_vec();
-        args.extend(["--stdin".into(), "-o".into(), olean.clone().into()]);
+        let stdin = if let Some((_, path)) = request.named_source {
+            // Keep private helper names scoped to the actual module. The same read-only
+            // input is shared by an optional serial retry after a process limit.
+            read_only.push(workspace.src_dir());
+            args.extend([
+                "-R".into(),
+                workspace.src_dir().into(),
+                "-o".into(),
+                olean.clone().into(),
+                path.into(),
+            ]);
+            Vec::new()
+        } else {
+            args.extend(["--stdin".into(), "-o".into(), olean.clone().into()]);
+            request.source.to_vec()
+        };
         let compile = sandbox.run(
             &ExecSpec {
                 program: request.toolchain.lean.clone(),
@@ -118,7 +136,7 @@ impl KproofExporter for ExportTool {
                 read_only,
                 scratch: scratch.clone(),
                 outputs: vec![olean.clone().into()],
-                stdin: request.source.to_vec(),
+                stdin,
             },
             &request.limits,
             control.cancel_flag(),
@@ -146,7 +164,7 @@ impl KproofExporter for ExportTool {
         let export = sandbox.run(
             &ExecSpec {
                 program: self.program.clone(),
-                args: vec![SUBMISSION_MODULE.into(), input.into(), CERTIFICATE.into()],
+                args: vec![module.into(), input.into(), CERTIFICATE.into()],
                 env,
                 read_only: vec![self.dir.clone(), workspace.src_dir()],
                 scratch: scratch.clone(),

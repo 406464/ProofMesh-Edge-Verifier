@@ -5,6 +5,9 @@
 
 use crate::canary_checker::{CanaryCheckerLimits, CenterCanaryChecker};
 use crate::central_review::{alert, CentralKernels, CentralReview};
+use crate::dag_driver::{
+    ArbiterDagClosureReviewer, ArbiterDagClosureReviewerConfig, SandboxDagCompiler,
+};
 use crate::edge_api::{CanaryDesk, EdgeConfig, PackIndex};
 use crate::http_util::stopped;
 use crate::metrics::Metrics;
@@ -284,13 +287,18 @@ fn await_pool(
     ready: impl Fn(Duration) -> bool,
     status: impl Fn() -> PoolStatus,
     stop: &AtomicBool,
+    required_within: Option<Duration>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let mut reported = None;
     while !ready(READY_POLL) {
         if stop.load(Ordering::Relaxed) {
             return Err("the server is stopping".into());
         }
         let error = status().last_error;
+        if required_within.is_some_and(|limit| error.is_some() || started.elapsed() >= limit) {
+            return Err(format!("required {name} pool failed to become ready"));
+        }
         if error.is_some() && error != reported {
             tracing::error!(
                 environment,
@@ -304,12 +312,19 @@ fn await_pool(
     Ok(())
 }
 
+pub(crate) struct DagReview {
+    pub compiler: Arc<SandboxDagCompiler>,
+    pub reviewer: Arc<ArbiterDagClosureReviewer>,
+}
+
 struct PreparedEnvironment {
     kernels: CentralKernels,
     canary: CenterCanaryChecker,
+    dag: Option<DagReview>,
 }
 
 /// Reads the whole base several times and starts the kernels.
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     id: &str,
     environment: &CentralEnvironment,
@@ -318,6 +333,7 @@ fn prepare(
     directory: &Path,
     metrics: Arc<Metrics>,
     stop: &Arc<AtomicBool>,
+    dag_enabled: bool,
 ) -> Result<PreparedEnvironment, String> {
     let resources = &environment.resources;
     let mut library = Vec::new();
@@ -342,18 +358,19 @@ fn prepare(
         library,
     };
     let install = Arc::new(LeanInstall::verify(install, stop).map_err(|error| error.to_string())?);
+    let compiler_limits = CompilerLimits {
+        memory_bytes: resources.compiler_memory_mb << 20,
+        parallel: resources.effective_compiler_parallel(),
+        ..CompilerLimits::default()
+    };
     let compiler = CenterCompiler::start(
         BTreeMap::from([(id.to_owned(), install.clone())]),
         &directory.join("compiler"),
-        CompilerLimits {
-            memory_bytes: resources.compiler_memory_mb << 20,
-            parallel: resources.effective_compiler_parallel(),
-            ..CompilerLimits::default()
-        },
+        compiler_limits.clone(),
         stop.clone(),
     )?;
     let canary = CenterCanaryChecker::start(
-        install,
+        install.clone(),
         &directory.join("canary"),
         CanaryCheckerLimits {
             memory_bytes: resources.compiler_memory_mb << 20,
@@ -421,6 +438,9 @@ fn prepare(
         ReplayPool::start(official, base, &staging)
             .map_err(|error| format!("official replay: {error}"))?,
     );
+    // Ordinary lanes can wait in the background. DAG opt-in must prove that all
+    // configured kernels are ready within the configured startup budget.
+    let required_within = dag_enabled.then(|| Duration::from_secs(resources.startup_secs));
     if let Some(sieve_pool) = &sieve {
         await_pool(
             "sieve",
@@ -428,6 +448,7 @@ fn prepare(
             |time| sieve_pool.wait_ready(time),
             || sieve_pool.status(),
             stop,
+            required_within,
         )?;
     }
     await_pool(
@@ -436,7 +457,33 @@ fn prepare(
         |time| official.wait_ready(time),
         || official.status(),
         stop,
+        required_within,
     )?;
+    let dag = if dag_enabled {
+        let dag_compiler = Arc::new(
+            SandboxDagCompiler::start(
+                BTreeMap::from([(id.to_owned(), install)]),
+                &directory.join("dag-compiler"),
+                compiler_limits,
+                stop.clone(),
+            )?
+            .with_compile_gate(compiler.compile_gate()),
+        );
+        let reviewer = ArbiterDagClosureReviewer::with_optional_secondary(
+            ArbiterDagClosureReviewerConfig::new(id, directory.join("dag-disagreements")),
+            dag_compiler.clone(),
+            sieve.clone(),
+            official.clone(),
+            staging.clone(),
+            metrics.clone(),
+        );
+        Some(DagReview {
+            compiler: dag_compiler,
+            reviewer: Arc::new(reviewer),
+        })
+    } else {
+        None
+    };
 
     let reviewer = FinalReviewer::with_optional_secondary(
         ReviewerConfig {
@@ -457,6 +504,7 @@ fn prepare(
             threads: resources.workers,
         },
         canary,
+        dag,
     })
 }
 
@@ -470,10 +518,76 @@ pub struct CentralSetup {
     pub packs: Option<Arc<PackIndex>>,
 }
 
+/// Prepare exactly the DAG environment synchronously before accepting work. Remove it
+/// from the normal asynchronous pass to avoid duplicate kernels or clearing live files.
+pub(crate) async fn prepare_dag(
+    setup: &mut CentralSetup,
+    id: &str,
+    stop: Arc<AtomicBool>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<DagReview, String> {
+    let environment = setup
+        .config
+        .remove(id)
+        .ok_or("DAG central environment missing")?;
+    let trust = setup
+        .packs
+        .as_ref()
+        .ok_or("DAG pack trust missing")?
+        .trust_store();
+    let toolchain = setup
+        .edge
+        .environments
+        .get(id)
+        .ok_or("DAG edge environment missing")?
+        .toolchain
+        .clone();
+    let name = hex::encode(&Sha256::digest(id.as_bytes())[..8]);
+    let directory = setup.state_dir.join("central").join(name);
+    let metrics = setup.metrics.clone();
+    let owned = id.to_owned();
+    let work = {
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare(
+                &owned,
+                &environment,
+                &toolchain,
+                &trust,
+                &directory,
+                metrics,
+                &stop,
+                true,
+            )
+        })
+    };
+    let prepared = tokio::select! {
+        result = work => result.map_err(|_| "DAG preparation aborted")??,
+        () = stopped(&mut shutdown) => {
+            stop.store(true, Ordering::Relaxed);
+            return Err("server stopped during DAG preparation".into());
+        }
+    };
+    let dag = prepared.dag.ok_or("DAG compiler and reviewer missing")?;
+    setup
+        .central
+        .attach(id, prepared.kernels)
+        .map_err(|error| error.to_string())?;
+    setup.canaries.attach(id, Box::new(prepared.canary));
+    Ok(dag)
+}
+
 /// Attach one environment after the other while the server already listens, then wait for
 /// shutdown. An environment that fails stays without a review: its jobs wait unsigned.
-pub async fn run(setup: CentralSetup, mut shutdown: watch::Receiver<bool>) {
-    let stop = Arc::new(AtomicBool::new(false));
+pub async fn run(setup: CentralSetup, shutdown: watch::Receiver<bool>) {
+    run_with_stop(setup, shutdown, Arc::new(AtomicBool::new(false))).await;
+}
+
+pub(crate) async fn run_with_stop(
+    setup: CentralSetup,
+    mut shutdown: watch::Receiver<bool>,
+    stop: Arc<AtomicBool>,
+) {
     let work = {
         let stop = stop.clone();
         tokio::task::spawn_blocking(move || attach_all(&setup, &stop))
@@ -509,6 +623,7 @@ fn attach_all(setup: &CentralSetup, stop: &Arc<AtomicBool>) {
             &directory,
             setup.metrics.clone(),
             stop,
+            false,
         );
         let attached = prepared.and_then(|prepared| {
             setup
