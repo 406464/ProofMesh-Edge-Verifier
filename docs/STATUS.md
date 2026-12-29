@@ -6,6 +6,12 @@
 
 标记：“lead 复测”指 lead 自己跑过；其余结果来自各模块负责人的报告。合并后的整仓测试结果见 [HANDOVER.md](HANDOVER.md) 第 2 节。
 
+## 多槽预算（2026-12-29）
+
+[多槽回归测试](../crates/pmev-worker/src/loop_runner/memory_budget_tests.rs)在回环端口运行真实中心、SQLite、worker 领单和开工流程。模拟 32、64、128 GiB 四槽主机，实测每台同时进入四份草稿执行，中心回填的单任务额度分别为 4、8、16 GiB。128 GiB 用例保持轻任务排队，连续 16 份后先排空，整包 Mathlib 获得 64 GiB，随后继续执行轻任务。另测单槽、8 GiB、内存下降、并发退单释放和 24 线程配置限流。
+
+上述结果使用模拟 Host 身份、内存探针、Lean 执行器和临时目录里的 `cpu.max`。并发退单使用假中心。没有在对应物理机器上测量 RSS、实际 CPU 限速或生产吞吐。配置和升级顺序见 [worker 文档](worker/README.md#从旧-verifier-迁移槽位和线程)。
+
 ## Linux 和 WSL2 转储保护（2026-12-28，北京时间）
 
 见 [D59](DECISIONS.md#d59-限制-linux-和-wsl2-的崩溃转储) 和 [0.4.0 用户服务补丁](PILOT_ACCOUNT.md#linux-和-wsl2-的崩溃转储)。试点分支修复沙箱、命令行、用户服务和沙箱外的 Lean 测试。保留现有 0.4.0 签名制品及更新源。未改变主站、中心服务或其他节点。

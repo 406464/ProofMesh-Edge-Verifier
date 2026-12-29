@@ -90,6 +90,8 @@ fn exercise(block: Block, drain: bool, slots: u16) {
         Settings { slots, ..quick() },
         &shutdown,
     );
+    let available = runner.free_slots();
+    assert!(available > 0);
     let started = usize::from(block == Block::Execute);
     thread::scope(|scope| {
         scope.spawn(|| runner.run());
@@ -151,7 +153,7 @@ fn exercise(block: Block, drain: bool, slots: u16) {
             runner.pause_claims(false);
         }
         wait_until("all slots available again", WAIT, || {
-            runner.free_slots() == slots
+            runner.free_slots() == available
         });
         center.with(|inner| inner.jobs.push_back(job(2)));
         center.wait("resumed submission", |inner| {

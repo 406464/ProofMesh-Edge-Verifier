@@ -254,13 +254,17 @@ impl LaneState {
         envelope: String,
         payload: LeanPayload,
         large_leaf_timeout_secs: u32,
+        requested_mb: Option<u32>,
     ) -> Result<EnqueueAck, ApiError> {
         let is_draft = payload.request.capability == DRAFT_CAPABILITY;
         let can_fast_reject = is_draft || self.settle.is_some();
         // Reuse the guard's imports and release the assembled source before persistence.
         let checked = can_fast_reject
             .then(|| guard(&GuardInput::from_payload(&payload)).map(|source| source.imports));
-        let schedule = schedule(&payload, large_leaf_timeout_secs, checked.as_ref());
+        let mut schedule = schedule(&payload, large_leaf_timeout_secs, checked.as_ref());
+        if let Some(requested) = requested_mb {
+            schedule.est_peak_ram_mb = schedule.est_peak_ram_mb.max(requested);
+        }
         let job = NewJob {
             lane_id: self.id.clone(),
             payload,
@@ -293,28 +297,39 @@ impl LaneState {
 
 /// Baseline modules are legal even with an empty allowlist. A small placement
 /// requires explicit coverage of each actual import and excludes the tactic bundle.
-fn has_narrow_imports(
+fn leaf_estimate(
     payload: &LeanPayload,
     checked: Option<&Result<Vec<String>, GuardRejection>>,
-) -> bool {
-    let Some(allowed) = &payload.allowed_imports else {
-        return false;
+    large: bool,
+) -> u32 {
+    let parsed;
+    let imports = match checked {
+        Some(Ok(imports)) => imports,
+        Some(Err(_)) => return HOME_LEAF_ESTIMATE_MB,
+        None => {
+            let Some(imports) = GuardInput::from_payload(payload).checked_imports() else {
+                return HOME_LEAF_ESTIMATE_MB;
+            };
+            parsed = imports;
+            &parsed
+        }
     };
-    if !allowed.iter().all(|module| module.starts_with("Mathlib.")) {
-        return false;
+    // Only the actual umbrella import needs the whole offer. Narrow Mathlib
+    // modules and a broad allowlist alone do not imply a full library load.
+    if imports.iter().any(|name| name == "Mathlib") {
+        return JobSchedule::default().est_peak_ram_mb;
     }
-    let narrow = |imports: &[String]| {
-        imports
-            .iter()
-            .all(|module| module != "Mathlib.Tactic" && allowed.contains(module))
-    };
-    match checked {
-        Some(Ok(imports)) => narrow(imports),
-        Some(Err(_)) => false,
-        None => GuardInput::from_payload(payload)
-            .checked_imports()
-            .as_deref()
-            .is_some_and(narrow),
+    if !large
+        && payload.allowed_imports.as_ref().is_some_and(|allowed| {
+            allowed.iter().all(|module| module.starts_with("Mathlib."))
+                && imports
+                    .iter()
+                    .all(|module| module != "Mathlib.Tactic" && allowed.contains(module))
+        })
+    {
+        HOME_SMALL_LEAF_ESTIMATE_MB
+    } else {
+        HOME_LEAF_ESTIMATE_MB
     }
 }
 
@@ -354,11 +369,7 @@ fn schedule(
         && payload.target_module.is_none()
     {
         let large = payload.source.len() >= LARGE_LEAF_BYTES;
-        schedule.est_peak_ram_mb = if !large && has_narrow_imports(payload, checked) {
-            HOME_SMALL_LEAF_ESTIMATE_MB
-        } else {
-            HOME_LEAF_ESTIMATE_MB
-        };
+        schedule.est_peak_ram_mb = leaf_estimate(payload, checked, large);
         // Opt in per lane, keeping the overall run budget and retry policy.
         if large && request.capability == "lean4:l1" {
             schedule.timeout_secs = large_leaf_timeout_secs;
@@ -470,6 +481,7 @@ async fn enqueue_lean(State(lane): State<Lane>, body: Body) -> Result<Response, 
                 envelope(&payload.request)?,
                 payload,
                 worker.large_leaf_timeout_secs,
+                None,
             )
         })
         .await?;
@@ -541,7 +553,12 @@ impl LaneState {
                 .unwrap_or_default()
                 .max(JobSchedule::default().timeout_secs),
         );
-        self.enqueue(envelope(&request)?, plan.to_payload(), timeout)
+        self.enqueue(
+            envelope(&request)?,
+            plan.to_payload(),
+            timeout,
+            plan.memory_mb,
+        )
     }
 }
 

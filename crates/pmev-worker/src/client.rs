@@ -431,18 +431,24 @@ impl EdgeClient {
     pub(crate) fn claim(
         &self,
         request: &ClaimRequest,
+        memory_class: Option<MemoryClass>,
         abort: &AtomicBool,
     ) -> Result<Option<Assigned>, CallError> {
         let wait = Duration::from_secs(request.wait_secs.into()) + CLAIM_GRACE;
         let body = encode(request)?;
-        let reply = self.post(
+        let reply = self.post_reader(
+            &self.control_agent,
             PATH_CLAIM,
             "application/json",
-            &body,
+            body.len(),
+            &mut Abortable {
+                bytes: &body,
+                abort,
+            },
             wait,
             CLAIM_BODY_TIMEOUT,
             ClaimAssignment::MAX_BYTES,
-            abort,
+            memory_class,
         )?;
         if reply.status == 204 {
             return Ok(None);
@@ -592,6 +598,7 @@ impl EdgeClient {
                 Duration::from_secs(60) + sending,
                 CALL_TIMEOUT,
                 max_reply,
+                None,
             )
         })
     }
@@ -677,6 +684,7 @@ impl EdgeClient {
             respond,
             receive,
             max_reply,
+            None,
         )
     }
 
@@ -691,6 +699,7 @@ impl EdgeClient {
         respond: Duration,
         receive: Duration,
         max_reply: usize,
+        memory_class: Option<MemoryClass>,
     ) -> Result<Reply, CallError> {
         let request = agent
             .post(format!("{}{path}", self.base))
@@ -700,7 +709,11 @@ impl EdgeClient {
             .header(header::CONTENT_LENGTH, content_len)
             .header(header::ACCEPT_ENCODING, "zstd, identity");
         let request = if path == PATH_CLAIM {
-            request.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1)
+            let request = request.header(HEADER_PRIVATE_PACKS, PRIVATE_PACKS_R2_GET_V1);
+            match memory_class {
+                Some(class) => request.header(HEADER_MEMORY_CLASS, class.header()),
+                None => request,
+            }
         } else {
             request
         };

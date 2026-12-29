@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use pmev_contract::edge_v2::MemoryClass;
 use pmev_contract::tier::MemoryTier;
 
 use crate::digest::{Baseline, BaselineOutcome, Delta, DeltaOutcome, DigestError, NodeDigest};
@@ -194,6 +195,7 @@ pub struct Offer {
     /// Bit set of the job classes the node may run. The caller assigns the bits.
     pub classes: u64,
     pub memory_cap_mb: u32,
+    pub memory_class: Option<MemoryClass>,
     /// Bit set of the environments whose toolchain the node has.
     pub environments: u64,
 }
@@ -204,6 +206,7 @@ impl Default for Offer {
         Self {
             classes: u64::MAX,
             memory_cap_mb: u32::MAX,
+            memory_class: None,
             environments: u64::MAX,
         }
     }
@@ -243,6 +246,10 @@ impl Node {
             && self.offer.classes & job.classes != 0
             && self.offer.environments & job.environments != 0
             && self.offer.memory_cap_mb >= job.peak_ram_mb
+            && self
+                .offer
+                .memory_class
+                .is_none_or(|class| class == job.memory_class)
             && !job
                 .submitter
                 .as_ref()
@@ -296,6 +303,7 @@ pub struct JobDemand {
     /// Bits of [`Offer::environments`], any of which admits the job.
     pub environments: u64,
     pub peak_ram_mb: u32,
+    pub memory_class: MemoryClass,
     /// `None` when the Host does not name a submitter; self-verification then cannot be
     /// ruled out and [`Placement::submitter_unknown`] is set.
     pub submitter: Option<String>,
@@ -323,6 +331,7 @@ impl JobDemand {
             classes: u64::MAX,
             environments: u64::MAX,
             peak_ram_mb: 0,
+            memory_class: MemoryClass::Whole,
             submitter: None,
             trusted_only: false,
             excluded_members: Vec::new(),
