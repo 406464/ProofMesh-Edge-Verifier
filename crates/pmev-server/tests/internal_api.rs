@@ -794,7 +794,7 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
         capacity_reason: "ok".into(),
     };
     report.validate().unwrap();
-    let capacity_reports = gates.capacity_reports();
+    let capacity_reports = metrics.capacity_reports();
     capacity_reports.report(
         "capacity-worker",
         report,
@@ -986,7 +986,7 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
 
 #[test]
 fn negotiated_capacity_expires_to_unknown() {
-    let reports = StoreGates::default().capacity_reports();
+    let reports = Metrics::default().capacity_reports();
     let report = CapacityReport {
         configured_slots: 1,
         effective_slots: 1,

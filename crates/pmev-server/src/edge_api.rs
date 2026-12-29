@@ -34,7 +34,7 @@ pub use vault::Vault;
 
 use crate::config::{validate_artifact_base_url, ConfigError, ConnectionLimits, Env, LaneConfig};
 use crate::http_util::{read_body, stopped, ApiError, BlockingGate};
-use crate::internal_api::{CapacityReports, StatusWaiters};
+use crate::internal_api::StatusWaiters;
 use crate::metrics::{FormalLimit, Metrics};
 use crate::now_ms;
 use crate::scheduling::{fault_rate_exceeded, Advice, Scheduler, FAULT_WINDOW_MS};
@@ -742,7 +742,6 @@ struct Edge {
     handles: Handles,
     wake: Arc<Notify>,
     status_waiters: Option<Arc<StatusWaiters>>,
-    capacity_reports: CapacityReports,
     metrics: Arc<Metrics>,
     shutdown: watch::Receiver<bool>,
 }
@@ -761,7 +760,6 @@ pub struct EdgeSetup<'a> {
     /// Fires after a job became available.
     pub wake: Arc<Notify>,
     pub hooks: EdgeHooks,
-    pub capacity_reports: CapacityReports,
     pub shutdown: watch::Receiver<bool>,
 }
 
@@ -816,7 +814,6 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         metrics,
         wake,
         hooks,
-        capacity_reports,
         shutdown,
     } = setup;
     let staging = state_dir.join("edge").join("incoming");
@@ -1006,7 +1003,6 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         handles,
         wake: wake.clone(),
         status_waiters: hooks.status_waiters,
-        capacity_reports,
         metrics,
         shutdown: shutdown.clone(),
         store: store.clone(),
@@ -1674,7 +1670,7 @@ async fn heartbeat(
         .as_ref()
         .map(|report| effective_capacity_kinds(&edge, report, caller.identity.trusted))
         .unwrap_or_default();
-    let capacity_reports = edge.capacity_reports.clone();
+    let capacity_reports = edge.metrics.capacity_reports();
     let capacity_worker_id = caller.identity.worker_id.clone();
     let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
@@ -1824,7 +1820,7 @@ async fn claim(
     }
     let until = Instant::now() + Duration::from_secs(u64::from(request.wait_secs.max(1)));
     let (store, worker_id) = (edge.store.clone(), caller.identity.worker_id.clone());
-    let capacity_reports = edge.capacity_reports.clone();
+    let capacity_reports = edge.metrics.capacity_reports();
     let member_id = caller.identity.member_id.clone();
     let central = edge.is_central(&caller.identity);
     let (record, active, invalid, pending_certs, pending_certs_cap, faulty, slots) =

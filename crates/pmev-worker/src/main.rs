@@ -278,9 +278,9 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
         policy: config.yield_policy.clone(),
     };
     let settings = Settings {
-        configured_slots: config.slots,
         slots: config.slots,
         max_memory_mb: config.max_memory_mb,
+        configured_slots: config.slots,
         status_file: Some(dirs.state.join("status.json")),
         ..Settings::default()
     };

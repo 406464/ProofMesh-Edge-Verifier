@@ -1,6 +1,7 @@
 //! Process counters. Labels are lane names and fixed endpoint names only, so no
 //! member, worker, request or credential can appear in them.
 
+use crate::internal_api::CapacityReports;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,7 @@ pub struct Metrics {
     canary_lanes: Mutex<BTreeMap<String, CanaryStock>>,
     toolchains: Mutex<BTreeMap<String, HashMap<String, Instant>>>,
     formal_limits: Mutex<HashMap<(FormalLimit, String), Instant>>,
+    capacity_reports: CapacityReports,
     /// Members whose machines count as the center. Set once at the start.
     pub central_members: Counter,
     /// Active pack trust root version (0 when pack trust root is not configured).
@@ -126,6 +128,10 @@ impl CanaryStock {
 }
 
 impl Metrics {
+    pub fn capacity_reports(&self) -> CapacityReports {
+        self.capacity_reports.clone()
+    }
+
     pub(crate) fn set_r2_enabled(&self, packs: bool, uploads: bool) {
         self.r2_packs_enabled
             .store(u64::from(packs), Ordering::Relaxed);

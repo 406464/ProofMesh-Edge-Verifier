@@ -185,7 +185,7 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     let wake = Arc::new(Notify::new());
     let limits = edge.connection_limits();
     let metrics = Arc::new(Metrics::default());
-    let capacity_reports = CapacityReports::default();
+    let capacity_reports = metrics.capacity_reports();
     let service = edge_api::build(EdgeSetup {
         config: edge,
         state_dir: dir.path(),
@@ -195,7 +195,6 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         metrics: metrics.clone(),
         wake: wake.clone(),
         hooks,
-        capacity_reports: capacity_reports.clone(),
         shutdown: shutdown.clone(),
     })
     .unwrap();

@@ -252,7 +252,6 @@ pub async fn start(
                 status_waiters: Some(status_waiters.clone()),
                 ..EdgeHooks::default()
             },
-            capacity_reports: gates.capacity_reports(),
             shutdown: shutdown.clone(),
         })
         .map_err(StartError::Edge)?;

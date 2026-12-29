@@ -132,7 +132,6 @@ impl Drop for StatusSubscription {
 pub struct StoreGates {
     pub reads: BlockingGate,
     pub writes: BlockingGate,
-    capacity_reports: CapacityReports,
 }
 
 impl Default for StoreGates {
@@ -140,14 +139,7 @@ impl Default for StoreGates {
         Self {
             reads: BlockingGate::new(8, Duration::from_secs(2)),
             writes: BlockingGate::new(16, Duration::from_secs(5)),
-            capacity_reports: CapacityReports::default(),
         }
-    }
-}
-
-impl StoreGates {
-    pub fn capacity_reports(&self) -> CapacityReports {
-        self.capacity_reports.clone()
     }
 }
 
@@ -801,7 +793,7 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
                     MAX_LISTED_WORKERS,
                 )
                 .map_err(store_error)?;
-            let capacities = reader.gates.capacity_reports.snapshot(now);
+            let capacities = reader.metrics.capacity_reports().snapshot(now);
             encode_stats(stats_answer(&reader, stats, now, &capacities))
         })
         .await?;
