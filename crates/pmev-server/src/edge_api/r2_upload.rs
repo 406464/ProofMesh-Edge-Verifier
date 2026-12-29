@@ -243,10 +243,12 @@ pub(super) async fn complete(
         return Err(EdgeError::INCOMPLETE);
     }
     let part = transport.fetch(&ticket, &edge.staging).await?;
-    edge.keep_certificate(part, report).await?;
+    let vault_hold = edge.keep_certificate(part, report).await?;
     // Store rechecks lease ownership and expiry atomically after the network
     // round trip. Only that successful commit may wake central review.
-    let reply = edge.commit_submission(*submission).await?;
+    let reply = edge
+        .commit_submission(*submission, Some(vault_hold))
+        .await?;
     if !reply.replayed {
         edge.metrics.r2_uploads_staged.add(1);
         edge.metrics.r2_upload_bytes.add(report.encoded_size_bytes);

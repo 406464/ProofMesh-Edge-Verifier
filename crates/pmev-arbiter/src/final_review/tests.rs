@@ -842,6 +842,20 @@ fn a_rejection_needs_two_workers() {
     assert_eq!(receipt.outcome, Outcome::Failed);
     assert_eq!(receipt.failure_class, Some(FailureClass::ProofRejected));
     assert!(receipt.trusted);
+
+    let mut central = review("center-1");
+    assert!(central.needs_confirmation());
+    assert!(central.confirm_by_center());
+    assert!(!central.needs_confirmation());
+    assert!(!central.confirm_by_center());
+    assert!(!passed.confirm_by_center());
+    let central_receipt = center.receipt(&central);
+    assert_eq!(central_receipt.outcome, Outcome::Failed);
+    assert_eq!(
+        central_receipt.failure_class,
+        Some(FailureClass::ProofRejected)
+    );
+    assert!(central_receipt.trusted);
 }
 
 #[test]

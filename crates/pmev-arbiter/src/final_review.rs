@@ -492,6 +492,17 @@ impl Review {
         false
     }
 
+    /// Authorizes signing a kernel-refuted rejection produced by a machine of the center
+    /// without requiring a second untrusted worker to fail first (decision D41). Returns
+    /// `false` when this review does not need confirmation.
+    pub fn confirm_by_center(&mut self) -> bool {
+        if self.needs_confirmation() {
+            self.confirmed = true;
+            return true;
+        }
+        false
+    }
+
     /// Writes and signs the receipt. An `infra_fault` ends the job, so the caller signs one
     /// only once the attempts are used up.
     pub fn sign(

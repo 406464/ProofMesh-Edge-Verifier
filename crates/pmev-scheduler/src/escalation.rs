@@ -310,6 +310,38 @@ impl EscalationState {
         central: bool,
         now_ms: u64,
     ) -> Decision {
+        self.observe_inner(report, central, now_ms, |member, now| {
+            budget.spend(member, now)
+        })
+    }
+
+    /// Evaluate `report` against `budget` without mutating `budget`. Returns the resulting
+    /// [`Decision`] and whether a non-trusted report would consume one budget slot upon commit.
+    pub fn preview(
+        &mut self,
+        budget: &ReportBudget,
+        report: &ResourceReport<'_>,
+        central: bool,
+        now_ms: u64,
+    ) -> (Decision, bool) {
+        let mut spent = false;
+        let decision = self.observe_inner(report, central, now_ms, |member, now| {
+            let ok = budget.can_spend(member, now);
+            if ok {
+                spent = true;
+            }
+            ok
+        });
+        (decision, spent)
+    }
+
+    fn observe_inner(
+        &mut self,
+        report: &ResourceReport<'_>,
+        central: bool,
+        now_ms: u64,
+        mut allow_budget: impl FnMut(&str, u64) -> bool,
+    ) -> Decision {
         if report.worker_tier < self.min_tier {
             return Decision::Stale;
         }
@@ -321,7 +353,7 @@ impl EscalationState {
                 .any(|r| r.member_id.eq_ignore_ascii_case(report.member_id));
         let believed = report.consistent()
             && !repeated
-            && (report.trusted || budget.spend(report.member_id, now_ms));
+            && (report.trusted || allow_budget(report.member_id, now_ms));
         let runaway = report.runaway();
         if !repeated && !report.trusted {
             self.reporters.push(Reporter {
@@ -445,6 +477,35 @@ impl ReportBudget {
         {
             times.pop_front();
         }
+    }
+
+    /// Whether `member_id` has an available report slot at `now_ms` without mutating state.
+    pub fn can_spend(&self, member_id: &str, now_ms: u64) -> bool {
+        if let Some(times) = self.spent.get(member_id) {
+            let active = times
+                .iter()
+                .filter(|&&t| now_ms.saturating_sub(t) < REPORT_WINDOW_MS)
+                .count();
+            return active < REPORT_QUOTA;
+        }
+        if self.spent.len() < MAX_TRACKED_MEMBERS {
+            return true;
+        }
+        let active_members = self
+            .spent
+            .values()
+            .filter(|times| {
+                times
+                    .iter()
+                    .any(|&t| now_ms.saturating_sub(t) < REPORT_WINDOW_MS)
+            })
+            .count();
+        active_members < MAX_TRACKED_MEMBERS
+    }
+
+    /// Record one spent report slot for `member_id` at `now_ms`.
+    pub fn record_spend(&mut self, member_id: &str, now_ms: u64) -> bool {
+        self.spend(member_id, now_ms)
     }
 
     fn spend(&mut self, member_id: &str, now_ms: u64) -> bool {

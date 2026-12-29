@@ -1690,6 +1690,30 @@ impl Store {
         Ok(payload)
     }
 
+    /// Payload for the holder of a started, still-running lease, without the submitter.
+    /// Rejects unstarted (`LeaseState::Claimed`) leases with [`StoreError::NotStarted`]
+    /// in the same read transaction as the fencing and expiry checks.
+    pub fn started_payload(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        now_ms: u64,
+    ) -> Result<LeanPayload> {
+        check_lease(lease, worker_id)?;
+        let now = int(now_ms)?;
+        let sha256 = self.read(|conn| {
+            let held = Held::fenced(conn, lease, worker_id)?;
+            held.running(now)?;
+            if held.lease_state != LeaseState::Started {
+                return Err(StoreError::NotStarted);
+            }
+            Ok(held.payload_sha256)
+        })?;
+        let mut payload = self.parse_payload(&sha256)?;
+        payload.submitter_member_id = None;
+        Ok(payload)
+    }
+
     /// What the host may know about a job. Canaries, internal DAG module jobs, and
     /// jobs of other lanes are absent. Reads only.
     pub fn job_status(&self, lane_id: &str, request_id: &str) -> Result<Option<JobStatus>> {
@@ -2685,6 +2709,19 @@ impl Store {
     /// report sent again, even after the lease ended, gets the same answer; another
     /// report for the same lease is a `StaleLease`.
     pub fn submit(&self, submission: Submission, now_ms: u64) -> Result<SubmitReply> {
+        self.submit_with_center_confirmation(submission, false, now_ms)
+    }
+
+    /// Like [`Store::submit`], and when `confirm_failure_at_center` is set on a committed,
+    /// non-replayed, non-canary [`WorkerReport::Failed`] submission, marks
+    /// `jobs.center_confirms = 1` atomically inside the same write transaction so failed
+    /// or unstarted submissions never leave uncommitted DB state behind.
+    pub fn submit_with_center_confirmation(
+        &self,
+        submission: Submission,
+        confirm_failure_at_center: bool,
+        now_ms: u64,
+    ) -> Result<SubmitReply> {
         check_lease(&submission.lease, &submission.worker_id)?;
         check(
             is_valid_sha256_hex(&submission.digest),
@@ -2693,7 +2730,7 @@ impl Store {
         check_report(&submission.report)?;
         let now = int(now_ms)?;
         self.write(Durability::Full, move |conn, ctx| {
-            let held = Held::fenced(conn, &submission.lease, &submission.worker_id)?;
+            let mut held = Held::fenced(conn, &submission.lease, &submission.worker_id)?;
             if let Some((digest, reply)) = &held.submission {
                 if *digest != submission.digest {
                     return Err(StoreError::StaleLease("a different result was submitted"));
@@ -2708,6 +2745,16 @@ impl Store {
             held.running(now)?;
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
+            }
+            if confirm_failure_at_center
+                && !held.canary
+                && !held.is_draft()
+                && matches!(submission.report, WorkerReport::Failed { .. })
+                && !held.center_confirms
+            {
+                conn.prepare_cached("UPDATE jobs SET center_confirms = 1 WHERE job_id = ?1")?
+                    .execute([held.job_id])?;
+                held.center_confirms = true;
             }
             let outcome = apply_report(conn, ctx, &held, &submission.report, now)?;
             let reply = serde_json::to_string(&outcome)
@@ -3750,6 +3797,25 @@ impl Store {
     /// Real jobs in `verifying_central` by ascending lease ID, after the one given. Go
     /// through all pages, or certificates still being checked hide verdicts that only
     /// lack a signature. These jobs wait as long as it takes; nothing needs extending.
+    /// Whether any unsettled non-canary submitted lease still references `sha256`.
+    pub fn certificate_is_needed(&self, sha256: &str) -> Result<bool> {
+        check(is_valid_sha256_hex(sha256), "invalid kproof digest")?;
+        let sha256 = sha256.to_owned();
+        self.read_single(move |conn| {
+            let needed: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM job_leases l JOIN jobs j USING (job_id)
+                         WHERE l.released_at_ms IS NULL AND l.lease_state = 'submitted'
+                           AND l.reported_outcome IS NOT NULL
+                           AND j.canary_kind IS NULL AND l.kproof_sha256 = ?1
+                     )",
+                )?
+                .query_row([&sha256], |r| r.get(0))?;
+            Ok(needed)
+        })
+    }
+
     pub fn pending_verifications(
         &self,
         after: Option<&str>,
