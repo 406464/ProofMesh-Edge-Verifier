@@ -80,6 +80,9 @@ fn real_center_overlaps_four_leaves_then_starts_queued_mathlib_exclusively() {
             node,
             Settings {
                 slots: 4,
+                // The real center rate-limits renewals too. Use the production cadence
+                // instead of the mock center's 50 ms interval during the 18-job burst.
+                renew_interval: Settings::default().renew_interval,
                 ..quick()
             },
             &stop,

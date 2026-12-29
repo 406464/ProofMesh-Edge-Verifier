@@ -170,6 +170,19 @@ fn closure_of(environment: &EdgeEnvironment) -> Option<Closure> {
     Closure::new(&[], &packs).ok()
 }
 
+/// Filter the offer class separately from the check against the actual sandbox cap.
+fn memory_class(job: &WaitingJob) -> MemoryClass {
+    if matches!(job.capability.as_str(), "lean4:l1" | DRAFT_CAPABILITY)
+        && job.min_tier == MemoryTier::T1_16G
+        && job.est_peak_ram_mb <= HOME_LEAF_ESTIMATE_MB
+        && job.oom_escalations == 0
+    {
+        MemoryClass::Split
+    } else {
+        MemoryClass::Whole
+    }
+}
+
 impl State {
     /// Enter a node, or bring its entry up to date.
     fn admit(&mut self, record: &WorkerRecord, trusted: bool, now_ms: u64) {
@@ -334,15 +347,7 @@ impl State {
             peak_ram_mb: job.est_peak_ram_mb,
             // Match before issuing a lease: the dispatch, store and execution spec
             // all use exactly the same cap, including on a whole-budget retry.
-            memory_class: if matches!(job.capability.as_str(), "lean4:l1" | DRAFT_CAPABILITY)
-                && job.min_tier == MemoryTier::T1_16G
-                && job.est_peak_ram_mb <= HOME_LEAF_ESTIMATE_MB
-                && job.oom_escalations == 0
-            {
-                MemoryClass::Split
-            } else {
-                MemoryClass::Whole
-            },
+            memory_class: memory_class(job),
             // Glue (100), drafts (50) and `center_only` refutations (50) bypass CHBL
             // cache-affinity patience; trusted timeout confirmations (30), fresh formal
             // jobs (20), retries (5) and background repeats (0) keep cache affinity.

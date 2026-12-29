@@ -889,7 +889,15 @@ fn an_empty_split_poll_gets_one_full_budget_poll_then_splits_again() {
                 .map(|claim| center_cap(&node, claim.free_ram_mb))
                 .collect();
             assert_eq!(caps, [4_096, 8_192, 4_096]);
-            assert!(inner.claims.iter().all(|claim| claim.wait_secs == 1));
+            assert_eq!(
+                inner
+                    .claims
+                    .iter()
+                    .take(3)
+                    .map(|claim| claim.wait_secs)
+                    .collect::<Vec<_>>(),
+                [1, 0, 1]
+            );
             assert_eq!(inner.peak_claims, 1);
         });
     });
@@ -974,7 +982,7 @@ fn sixteen_split_leases_drain_then_retry_a_full_offer_before_refilling() {
             assert_eq!(&offers[..16], &[(4_096, 2); 16]);
             for &(cap, wait) in &offers[16..18] {
                 assert_eq!(cap, 8_192);
-                assert!((MAX_CLAIM_WAIT_SECS - 4..=MAX_CLAIM_WAIT_SECS).contains(&wait));
+                assert_eq!(wait, 0);
             }
             assert_eq!(offers[18], (4_096, 2));
             assert_eq!(inner.starts[16].lease_id, job(101).lease.lease_id);

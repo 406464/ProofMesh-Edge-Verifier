@@ -393,6 +393,18 @@ const SPLIT_CLAIM_WAIT_SECS: u8 = 2;
 /// 连续用部分额度接单后，留一次整额报价给等待中的大任务。
 const MAX_PARTIAL_CLAIMS: u8 = 16;
 
+/// 关停时只等一个短窗口，涵盖迟到响应和退租。更晚的租约由中心到期回收。
+const CLAIM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Admission {
+    updater_paused: bool,
+    draining: bool,
+    quarantined: bool,
+    heartbeat_failed: bool,
+    trust_root_outdated: bool,
+}
+
 pub struct Runner<'a, E> {
     client: Arc<EdgeClient>,
     engine: &'a E,
@@ -402,12 +414,10 @@ pub struct Runner<'a, E> {
     settings: Settings,
     shutdown: &'a AtomicBool,
     on_online: Option<Box<dyn Fn() + Send + Sync + 'a>>,
-    /// 升级器要换版时置位，槽位不再领新任务。
-    paused: AtomicBool,
+    /// 首次上线或断线重连时，等心跳和信任根检查完成再领单。
     online: AtomicBool,
-    draining: AtomicBool,
-    /// 中心要求更高的信任根版本且本地尚未同步到该版本时置位，故障关闭，停止领单（O1 / D42）。
-    trust_root_outdated: AtomicBool,
+    /// 与预留、开工决策互斥。不能使用跨越长轮询的 claiming 锁。
+    admission: Mutex<Admission>,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
@@ -498,10 +508,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             settings,
             shutdown,
             on_online: None,
-            paused: AtomicBool::new(false),
             online: AtomicBool::new(false),
-            draining: AtomicBool::new(false),
-            trust_root_outdated: AtomicBool::new(false),
+            admission: Mutex::default(),
             leave_by: OnceLock::new(),
             claiming: Mutex::new(0),
             running: Mutex::default(),
@@ -524,7 +532,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     }
 
     pub fn pause_claims(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        lock(&self.admission).updater_paused = paused;
         if paused {
             self.interrupt_prewarm();
         }
@@ -587,12 +595,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let mut answered_early = false;
         let mut confirmed = false;
         while !self.stopping() {
-            let running = *lock(&self.running);
             let request = HeartbeatRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),
                 free_ram_mb: self.free_memory_mb(),
-                sandbox_slots_free: self.capacity(running).0,
+                sandbox_slots_free: self.free_slots(),
                 p2p: self.engine.p2p_status(),
                 cache: cache.next(self.engine.store()),
                 profile: send_profile.then(|| self.profile.clone()),
@@ -604,12 +611,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     backoff.reset();
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
-                    self.draining.store(reply.drain, Ordering::SeqCst);
-                    // 在置位 `online` 之前先核对/轮转信任根，避免槽位线程抢先领单。
-                    self.apply_trust_root_requirement(
-                        reply.min_trust_root_version,
-                        reply.trust_root_base_url.as_deref(),
-                    );
+                    self.apply_heartbeat_admission(&reply);
                     if !reply.prewarm_packs.is_empty() {
                         reply
                             .prewarm_packs
@@ -645,6 +647,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 }
                 Err(error) => {
                     let wait = self.wait_after(&error, &mut backoff);
+                    self.note_quarantine(&error);
+                    lock(&self.admission).heartbeat_failed = true;
                     if self.online.swap(false, Ordering::SeqCst) || !error.is_transient() {
                         log!("heartbeat failed: {error}; retrying in {}s", wait.as_secs());
                     }
@@ -655,28 +659,29 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
     }
 
-    /// 按中心心跳告知的最低信任根版本同步本地账本；未达到时故障关闭并暂停领单。
-    fn apply_trust_root_requirement(
-        &self,
-        min_version: Option<u64>,
-        announced_base_url: Option<&str>,
-    ) {
-        let Some(min_ver) = min_version else {
-            if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
-                log!("trust root minimum requirement cleared; resuming claims");
+    /// 同一次心跳的排空与信任根要求一起生效，避免解除排空时短暂放行旧版本。
+    fn apply_heartbeat_admission(&self, reply: &HeartbeatResponse) {
+        let current = self.engine.trust_root_version();
+        let required = reply
+            .min_trust_root_version
+            .filter(|min| current.is_none_or(|version| version < *min));
+        let was_outdated = {
+            let mut state = lock(&self.admission);
+            state.draining = reply.drain;
+            state.heartbeat_failed = false;
+            if !reply.drain {
+                state.quarantined = false;
+            }
+            std::mem::replace(&mut state.trust_root_outdated, required.is_some())
+        };
+        let Some(min_ver) = required else {
+            if was_outdated {
+                log!("trust root requirement satisfied or cleared; resuming claims");
             }
             return;
         };
-        if let Some(current) = self.engine.trust_root_version() {
-            if current >= min_ver {
-                if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
-                    log!("trust root at v{current} satisfies v{min_ver}; resuming claims");
-                }
-                return;
-            }
-        }
-        // 在拉取与验签期间先停领新单，防止并发槽位使用旧信任根抢先领单。
-        let was_outdated = self.trust_root_outdated.swap(true, Ordering::SeqCst);
+        // 网络和验签不持准入锁。同步失败时保持暂停。
+        let announced_base_url = reply.trust_root_base_url.as_deref();
         let cancel = Arc::new(AtomicBool::new(self.stopping()));
         let finished = AtomicBool::new(false);
         let outcome = thread::scope(|scope| {
@@ -699,7 +704,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         });
         match outcome {
             Ok(version) if version >= min_ver => {
-                self.trust_root_outdated.store(false, Ordering::SeqCst);
+                lock(&self.admission).trust_root_outdated = false;
                 log!("rotated trust root to v{version} (center requires >= v{min_ver})");
             }
             Ok(version) => {
@@ -810,6 +815,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
     }
 
+    fn free_slots(&self) -> u16 {
+        let running = *lock(&self.running);
+        self.capacity(running).0
+    }
+
     /// Capacity for ordinary leaves. A smaller idle node can still take one narrow job.
     fn capacity(&self, running: Running) -> (u16, Option<ResourceConstraint>) {
         let slots = self.effective_slots();
@@ -824,10 +834,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         } else {
             None
         };
-        if self.engine.capabilities().is_empty()
-            || self.paused.load(Ordering::SeqCst)
-            || self.trust_root_outdated.load(Ordering::SeqCst)
-        {
+        if self.engine.capabilities().is_empty() || self.check_admission().is_err() {
             return (0, reason);
         }
         (available, reason)
@@ -842,6 +849,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let p2p = self.engine.p2p_status();
         let running = *lock(&self.running);
         let (free, constraint) = self.capacity(running);
+        let trust_root_outdated = lock(&self.admission).trust_root_outdated;
         let status = serde_json::json!({
             "worker_id": self.client.worker_id(),
             "updated_at_ms": system_now_ms(),
@@ -862,7 +870,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             "p2p_upload_limit_kbps": p2p.upload_limit_kbps,
             "trust_root_version": self.engine.trust_root_version(),
             "min_trust_root_version": reply.min_trust_root_version,
-            "trust_root_outdated": self.trust_root_outdated.load(Ordering::SeqCst),
+            "trust_root_outdated": trust_root_outdated,
             "prewarm_packs_done": self.prewarm_done.load(Ordering::Relaxed),
             "prewarm_packs_total": self.prewarm_total.load(Ordering::Relaxed),
             "cache_used_bytes": usage.map(|usage| usage.used),
@@ -876,11 +884,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     /// 仅在完全空闲、未停机、未排空、未暂停升级、信任根有效且宿主机空闲时做后台预热。
     fn may_prewarm(&self) -> bool {
-        !self.stopping()
-            && self.online.load(Ordering::SeqCst)
-            && !self.paused.load(Ordering::SeqCst)
-            && !self.draining.load(Ordering::SeqCst)
-            && !self.trust_root_outdated.load(Ordering::SeqCst)
+        self.online.load(Ordering::SeqCst)
+            && self.check_admission().is_ok()
             && lock(&self.running).jobs == 0
             && self.host.hold(false).is_none()
     }
@@ -1002,13 +1007,37 @@ impl<'a, E: JobEngine> Runner<'a, E> {
 
     // ------------------------------------------------------------ 领单
 
-    /// 此刻是否适合领新任务。
-    fn may_claim(&self) -> bool {
-        self.online.load(Ordering::SeqCst)
-            && !self.paused.load(Ordering::SeqCst)
-            && !self.draining.load(Ordering::SeqCst)
-            && !self.trust_root_outdated.load(Ordering::SeqCst)
-            && self.host_hold().is_none()
+    /// 守卫只跨越本地决策，不跨越宿主机探测、网络请求或执行。
+    fn admission_guard(&self) -> Result<MutexGuard<'_, Admission>, DeclineReason> {
+        let state = lock(&self.admission);
+        if self.stopping() || state.updater_paused || state.draining || state.quarantined {
+            return Err(DeclineReason::ShuttingDown);
+        }
+        if state.heartbeat_failed || state.trust_root_outdated {
+            return Err(DeclineReason::DependencyUnavailable);
+        }
+        Ok(state)
+    }
+
+    fn check_admission(&self) -> Result<(), DeclineReason> {
+        self.admission_guard().map(drop)
+    }
+
+    fn may_claim(&self) -> Result<(), DeclineReason> {
+        self.check_admission()?;
+        if !self.online.load(Ordering::SeqCst) {
+            return Err(DeclineReason::DependencyUnavailable);
+        }
+        if self.host_hold().is_some() {
+            return Err(DeclineReason::HostBusy);
+        }
+        Ok(())
+    }
+
+    fn note_quarantine(&self, error: &CallError) {
+        if matches!(error, CallError::Edge(EdgeErrorCode::WorkerQuarantined)) {
+            lock(&self.admission).quarantined = true;
+        }
     }
 
     fn host_hold(&self) -> Option<Hold> {
@@ -1043,7 +1072,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 whole = true;
             }
             let capabilities = self.engine.capabilities();
-            if capabilities.is_empty() || !self.may_claim() {
+            if capabilities.is_empty() || self.may_claim().is_err() {
                 self.pause(self.settings.hold_poll);
                 continue;
             }
@@ -1066,7 +1095,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     continue;
                 }
             };
-            let wait_secs = if offer.split {
+            let wait_secs = if whole {
+                // 旧中心忽略分槽请求头，仍按最短一秒处理整额探测。
+                0
+            } else if offer.split {
                 self.settings.claim_wait_secs.min(SPLIT_CLAIM_WAIT_SECS)
             } else if self.settings.claim_wait_secs >= 10 {
                 // Phase-desync jitter `[w-4, w]` breaks 200-worker 25.0s lockstep waves
@@ -1089,6 +1121,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 capabilities,
                 toolchains: self.engine.toolchains(),
             };
+            if self.check_admission().is_err() {
+                continue;
+            }
             let began = Instant::now();
             let (claimed, guard) = self.claim(request, offer.memory_class, guard)?;
             // 整额领单或空答均已给过大任务机会，网络错误则保留下一次整额重试。
@@ -1097,6 +1132,15 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             }
             match claimed {
                 Ok(Some(assigned)) => {
+                    // 响应可能跨过暂停或排空。拒单在领单锁外进行，且不占用槽位。
+                    if let Err(reason) = self.may_claim() {
+                        drop(partial_claims);
+                        let lease = assigned.assignment.lease.lease_ref();
+                        let _ = self.client.decline_promptly(&lease, reason);
+                        drop(guard);
+                        partial_claims = lock(&self.claiming);
+                        continue;
+                    }
                     let cap = assigned.assignment.execution_spec.memory_cap_mb;
                     let slot = self.reserve_for_claim(cap, !offer.split && cap >= offer.cap_mb);
                     if offer.split && slot.is_some() {
@@ -1115,6 +1159,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     self.pause(self.empty_claim_delay(wait_secs, began.elapsed()));
                 }
                 Err(error) => {
+                    self.note_quarantine(&error);
                     drop(guard);
                     let wait = self.wait_after(&error, backoff);
                     log!("claim failed: {error}; retrying in {}s", wait.as_secs());
@@ -1135,8 +1180,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
     }
 
-    /// 长轮询放在独立线程里，收到退出信号时不必等它结束。
-    /// 返回 `None` 表示正在退出；此后若仍领到任务，由该线程负责退回。
+    /// 单轮询许可的持有者负责等待后台线程。零容量通道保证只有一方接管租约。
+    /// 停机时先断开接收端，再限时等待后台线程退租，避免主进程提前退出。
     #[allow(clippy::type_complexity)]
     fn claim(
         &self,
@@ -1146,20 +1191,38 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     ) -> Option<(Result<Option<Assigned>, CallError>, Option<TaskGuard>)> {
         let (sender, receiver) = mpsc::sync_channel(0);
         let client = Arc::clone(&self.client);
-        thread::spawn(move || {
-            let claimed = client.claim(&request, memory_class);
+        let abort = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&abort);
+        let handle = thread::spawn(move || {
+            let claimed = client.claim(&request, memory_class, &cancel);
             if let Err(mpsc::SendError((Ok(Some(assigned)), _guard))) =
                 sender.send((claimed, guard))
             {
                 let lease = assigned.assignment.lease.lease_ref();
-                let _ = client.decline(&lease, DeclineReason::ShuttingDown);
+                let _ = client.decline_promptly(&lease, DeclineReason::ShuttingDown);
             }
         });
         loop {
             match receiver.recv_timeout(TICK) {
                 Ok(answer) => return Some(answer),
                 Err(mpsc::RecvTimeoutError::Timeout) if !self.stopping() => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    abort.store(true, Ordering::SeqCst);
+                    drop(receiver);
+                    let until = Instant::now() + CLAIM_SHUTDOWN_TIMEOUT;
+                    while !handle.is_finished() {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            log!(
+                                "claim cleanup timed out; leaving any outstanding lease to expire"
+                            );
+                            return None;
+                        }
+                        thread::sleep(left.min(TICK));
+                    }
+                    let _ = handle.join();
+                    return None;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let error = CallError::Protocol("claim thread failed".into());
                     return Some((Err(error), None));
@@ -1179,6 +1242,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     /// 对累计预留总和同时应用空闲内存 60% 与总内存 50% 上限（审查发现 O3）。
     fn reserve_for_claim(&self, memory_mb: u32, exclusive: bool) -> Option<Slot<'_>> {
         let host = self.memory_for_jobs()?;
+        let admission = self.admission_guard().ok()?;
         let mut running = lock(&self.running);
         if running.exclusive || (exclusive && running.jobs > 0) {
             return None;
@@ -1199,6 +1263,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         running.memory_mb = after;
         running.jobs += 1;
         drop(running);
+        drop(admission);
         self.interrupt_prewarm();
         Some(Slot {
             running: &self.running,
@@ -1227,20 +1292,24 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             assignment.execution_spec.capability
         );
         let control = JobControl::new(deadline);
-        // 退出信号可能和领单答复同时到达，不能依赖监视线程先于开工运行。
-        if self.stopping() {
-            self.give_back(&lease, &control, DeclineReason::ShuttingDown);
-            return false;
-        }
-        let Some(_slot) = slot else {
-            self.give_back(&lease, &control, DeclineReason::InsufficientMemory);
-            return false;
-        };
         thread::scope(|scope| {
             let _done = Done(&control.done);
-            scope.spawn(|| self.watch(&control));
-            scope.spawn(|| self.renew_loop(&lease, &control));
-            self.drive(&assignment, &lease, &control, r2_upload)
+            let outcome = match self.check_admission() {
+                Err(reason) => Err(reason),
+                Ok(()) if slot.is_none() => Err(DeclineReason::InsufficientMemory),
+                Ok(()) => {
+                    scope.spawn(|| self.watch(&control));
+                    scope.spawn(|| self.renew_loop(&lease, &control));
+                    self.drive(&assignment, &lease, &control, r2_upload)
+                }
+            };
+            // 退租不等待在途续租。先归还内存和槽位，换版守卫仍持有至退租结束。
+            drop(slot);
+            if let Err(reason) = outcome {
+                self.give_back(&lease, &control, reason);
+                return false;
+            }
+            true
         })
     }
 
@@ -1250,28 +1319,17 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         lease: &LeaseRef,
         control: &JobControl,
         r2_upload: bool,
-    ) -> bool {
+    ) -> Result<(), DeclineReason> {
         let began = Instant::now();
-        let prepared = match self.prepare(job, control) {
-            Ok(ready) => ready,
-            Err(reason) => {
-                self.give_back(lease, control, reason);
-                return false;
-            }
-        };
-        if !self.start(lease, control) {
-            // 先清理工作区再答复服务端。
-            drop(prepared);
-            self.give_back(lease, control, DeclineReason::DependencyUnavailable);
-            return false;
-        }
+        let prepared = self.prepare(job, control)?;
+        self.start(lease, control)?;
         let submission = catch_unwind(AssertUnwindSafe(|| {
             self.engine.execute(prepared, job, control)
         }))
         .unwrap_or_else(|_| infra_fault(FailureClass::Environment, "internal worker error"));
         if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.stop_reason() {
             log!("{}: {}; result discarded", lease.lease_id, stop.as_str());
-            return true;
+            return Ok(());
         }
         // 引擎不能替草稿声称正式通过，反之亦然。
         let submission = if submission
@@ -1286,7 +1344,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             )
         };
         self.submit(lease, control, began, submission, r2_upload);
-        true
+        Ok(())
     }
 
     fn prepare(
@@ -1294,9 +1352,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         job: &ClaimAssignment,
         control: &JobControl,
     ) -> Result<E::Prepared, DeclineReason> {
-        if self.trust_root_outdated.load(Ordering::SeqCst) {
-            return Err(DeclineReason::DependencyUnavailable);
-        }
+        self.check_admission()?;
         if !self
             .engine
             .capabilities()
@@ -1308,7 +1364,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             return Err(DeclineReason::InsufficientMemory);
         }
         let prepared = catch_unwind(AssertUnwindSafe(|| self.engine.prepare(job, control)))
-            .unwrap_or(Err(DeclineReason::DependencyUnavailable))?;
+            .unwrap_or(Err(DeclineReason::DependencyUnavailable));
+        self.check_admission()?;
+        let prepared = prepared?;
         // 下载可能花了很久，开工前再看一眼主人是否回来了。
         if self.host_hold_before_start() {
             control.stop(Stop::HostBusy);
@@ -1334,36 +1392,41 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         self.host.hold(other_jobs).is_some()
     }
 
-    /// 得到服务端许可才返回 `true`。响应丢失时重发，服务端只计一次。
-    fn start(&self, lease: &LeaseRef, control: &JobControl) -> bool {
-        if self.stopping() {
-            control.stop_before_start(Stop::Shutdown);
-        }
-        if !control.begin_start() {
-            return false;
-        }
+    /// 每次发请求前都复查。开工决策和暂停互斥，网络重试不持锁。
+    fn start(&self, lease: &LeaseRef, control: &JobControl) -> Result<(), DeclineReason> {
         let mut backoff = self.backoff();
         while !control.cancelled() {
+            if self.host_hold_before_start() {
+                return Err(DeclineReason::HostBusy);
+            }
+            {
+                let _admission = self.admission_guard()?;
+                if !control.begin_start() {
+                    break;
+                }
+            }
             match self.client.start(lease) {
                 Ok(deadline) => {
                     control.set_deadline(deadline);
                     // 即使停止信号同时到达，也已经计次，按已开工处理。
-                    return true;
+                    return Ok(());
                 }
                 Err(error) if error.is_transient() => {
                     let until = Instant::now() + backoff.after(&error);
                     while Instant::now() < until && !control.cancelled() {
+                        self.check_admission()?;
                         thread::sleep(TICK);
                     }
                 }
                 Err(CallError::Edge(EdgeErrorCode::StaleLease)) => control.stop(Stop::LeaseLost),
                 Err(error) => {
+                    self.note_quarantine(&error);
                     log!("{}: start refused: {error}", lease.lease_id);
-                    return false;
+                    break;
                 }
             }
         }
-        false
+        Err(DeclineReason::DependencyUnavailable)
     }
 
     /// 开工前放弃任务。
@@ -1380,8 +1443,16 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         log!("{}: declining: {reason:?}", lease.lease_id);
         let mut backoff = self.backoff();
         for _ in 0..3 {
-            match self.client.decline(lease, reason) {
-                Err(error) if error.is_transient() && Instant::now() < control.deadline() => {
+            let prompt = reason == DeclineReason::ShuttingDown || self.check_admission().is_err();
+            let reply = if prompt {
+                self.client.decline_promptly(lease, reason)
+            } else {
+                self.client.decline(lease, reason)
+            };
+            match reply {
+                Err(error)
+                    if !prompt && error.is_transient() && Instant::now() < control.deadline() =>
+                {
                     thread::sleep(backoff.next().min(Duration::from_secs(2)));
                 }
                 // `start` 其实成功了，只是响应丢失；此时只能如实报故障。
@@ -1686,6 +1757,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             }
             if self.stopping() {
                 control.stop(Stop::Shutdown);
+            } else if lock(&self.admission).quarantined && control.started.load(Ordering::SeqCst) {
+                // 中心隔离时撤销存量租约，普通 drain 不影响已开工的任务。
+                control.stop(Stop::LeaseLost);
             }
             if Instant::now() >= next_host_check {
                 next_host_check = Instant::now() + self.settings.hold_poll;
@@ -1732,6 +1806,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     retry_at = Some(Instant::now() + wait);
                 }
                 Err(error) => {
+                    self.note_quarantine(&error);
                     // 提交成功后租约随即失效，此时的拒绝不必记录。
                     if !control.done.load(Ordering::SeqCst) {
                         control.stop(Stop::LeaseLost);
@@ -1902,6 +1977,8 @@ fn answer_custody(challenge: &CustodyChallenge, store: Option<&LocalStore>) -> C
     }
 }
 
+#[cfg(test)]
+mod drain_pause_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
