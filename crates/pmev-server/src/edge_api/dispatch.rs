@@ -29,6 +29,7 @@ pub struct Demand {
     /// One per lane, most urgent lane first.
     pub filters: Vec<ClaimFilter>,
     pub memory_cap_mb: u32,
+    pub memory_class: Option<pmev_contract::edge_v2::MemoryClass>,
     pub active_leases: u32,
     /// Leases it may hold at once.
     pub slots: u32,

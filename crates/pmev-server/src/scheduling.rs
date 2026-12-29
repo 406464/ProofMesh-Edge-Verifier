@@ -22,11 +22,11 @@ use pmev_cas::r2_fetcher::{FetchError, HttpFetcher, PackSource};
 use pmev_cas::Hash;
 use pmev_contract::cache_digest::digest_key;
 use pmev_contract::edge_v2::{
-    module_key64, CacheReport, CustodyChallenge, HeartbeatRequest, OomReport, OomTrigger, PackRef,
-    TrustState,
+    module_key64, CacheReport, CustodyChallenge, HeartbeatRequest, MemoryClass, OomReport,
+    OomTrigger, PackRef, TrustState,
 };
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
-use pmev_contract::tier::MemoryTier;
+use pmev_contract::tier::{MemoryTier, HOME_LEAF_ESTIMATE_MB};
 use pmev_scheduler::chbl_router::{Closure, JobDemand, ModuleWeight, NodeSpec, Offer, Router};
 use pmev_scheduler::custody::{Answer, CustodyLedger, GroupFile, SlicePlan, Verdict};
 use pmev_scheduler::digest::{Baseline, BaselineFilter, Delta};
@@ -332,6 +332,17 @@ impl State {
             spent_members: job.spent_members.clone(),
             barred_workers,
             peak_ram_mb: job.est_peak_ram_mb,
+            // Match before issuing a lease: the dispatch, store and execution spec
+            // all use exactly the same cap, including on a whole-budget retry.
+            memory_class: if matches!(job.capability.as_str(), "lean4:l1" | DRAFT_CAPABILITY)
+                && job.min_tier == MemoryTier::T1_16G
+                && job.est_peak_ram_mb <= HOME_LEAF_ESTIMATE_MB
+                && job.oom_escalations == 0
+            {
+                MemoryClass::Split
+            } else {
+                MemoryClass::Whole
+            },
             // Glue (100), drafts (50) and `center_only` refutations (50) bypass CHBL
             // cache-affinity patience; trusted timeout confirmations (30), fresh formal
             // jobs (20), retries (5) and background repeats (0) keep cache affinity.
@@ -783,6 +794,7 @@ impl Scheduler {
                 let mut offer = Offer {
                     classes: 0,
                     memory_cap_mb: seeker.demand.memory_cap_mb,
+                    memory_class: seeker.demand.memory_class,
                     environments: 0,
                 };
                 for filter in &seeker.demand.filters {

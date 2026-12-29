@@ -60,13 +60,13 @@ use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::{
     ClaimRequest, DeclineReason, DeclineRequest, EdgeCodecError, EdgeErrorBody, EdgeErrorCode,
     EdgeMessage, EdgeResult, HeartbeatRequest, HeartbeatResponse, KproofChunkRequest,
-    KproofChunkResponse, LeaseRef, OomReport, PackRef, RenewRequest, RenewResponse, StartRequest,
-    StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState,
+    KproofChunkResponse, LeaseRef, MemoryClass, OomReport, PackRef, RenewRequest, RenewResponse,
+    StartRequest, StartResponse, SubmitResultRequest, SubmitResultResponse, TrustState,
     ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_KPROOF_ENCODING,
-    HEADER_KPROOF_UPLOAD, HEADER_PRIVATE_PACKS, HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1,
-    LEGACY_MAX_PREWARM_PACKS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT,
-    PATH_KPROOF_CHUNK, PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET, PATH_RENEW,
-    PATH_START, PATH_SUBMIT_RESULT, PRIVATE_PACKS_R2_GET_V1, RENEW_INTERVAL_SECS,
+    HEADER_KPROOF_UPLOAD, HEADER_MEMORY_CLASS, HEADER_PRIVATE_PACKS, HEARTBEAT_INTERVAL_SECS,
+    KPROOF_UPLOAD_R2_PUT_V1, LEGACY_MAX_PREWARM_PACKS, MAX_PREWARM_PACKS, PATH_CLAIM, PATH_DECLINE,
+    PATH_HEARTBEAT, PATH_KPROOF_CHUNK, PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET,
+    PATH_RENEW, PATH_START, PATH_SUBMIT_RESULT, PRIVATE_PACKS_R2_GET_V1, RENEW_INTERVAL_SECS,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES, MAX_KPROOF_BYTES};
 use pmev_contract::pm_v1::{
@@ -1855,7 +1855,20 @@ async fn claim(
         .iter()
         .map(HeaderValue::as_bytes)
         .eq([PRIVATE_PACKS_R2_GET_V1.as_bytes()]);
+    let memory_class = headers.get(HEADER_MEMORY_CLASS).and_then(|value| {
+        [MemoryClass::Split, MemoryClass::Whole]
+            .into_iter()
+            .find(|class| value == class.header())
+    });
+    // A whole-only probe follows a short split poll or a drain. Do not leave
+    // the node idle for a full long poll if the queue contains only light work.
+    let until = if memory_class == Some(MemoryClass::Whole) {
+        until.min(Instant::now() + Duration::from_secs(1))
+    } else {
+        until
+    };
     let demand = Arc::new(Demand {
+        memory_class,
         trusted: central,
         worker_id: caller.identity.worker_id.clone(),
         filters: edge.filters(&caller, &request, formal, memory_cap_mb, private_packs),

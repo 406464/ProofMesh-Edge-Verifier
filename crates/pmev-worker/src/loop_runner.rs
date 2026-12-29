@@ -350,6 +350,7 @@ pub trait JobEngine: Sync {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub slots: u16,
+    pub lean_threads: u16,
     pub claim_wait_secs: u8,
     /// 全部任务合计的内存上限，由配置给出，只会比自动计算的更低。
     pub max_memory_mb: Option<u32>,
@@ -369,6 +370,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             slots: 1,
+            lean_threads: 1,
             claim_wait_secs: MAX_CLAIM_WAIT_SECS,
             max_memory_mb: None,
             renew_interval: Duration::from_secs(RENEW_INTERVAL_SECS.into()),
@@ -420,14 +422,25 @@ pub struct Runner<'a, E> {
     prewarm_total: AtomicUsize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Running {
+    exclusive: bool,
     jobs: u16,
     memory_mb: u32,
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResourceConstraint {
+    MemoryBound,
+    ThreadBound,
+    SingleSlotWholeBudget,
+}
+
 #[derive(Default)]
 struct ClaimOffer {
+    available_slots: u16,
+    memory_class: Option<MemoryClass>,
     cap_mb: u32,
     free_ram_mb: u32,
     /// 包括另一槽位尚在执行时，拆分节点用剩余预算发出的报价。
@@ -452,6 +465,9 @@ impl Drop for Slot<'_> {
         let mut running = lock(self.running);
         running.jobs -= 1;
         running.memory_mb -= self.memory_mb;
+        if running.jobs == 0 {
+            running.exclusive = false;
+        }
     }
 }
 
@@ -525,7 +541,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         thread::scope(|scope| {
             scope.spawn(|| self.heartbeat_loop());
             scope.spawn(|| self.prewarm_loop());
-            for _ in 0..self.settings.slots {
+            for _ in 0..self.effective_slots() {
                 scope.spawn(|| self.slot_loop());
             }
         });
@@ -571,11 +587,12 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let mut answered_early = false;
         let mut confirmed = false;
         while !self.stopping() {
+            let running = *lock(&self.running);
             let request = HeartbeatRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),
                 free_ram_mb: self.free_memory_mb(),
-                sandbox_slots_free: self.free_slots(),
+                sandbox_slots_free: self.capacity(running).0,
                 p2p: self.engine.p2p_status(),
                 cache: cache.next(self.engine.store()),
                 profile: send_profile.then(|| self.profile.clone()),
@@ -713,6 +730,12 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         (tier >= self.profile.memory_tier).then_some(host)
     }
 
+    fn effective_slots(&self) -> u16 {
+        self.settings
+            .slots
+            .min(self.profile.cpu_logical_cores.max(1) / self.settings.lean_threads.max(1))
+    }
+
     fn reservation_limit_mb(&self) -> u32 {
         self.profile
             .sandbox_cap_ram_mb
@@ -722,29 +745,35 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     /// 领单时上报的空闲内存。中心按它定任务的内存上限，而 [`Self::reserve`] 会在领到后按当时的
     /// 空闲内存复核；长轮询期间空闲内存常会少一些，所以先留出余量，否则领到的任务都得拒掉。
     fn claim_offer(&self, whole: bool) -> ClaimOffer {
+        let running = *lock(&self.running);
+        self.offer_for(whole, running)
+    }
+
+    fn offer_for(&self, whole: bool, running: Running) -> ClaimOffer {
+        if running.exclusive {
+            return ClaimOffer::default();
+        }
         let Some(host) = self.memory_for_jobs() else {
             return ClaimOffer::default();
         };
-        let running = lock(&self.running);
         let total = to_mb(host.total_bytes);
         // 商不超过原值，转换不会失败。
         let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
         // 对累计预留总和应用 min(空闲的 60%, 总内存 50%, max_memory_mb)（O3）。
         let budget = home_sandbox_cap_mb(total, steady).min(self.reservation_limit_mb());
         let room = budget.saturating_sub(running.memory_mb);
-        if self.settings.slots > 1 && running.jobs > 0 && room < HOME_LEAF_ESTIMATE_MB {
+        let slots = self.effective_slots();
+        if slots > 1 && running.jobs > 0 && room < HOME_LEAF_ESTIMATE_MB {
             // 其余槽位暂时让出，避免持有领单权等待一次不能接普通任务的长轮询。
             return ClaimOffer::default();
         }
-        let remaining = self.settings.slots.saturating_sub(running.jobs);
+        let remaining = slots.saturating_sub(running.jobs);
         let parts = u32::from(remaining).min(room / HOME_LEAF_ESTIMATE_MB);
         let tier_cap = self.profile.memory_tier.sandbox_ram_mb();
         let full_cap = room.min(tier_cap);
-        // Keep automatic slot splitting on home nodes. Larger tiers keep their
-        // full offer for heavy work, even when more than one slot is configured.
-        let can_split = self.profile.memory_tier == MemoryTier::T1_16G
-            && self.settings.slots > 1
-            && budget >= 2 * HOME_LEAF_ESTIMATE_MB;
+        // Only an idle node can offer an exclusive sandbox. Small and single-slot
+        // nodes keep accepting either class at the full live cap.
+        let can_split = slots > 1 && budget >= 2 * HOME_LEAF_ESTIMATE_MB;
         let cap_mb = if can_split && parts >= 2 && !whole {
             // 优先给当前任务 4 GiB，同时为其余可用槽保留普通任务所需的额度。
             (room / parts)
@@ -761,21 +790,47 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             // 中心向下取整，反推时须向上取整。4096 MiB 需上报 6827。
             u32::try_from((u64::from(cap_mb) * 100).div_ceil(60)).unwrap_or(u32::MAX)
         };
+        let split = can_split && (!whole || running.jobs > 0);
         ClaimOffer {
+            available_slots: if cap_mb < MIN_ASSIGNMENT_MB {
+                0
+            } else {
+                remaining.min(u16::try_from(parts.max(1)).unwrap_or(u16::MAX))
+            },
             cap_mb,
             free_ram_mb,
-            split: can_split && cap_mb < budget.min(tier_cap),
+            split,
+            memory_class: if split {
+                Some(MemoryClass::Split)
+            } else if can_split {
+                Some(MemoryClass::Whole)
+            } else {
+                None
+            },
         }
     }
 
-    fn free_slots(&self) -> u16 {
+    /// Capacity for ordinary leaves. A smaller idle node can still take one narrow job.
+    fn capacity(&self, running: Running) -> (u16, Option<ResourceConstraint>) {
+        let slots = self.effective_slots();
+        let available = self.offer_for(false, running).available_slots;
+        let free = slots.saturating_sub(running.jobs);
+        let reason = if available < free {
+            Some(ResourceConstraint::MemoryBound)
+        } else if slots < self.settings.slots {
+            Some(ResourceConstraint::ThreadBound)
+        } else if slots == 1 {
+            Some(ResourceConstraint::SingleSlotWholeBudget)
+        } else {
+            None
+        };
         if self.engine.capabilities().is_empty()
             || self.paused.load(Ordering::SeqCst)
             || self.trust_root_outdated.load(Ordering::SeqCst)
         {
-            return 0;
+            return (0, reason);
         }
-        self.settings.slots.saturating_sub(lock(&self.running).jobs)
+        (available, reason)
     }
 
     /// 供 `status` 子命令读取。写失败不影响运行。
@@ -785,11 +840,18 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         };
         let usage = self.engine.store().map(LocalStore::usage);
         let p2p = self.engine.p2p_status();
+        let running = *lock(&self.running);
+        let (free, constraint) = self.capacity(running);
         let status = serde_json::json!({
             "worker_id": self.client.worker_id(),
             "updated_at_ms": system_now_ms(),
             "draining": reply.drain,
-            "running_jobs": lock(&self.running).jobs,
+            "running_jobs": running.jobs,
+            "reserved_memory_mb": running.memory_mb,
+            "effective_slots": self.effective_slots(),
+            "lean_threads": self.settings.lean_threads,
+            "resource_constraint": constraint,
+            "sandbox_slots_free": free,
             "slots": self.settings.slots,
             "total_ram_mb": self.profile.total_ram_mb,
             "sandbox_cap_ram_mb": self.profile.sandbox_cap_ram_mb,
@@ -1028,14 +1090,15 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 toolchains: self.engine.toolchains(),
             };
             let began = Instant::now();
-            let (claimed, guard) = self.claim(request, guard)?;
+            let (claimed, guard) = self.claim(request, offer.memory_class, guard)?;
             // 整额领单或空答均已给过大任务机会，网络错误则保留下一次整额重试。
             if !offer.split && claimed.is_ok() {
                 *partial_claims = 0;
             }
             match claimed {
                 Ok(Some(assigned)) => {
-                    let slot = self.reserve(assigned.assignment.execution_spec.memory_cap_mb);
+                    let cap = assigned.assignment.execution_spec.memory_cap_mb;
+                    let slot = self.reserve_for_claim(cap, !offer.split && cap >= offer.cap_mb);
                     if offer.split && slot.is_some() {
                         *partial_claims += 1;
                     }
@@ -1078,12 +1141,13 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     fn claim(
         &self,
         request: ClaimRequest,
+        memory_class: Option<MemoryClass>,
         guard: Option<TaskGuard>,
     ) -> Option<(Result<Option<Assigned>, CallError>, Option<TaskGuard>)> {
         let (sender, receiver) = mpsc::sync_channel(0);
         let client = Arc::clone(&self.client);
         thread::spawn(move || {
-            let claimed = client.claim(&request);
+            let claimed = client.claim(&request, memory_class);
             if let Err(mpsc::SendError((Ok(Some(assigned)), _guard))) =
                 sender.send((claimed, guard))
             {
@@ -1104,13 +1168,21 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         }
     }
 
+    #[cfg(test)]
+    fn reserve(&self, memory_mb: u32) -> Option<Slot<'_>> {
+        self.reserve_for_claim(memory_mb, false)
+    }
+
     /// 按任务要求的上限预留内存。给不出时拒绝，不会悄悄降低上限再跑：
     /// 那样触顶会被误当成任务需要更大的机器。
     ///
     /// 对累计预留总和同时应用空闲内存 60% 与总内存 50% 上限（审查发现 O3）。
-    fn reserve(&self, memory_mb: u32) -> Option<Slot<'_>> {
+    fn reserve_for_claim(&self, memory_mb: u32, exclusive: bool) -> Option<Slot<'_>> {
         let host = self.memory_for_jobs()?;
         let mut running = lock(&self.running);
+        if running.exclusive || (exclusive && running.jobs > 0) {
+            return None;
+        }
         let after = running.memory_mb.checked_add(memory_mb)?;
         if after > self.reservation_limit_mb()
             || memory_mb > self.profile.memory_tier.sandbox_ram_mb()
@@ -1123,6 +1195,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         if granted < requested {
             return None;
         }
+        running.exclusive = exclusive;
         running.memory_mb = after;
         running.jobs += 1;
         drop(running);
@@ -1831,3 +1904,6 @@ fn answer_custody(challenge: &CustodyChallenge, store: Option<&LocalStore>) -> C
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod memory_budget_tests;

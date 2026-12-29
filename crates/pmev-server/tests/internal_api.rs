@@ -171,12 +171,12 @@ async fn small_leaf_estimate_checks_the_actual_guard_header() {
     let basic = "Mathlib.Data.Nat.Basic";
     let ring = "Mathlib.Tactic.Ring";
     for (case, header, allowed, estimate) in [
-        ("empty-umbrella", "import Mathlib", &[][..], 3_072),
+        ("empty-umbrella", "import Mathlib", &[][..], 4_096),
         (
             "hidden-umbrella",
             "import/- note -/Mathlib",
             &[basic],
-            3_072,
+            4_096,
         ),
         ("empty-module", "import Mathlib.Data.Nat.Basic", &[], 3_072),
         ("baseline", "import Lib.A", &[], 3_072),

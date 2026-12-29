@@ -249,6 +249,7 @@ fn members_environments_and_limits_are_respected() {
         let offer = Offer {
             classes: 0b0110,
             memory_cap_mb: 4_096,
+            memory_class: None,
             environments: 0b0011,
         };
         assert!(r.set_offer("w", offer));

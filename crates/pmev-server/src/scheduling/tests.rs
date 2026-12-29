@@ -249,6 +249,7 @@ impl Rig {
                 trusted: node.trusted,
                 filters: vec![node.filter()],
                 memory_cap_mb: node.memory_cap_mb,
+                memory_class: None,
                 active_leases: 0,
                 slots: 1,
             })

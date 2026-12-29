@@ -799,9 +799,9 @@ fn home_offers_split_only_when_both_jobs_fit() {
         (16_384, 12_048, 2, 3_072, 3_072),
         (16_384, 12_047, 2, 6_143, 0),
         (16_384, 12_000, 2, 6_120, 0),
-        (32_768, 32_768, 4, 16_384, 0),
-        (65_536, 65_536, 4, 32_768, 0),
-        (131_072, 131_072, 4, 65_536, 0),
+        (32_768, 32_768, 4, 4_096, 4_096),
+        (65_536, 65_536, 4, 8_192, 8_192),
+        (131_072, 131_072, 4, 16_384, 16_384),
     ] {
         let host = FakeHost {
             total_mb: AtomicU64::new(total.into()),
@@ -826,9 +826,12 @@ fn home_offers_split_only_when_both_jobs_fit() {
         let offer = runner.claim_offer(false);
         assert_eq!(center_cap(&node, offer.free_ram_mb), first);
         assert_eq!(offer.split, second != 0);
-        assert_eq!(runner.claim_offer(true).cap_mb, first + second);
+        assert_eq!(
+            runner.claim_offer(true).cap_mb,
+            first + second * u32::from(slots - 1)
+        );
         if !offer.split {
-            // 单槽、8 GiB、可用额度不足或较高档位，不因另一个小预留而触发排空。
+            // 单槽、8 GiB 或可用额度不足，不因另一个小预留而触发排空。
             let _small = runner.reserve(256).unwrap();
             assert!(!runner.claim_offer(false).split);
         }
@@ -837,7 +840,9 @@ fn home_offers_split_only_when_both_jobs_fit() {
         assert_eq!(rest.cap_mb, second);
         assert_eq!(rest.split, second != 0);
         if second > 0 {
-            let _second = runner.reserve(second).unwrap();
+            let _rest: Vec<_> = (1..slots)
+                .map(|_| runner.reserve(second).unwrap())
+                .collect();
             assert_eq!(runner.claim_offer(false).cap_mb, 0);
         }
     }

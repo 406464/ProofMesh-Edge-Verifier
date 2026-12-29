@@ -64,6 +64,25 @@ pub const KPROOF_UPLOAD_SHA256_HEADER: &str = "x-amz-meta-sha256";
 pub const HEADER_PRIVATE_PACKS: &str = "x-pmev-private-packs";
 pub const PRIVATE_PACKS_R2_GET_V1: &str = "r2-get-v1";
 
+/// Optional claim filter. With no header both classes are eligible (legacy or single slot).
+/// The offer still determines the lease and sandbox cap in either class.
+pub const HEADER_MEMORY_CLASS: &str = "x-pmev-memory-class";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryClass {
+    Split,
+    Whole,
+}
+
+impl MemoryClass {
+    pub const fn header(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Whole => "whole",
+        }
+    }
+}
+
 /// Zero-breakage HTTP response header advertising accepted `.kproof` blob encodings
 /// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).
 pub const HEADER_ACCEPT_KPROOF_ENCODING: &str = "x-pmev-accept-kproof-encoding";
