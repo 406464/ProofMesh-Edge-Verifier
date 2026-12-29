@@ -135,7 +135,7 @@ Lean 导入 `.olean` 时不重新检查其中的证明。节点只要改动一�
 - 各模块未公开的辅助常量可能重名，合成时要改名。实测两个模块各有一个 `Big.aux` 时，同时导入会报 `environment already contains 'Big.aux'`；改名后合成的文件不依赖任何公理。合成器的输入只能是由各模块原始导出拼成的文件，已合成或已加锁的文件会因保留名被拒，所以要保存原始导出。用法见 [KPROOF.md](KPROOF.md)。
 - 闭包超过中心复核上限（D28，256 MiB）时，结论为 `infra_fault/resource_limit` 并写明原因，不得签 passed。
 - 上游各层都已通过，本模块的证明却只在闭包里被内核拒绝，可能是中心自相矛盾，应告警。合成失败记为 `infra_fault/environment`，不算提交者的错。
-- 代价：上游会被重复检查，长链总耗时可能按平方增长。十个小模块的链实测如下（Windows，Init 基座，只跑一轮，机器上有其他任务）：闭包从 7,212 字节增到 29,540 字节，合计 183,610 字节，是单模块合计 74,241 字节的 2.5 倍；合成与加锁合计 53 ms，官方内核合计 617 ms，sieve 合计 675 ms，两个内核全部接受。复现用 `pmev-arbiter` 的忽略测试 `a_chain_of_ten_modules`，环境变量见 `tools/kproof-export/README.md`。这些证明很小，**不能推算 Mathlib 规模，那部分没有测**。
+- 代价：上游会被重复检查，长链总耗时可能按平方增长。十个小模块的链实测如下（Windows，Init 基座，只跑一轮，机器上有其他任务）：闭包从 7,212 字节增到 29,540 字节，合计 183,610 字节，是单模块合计 74,241 字节的 2.5 倍；合成与加锁合计 53 ms，官方内核合计 617 ms，sieve 合计 675 ms，两个内核全部接受。复现用 `pmev-arbiter` 的忽略测试 `a_chain_of_ten_modules`，环境变量见 `tools/kproof-export/README.md`。这些证明很小，**不能据此推算 Mathlib 规模的性能**。
 
 按 D39，现行 `crates/pmev-scheduler/src/dag_l2.rs` 已收紧以下两条不变量：
 
@@ -203,4 +203,24 @@ cargo test --locked -p pmev-server --test full_chain real_dag_diamond_restart_of
 cargo test --locked -p pmev-server --test full_chain real_dag_mathlib_chain_official_only -- --ignored --nocapture
 ```
 
-真机测试需要 Linux 非特权用户、可委派的 systemd 用户作用域，以及指向测试程序的 `PMEV_TEST_SERVER`、`PMEV_TEST_WORKER`、`PMEV_TEST_LEAN`（工具链目录）、`PMEV_KPROOF_EXPORT`、`PMEV_REPLAY`。第三条另需 `PMEV_MATHLIB_PATH`。它从 `Mathlib.Data.Nat.Prime.Basic` 追踪导入闭包，用 `Nat.prime_two` 证明第一条定理，后九条逐一引用前一条。输出签名包数量、打包时间、含打包的总准备时间、请求至签出时间及每 200 ms 采样的中心、节点和同时进程树 RSS 峰值。共享映射可能重复计数，瞬时峰值可能漏采。已通过链结构与依赖检查，西邮实测数据待填。不得用 Init 小样本推算 Mathlib 性能。
+真机测试需要 Linux 非特权用户、可委派的 systemd 用户作用域，以及指向测试程序的 `PMEV_TEST_SERVER`、`PMEV_TEST_WORKER`、`PMEV_TEST_LEAN`（工具链目录）、`PMEV_KPROOF_EXPORT`、`PMEV_REPLAY`。第三条另需 `PMEV_MATHLIB_PATH`。它从 `Mathlib.Data.Nat.Prime.Basic` 追踪导入闭包，用 `Nat.prime_two` 证明第一条定理，后九条逐一引用前一条。输出签名包数量、打包时间、含打包的总准备时间、请求至签出时间及每 200 ms 采样的中心、节点和同时进程树 RSS 峰值。共享映射可能重复计数，瞬时峰值可能漏采。[本机 Linux 隔离实测数据](STATUS.md#2026-12-29-隔离验收)已记录，西邮实例仍待复测。不得用 Init 小样本推算 Mathlib 性能。
+
+## 私有依赖与正反回执退版的专项复现
+
+在上述 Linux 隔离测试环境中运行。两个用例分别创建临时中心、独立工作目录和试验身份。不要指向生产实例或历史原库。第二个用例还需要 `PMEV_PREVIOUS_SERVER` 指向由对照版本独立编译的 PMEV 服务程序。它与 `PMEV_TEST_SERVER` 的摘要应当不同。
+
+先检查两版程序支持的数据库格式。迁移 008 引入的第 8 版数据库无法用仅支持第 7 版的程序打开。已验证的同格式回退目标为 `df4927e1`。若必须退到第 7 版，请预先单独演练旧格式快照恢复和快照之后的增量对账，勿手工调低数据库版本号。
+
+```bash
+cargo test --offline --locked --release -p pmev-server --test full_chain -- \
+  --ignored --exact --show-output --test-threads=1 real_dag_private_base_and_sidecars
+cargo test --offline --locked --release -p pmev-server --test full_chain -- \
+  --ignored --exact --show-output --test-threads=1 rollback_preserves_independently_confirmed_pair
+```
+
+每条命令应恰好命中一项并通过。若运行了零项，检查目标平台和测试名。只保留脱敏后的计数和耗时，不要转发原始服务日志。
+
+- 私有依赖用例预编译一个包含私有定义的受信基座，左右两支共享一个定义模块，其中左支还需要私有定义。中心签发后按原编号重试，要求签名回执不变。缺失私有侧车和替换整个基座时，服务均应在开放监听器之前拒绝启动。恢复原基座后重启中心，查回首份回执并重新验签。该用例没有扩大 Mode-M 输入语法，也不要求导出器直接处理分拆式模块。
+- 退版用例复用双成员独立确认场景。正例通过、反例获得两票拒绝后，建立独立 SQLite 一致性副本。旧程序只打开副本，按原编号查回两个签名对象并由 Host 判定逻辑复核。恢复健康和两份验签完成的计时均从停止候选服务前开始。
+
+这两个用例仅验证同机隔离环境中的新样本。跨物理机接管见[独立试验记录](STATUS.md#2026-12-29-隔离验收)。退版前新建作业的查回结果不能证明原站历史密钥和回执可用。
