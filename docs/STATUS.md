@@ -2,7 +2,7 @@
 
 ## Docker Compose 试验部署（2026-12-30）
 
-[启动及回退说明](../deploy/docker/README.md)。通过 shell 语法、YAML 解析和只读 cgroup 退出检查。当前环境没有 Docker、Sysbox 或 Cargo，未验证 Compose 启动、子组委托、真实 Lean benchmark、接单和回收，未运行 Rust 工作区测试。
+[启动及回退说明](../deploy/docker/README.md)。使用 Docker Engine 28+、runc 和专用 AppArmor 策略。已检查 shell 语法、YAML 解析，x86_64 下用 libseccomp 加载外层允许列表并验证缺少 AppArmor 策略时入口退出。当前环境没有 Docker、apparmor_parser 或 Cargo，未验证策略加载、Compose 启动、子组委托、真实 Lean benchmark、接单和回收，未运行 Rust 工作区测试。
 
 ## PR-CAS-2　第二轮审计修正（2026-12-30）
 
