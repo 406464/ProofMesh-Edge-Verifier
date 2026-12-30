@@ -12,15 +12,15 @@ publish = false
 pmev-contract = { path = "../../crates/pmev-contract" }
 pmev-server = { path = "../../crates/pmev-server" }
 pmev-store = { path = "../../crates/pmev-store" }
-pm-service = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
+pm-service = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "c89f5674131ca15cafc5ac4e54092f97b6077ed6" }
 hex = "0.4"
 sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-pm-data = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
-pm-domain = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
-pm-router = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "42f7ba38ac8bab770290655664d4553bd2bb08de" }
+pm-data = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "c89f5674131ca15cafc5ac4e54092f97b6077ed6" }
+pm-domain = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "c89f5674131ca15cafc5ac4e54092f97b6077ed6" }
+pm-router = { git = "https://github.com/ProofMesh-org/ProofMesh", rev = "c89f5674131ca15cafc5ac4e54092f97b6077ed6" }
 async-trait = "0.1"
 axum = "0.8"
 serde_json = "1"

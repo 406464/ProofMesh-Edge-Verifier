@@ -8,6 +8,7 @@ use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pmev_host_e2e::*;
 use pmev_store::QuarantineOrder;
 use serde_json::Value;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -116,9 +117,11 @@ impl AccountControlService for Account {
     async fn quarantine_verifier_worker(
         &self,
         worker_id: &str,
+        member_id: Option<&str>,
         reason: &str,
         _: f64,
     ) -> Result<usize, DomainError> {
+        assert_eq!(member_id, Some(MEMBER));
         let mut calls = self.0.lock().unwrap();
         calls.push((worker_id.into(), reason.into()));
         Ok(1)
@@ -194,7 +197,7 @@ async fn a_quarantine_reaches_the_host_and_survives_a_refusal() {
         let state = AppState::new(Arc::new(Reads))
             .with_account_service(account.clone())
             .with_verifier_quarantine_token(Some(token.into()));
-        build_router(state)
+        build_router(state).into_make_service_with_connect_info::<SocketAddr>()
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

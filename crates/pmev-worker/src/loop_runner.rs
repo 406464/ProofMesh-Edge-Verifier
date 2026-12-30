@@ -7,28 +7,20 @@
 //! 顺序遵守决策 D14：`start` 成功之前只取依赖、续租和拒单；之后不能拒单，
 //! 放弃时只能提交 `infra_fault`。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use pmev_cas::local_store::LocalStore;
-use pmev_cas::Hash;
-use pmev_contract::cache_digest::{
-    custody_digest, digest_key, BaselineFilter, DigestError, MAX_REPORTED_KEYS,
-};
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::{sanitize_detail, FailureClass};
-use pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier};
-use pmev_sandbox::limits::{reserve_memory_cap, HostMemory, MIB};
+use pmev_sandbox::limits::HostMemory;
 
-use crate::client::{system_now_ms, Assigned, Backoff, CallError, EdgeClient, EncodedSubmission};
+use crate::client::{Assigned, Backoff, CallError, EdgeClient};
 use crate::self_updater::{ActivityGate, TaskGuard};
 
 /// 写一行运行日志。调用处只传类别和标识符，不传令牌、源码或诊断全文。
@@ -40,6 +32,16 @@ macro_rules! log {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+mod cache;
+mod capacity;
+mod claim;
+mod execution;
+mod heartbeat;
+mod prewarm;
+mod submit;
+
+pub(crate) use cache::CacheReporter;
 
 // ---------------------------------------------------------------- 宿主机状态
 
@@ -97,80 +99,15 @@ pub struct JobControl {
     done: AtomicBool,
 }
 
-impl JobControl {
-    pub fn new(deadline: Instant) -> Self {
-        Self {
-            cancel: Arc::new(AtomicBool::new(false)),
-            stop: Mutex::new(None),
-            phase: Mutex::new(ExecutionPhase::FetchingDeps),
-            deadline: Mutex::new(deadline),
-            started: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-        }
-    }
-
-    /// 交给沙箱和下载器检查。
-    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
-        &self.cancel
-    }
-
-    pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-    }
-
-    /// 只记第一个原因。
-    pub fn stop(&self, reason: Stop) {
-        lock(&self.stop).get_or_insert(reason);
-        self.cancel.store(true, Ordering::SeqCst);
-    }
-
-    /// 只在尚未请求开工时停下。请求一旦发出，服务端可能已经计次。
-    fn stop_before_start(&self, reason: Stop) {
-        let mut stop = lock(&self.stop);
-        if !self.started.load(Ordering::SeqCst) {
-            stop.get_or_insert(reason);
-            self.cancel.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// 发出开工请求之前调用。已经停下时返回 `false`。
-    fn begin_start(&self) -> bool {
-        // 与 `stop_before_start` 共用一把锁，两者只有一个生效。
-        let stop = lock(&self.stop);
-        if stop.is_none() {
-            self.started.store(true, Ordering::SeqCst);
-        }
-        stop.is_none()
-    }
-
-    pub fn stop_reason(&self) -> Option<Stop> {
-        *lock(&self.stop)
-    }
-
-    pub fn set_phase(&self, phase: ExecutionPhase) {
-        *lock(&self.phase) = phase;
-    }
-
-    fn phase(&self) -> ExecutionPhase {
-        *lock(&self.phase)
-    }
-
-    fn deadline(&self) -> Instant {
-        *lock(&self.deadline)
-    }
-
-    fn set_deadline(&self, deadline: Instant) {
-        *lock(&self.deadline) = deadline;
-    }
-}
-
 // ---------------------------------------------------------------- 执行引擎接口
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Submission {
     pub result: Box<EdgeResult>,
-    /// `result` 所声明的 multipart 附件，按声明顺序。
+    /// 直传的 multipart 附件，按声明顺序。
     pub attachments: Vec<(&'static str, Vec<u8>)>,
+    /// 分块凭证只持有匿名文件，工作区清理后仍可按块重发。
+    pub chunk_file: Option<fs::File>,
 }
 
 impl From<EdgeResult> for Submission {
@@ -178,6 +115,7 @@ impl From<EdgeResult> for Submission {
         Self {
             result: Box::new(result),
             attachments: Vec::new(),
+            chunk_file: None,
         }
     }
 }
@@ -190,66 +128,21 @@ pub fn infra_fault(class: FailureClass, detail: &str) -> Submission {
     .into()
 }
 
-const CERTIFICATE_TOO_LARGE: &str = "the center refused the certificate as too large";
-
-/// 要分块发送的凭证。
-struct ChunkedUpload {
-    report: KproofReport,
-    body: Vec<u8>,
-    /// 每一块送达后仍被要求重发的次数。
-    strikes: Vec<u8>,
-    /// 声称收齐、提交时又说缺块的次数。
-    rounds: u8,
-}
-
-/// 分块上传没有完成的原因。
-enum NotSent {
-    /// 租约已失效或任务被取消，结果作废。
-    LeaseOver,
-    Fault(FailureClass, String),
-}
-
-impl ChunkedUpload {
-    const MAX_STRIKES: u8 = 3;
-
-    /// 凭证太大时把附件从提交里取出来，留下只含元数据的提交。
-    fn take(submission: &mut Submission) -> Option<Self> {
-        let EdgeResult::KproofUploaded(report) = &*submission.result else {
-            return None;
-        };
-        if !report.is_chunked() {
-            return None;
-        }
-        let report = report.clone();
-        let (_, body) = submission.attachments.pop()?;
-        Some(Self {
-            strikes: vec![0; body.len().div_ceil(KPROOF_CHUNK_BYTES as usize)],
-            rounds: 0,
-            report,
-            body,
-        })
-    }
-
-    fn chunk(&self, index: u32) -> Option<&[u8]> {
-        self.body
-            .chunks(KPROOF_CHUNK_BYTES as usize)
-            .nth(index as usize)
-    }
-
-    fn strike(&mut self, index: u32) -> Result<(), NotSent> {
-        let strikes = self.strikes.get_mut(index as usize);
-        let spent = strikes.is_none_or(|strikes| {
-            *strikes += 1;
-            *strikes > Self::MAX_STRIKES
-        });
-        if spent {
-            return Err(NotSent::Fault(
-                FailureClass::Environment,
-                format!("the center keeps losing chunk {index} of the certificate"),
-            ));
-        }
-        Ok(())
-    }
+/// Outcome of prewarming one pack from `HeartbeatResponse.prewarm_packs` while idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrewarmOutcome {
+    /// All modules of the pack are already verified and cached locally.
+    AlreadyCached,
+    /// Downloaded, verified, and stored the pack into local CAS.
+    Downloaded,
+    /// Interrupted because a job arrived, host became busy, update paused claims, or shutting down.
+    Cancelled,
+    /// Temporary network, server or unpack workspace pressure. Retry after backoff.
+    TransientError,
+    /// Not applicable or permanently unusable (e.g., no trust root, mismatched toolchain, corrupt).
+    Skipped,
+    /// Local CAS capacity ceiling reached; halt further prewarm attempts for this pack set.
+    CapacityExceeded,
 }
 
 pub trait JobEngine: Sync {
@@ -277,6 +170,10 @@ pub trait JobEngine: Sync {
     ) -> Result<u64, String> {
         Err("no pack_trust_root configured".to_owned())
     }
+    /// 空闲时在后台提前下载并校验一个基础包入本地缓存（不占用任务租约）。
+    fn prewarm_pack(&self, _pack: &PackRef, _cancel: &Arc<AtomicBool>) -> PrewarmOutcome {
+        PrewarmOutcome::Skipped
+    }
     /// `start` 之前的工作：取依赖、校验、拼装工作区。不得运行沙箱。
     fn prepare(
         &self,
@@ -298,6 +195,7 @@ pub trait JobEngine: Sync {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub slots: u16,
+    pub lean_threads: u16,
     pub claim_wait_secs: u8,
     /// 全部任务合计的内存上限，由配置给出，只会比自动计算的更低。
     pub max_memory_mb: Option<u32>,
@@ -317,6 +215,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             slots: 1,
+            lean_threads: 1,
             claim_wait_secs: MAX_CLAIM_WAIT_SECS,
             max_memory_mb: None,
             renew_interval: Duration::from_secs(RENEW_INTERVAL_SECS.into()),
@@ -331,6 +230,19 @@ impl Default for Settings {
 }
 
 const TICK: Duration = Duration::from_millis(50);
+/// `ExecutionSpec` 允许的最小沙箱。
+const MIN_ASSIGNMENT_MB: u32 = 256;
+/// 连续用部分额度接单后，留一次整额报价给等待中的大任务。
+const MAX_PARTIAL_CLAIMS: u8 = 16;
+
+#[derive(Default, Clone, Copy)]
+struct Admission {
+    updater_paused: bool,
+    draining: bool,
+    quarantined: bool,
+    heartbeat_failed: bool,
+    trust_root_outdated: bool,
+}
 
 pub struct Runner<'a, E> {
     client: Arc<EdgeClient>,
@@ -341,23 +253,57 @@ pub struct Runner<'a, E> {
     settings: Settings,
     shutdown: &'a AtomicBool,
     on_online: Option<Box<dyn Fn() + Send + Sync + 'a>>,
-    /// 升级器要换版时置位，槽位不再领新任务。
-    paused: AtomicBool,
+    /// 首次上线或断线重连时，等心跳和信任根检查完成再领单。
     online: AtomicBool,
-    draining: AtomicBool,
-    /// 中心要求更高的信任根版本且本地尚未同步到该版本时置位，故障关闭，停止领单（O1 / D42）。
-    trust_root_outdated: AtomicBool,
+    /// 与预留、开工决策互斥。不能使用跨越长轮询的 claiming 锁。
+    admission: Mutex<Admission>,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
     claiming: Mutex<()>,
     running: Mutex<Running>,
+    /// 中心在心跳里建议空闲时提前预热的资料包列表。
+    prewarm_packs: Mutex<Vec<PackRef>>,
+    /// 当前正在执行后台预热下载的取消标志，领单或暂停升级时可零延迟中断预热。
+    active_prewarm_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    prewarm_done: AtomicUsize,
+    prewarm_total: AtomicUsize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Running {
+    /// 经协商的满槽心跳发出前置位。只挡下一次领单，不挡已领租约。
+    awaiting_capacity: bool,
+    /// 与在途数一起采样，心跳无需等待长轮询持有的领单锁。
+    partial_claims: u8,
+    exclusive: bool,
     jobs: u16,
     memory_mb: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResourceConstraint {
+    MemoryBound,
+    ThreadBound,
+    SingleSlotWholeBudget,
+}
+
+#[derive(Default)]
+struct ClaimOffer {
+    available_slots: u16,
+    memory_class: Option<MemoryClass>,
+    cap_mb: u32,
+    free_ram_mb: u32,
+    /// 包括另一槽位尚在执行时，拆分节点用剩余预算发出的报价。
+    split: bool,
+}
+
+/// 持有换版守卫，直到执行或退单结束。预留失败也必须退还已领的租约。
+struct Pending<'a> {
+    assigned: Assigned,
+    slot: Option<Slot<'a>>,
+    _guard: Option<TaskGuard>,
 }
 
 /// 任务占用的槽位和内存额度，丢弃时归还。
@@ -371,6 +317,9 @@ impl Drop for Slot<'_> {
         let mut running = lock(self.running);
         running.jobs -= 1;
         running.memory_mb -= self.memory_mb;
+        if running.jobs == 0 {
+            running.exclusive = false;
+        }
     }
 }
 
@@ -401,13 +350,15 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             settings,
             shutdown,
             on_online: None,
-            paused: AtomicBool::new(false),
             online: AtomicBool::new(false),
-            draining: AtomicBool::new(false),
-            trust_root_outdated: AtomicBool::new(false),
+            admission: Mutex::default(),
             leave_by: OnceLock::new(),
             claiming: Mutex::new(()),
             running: Mutex::default(),
+            prewarm_packs: Mutex::new(Vec::new()),
+            active_prewarm_cancel: Mutex::new(None),
+            prewarm_done: AtomicUsize::new(0),
+            prewarm_total: AtomicUsize::new(0),
         }
     }
 
@@ -423,14 +374,18 @@ impl<'a, E: JobEngine> Runner<'a, E> {
     }
 
     pub fn pause_claims(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        lock(&self.admission).updater_paused = paused;
+        if paused {
+            self.interrupt_prewarm();
+        }
     }
 
     /// 一直运行到 `shutdown` 置位，返回前所有任务都已停止并清理。
     pub fn run(&self) {
         thread::scope(|scope| {
             scope.spawn(|| self.heartbeat_loop());
-            for _ in 0..self.settings.slots {
+            scope.spawn(|| self.prewarm_loop());
+            for _ in 0..self.effective_slots() {
                 scope.spawn(|| self.slot_loop());
             }
         });
@@ -465,962 +420,25 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             wait.max(self.settings.refused_wait)
         }
     }
-
-    // ------------------------------------------------------------ 心跳
-
-    fn heartbeat_loop(&self) {
-        let mut cache = CacheReporter::new(system_now_ms());
-        let mut backoff = self.backoff();
-        let mut send_profile = true;
-        let mut custody: Option<CustodyResponse> = None;
-        let mut answered_early = false;
-        let mut confirmed = false;
-        while !self.stopping() {
-            let request = HeartbeatRequest {
-                protocol_version: EDGE_PROTOCOL_VERSION,
-                worker_id: self.client.worker_id().to_owned(),
-                free_ram_mb: self.free_memory_mb(),
-                sandbox_slots_free: self.free_slots(),
-                p2p: self.engine.p2p_status(),
-                cache: cache.next(self.engine.store()),
-                profile: send_profile.then(|| self.profile.clone()),
-                custody_response: custody.clone(),
-                trust_root_version: self.engine.trust_root_version(),
-            };
-            let wait = match self.client.heartbeat(&request) {
-                Ok(reply) => {
-                    backoff.reset();
-                    cache.acknowledged(reply.need_baseline);
-                    send_profile = reply.need_profile;
-                    self.draining.store(reply.drain, Ordering::SeqCst);
-                    // 在置位 `online` 之前先核对/轮转信任根，避免槽位线程抢先领单。
-                    self.apply_trust_root_requirement(
-                        reply.min_trust_root_version,
-                        reply.trust_root_base_url.as_deref(),
-                    );
-                    if !self.online.swap(true, Ordering::SeqCst) {
-                        log!("online as {}", self.client.worker_id());
-                    }
-                    if !confirmed {
-                        confirmed = true;
-                        if let Some(call) = &self.on_online {
-                            call();
-                        }
-                    }
-                    self.write_status(&reply);
-                    custody = reply
-                        .custody_challenge
-                        .map(|challenge| answer_custody(&challenge, self.engine.store()));
-                    // 质询有时限，尽快答复；但不连续提前，否则一答一问会变成空转。
-                    if custody.is_some() && !answered_early {
-                        answered_early = true;
-                        TICK
-                    } else {
-                        answered_early = false;
-                        Duration::from_secs(reply.next_heartbeat_secs.into())
-                    }
-                }
-                Err(error) => {
-                    let wait = self.wait_after(&error, &mut backoff);
-                    if self.online.swap(false, Ordering::SeqCst) || !error.is_transient() {
-                        log!("heartbeat failed: {error}; retrying in {}s", wait.as_secs());
-                    }
-                    wait
-                }
-            };
-            self.pause(wait);
-        }
-    }
-
-    /// 按中心心跳告知的最低信任根版本同步本地账本；未达到时故障关闭并暂停领单。
-    fn apply_trust_root_requirement(
-        &self,
-        min_version: Option<u64>,
-        announced_base_url: Option<&str>,
-    ) {
-        let Some(min_ver) = min_version else {
-            if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
-                log!("trust root minimum requirement cleared; resuming claims");
-            }
-            return;
-        };
-        if let Some(current) = self.engine.trust_root_version() {
-            if current >= min_ver {
-                if self.trust_root_outdated.swap(false, Ordering::SeqCst) {
-                    log!("trust root at v{current} satisfies v{min_ver}; resuming claims");
-                }
-                return;
-            }
-        }
-        // 在拉取与验签期间先停领新单，防止并发槽位使用旧信任根抢先领单。
-        let was_outdated = self.trust_root_outdated.swap(true, Ordering::SeqCst);
-        let cancel = Arc::new(AtomicBool::new(self.stopping()));
-        let finished = AtomicBool::new(false);
-        let outcome = thread::scope(|scope| {
-            let cancel_watch = Arc::clone(&cancel);
-            let done_flag = &finished;
-            scope.spawn(move || {
-                while !done_flag.load(Ordering::Acquire) {
-                    if self.stopping() {
-                        cancel_watch.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    thread::sleep(TICK);
-                }
-            });
-            let result = self
-                .engine
-                .sync_trust_root(min_ver, announced_base_url, &cancel);
-            finished.store(true, Ordering::Release);
-            result
-        });
-        match outcome {
-            Ok(version) if version >= min_ver => {
-                self.trust_root_outdated.store(false, Ordering::SeqCst);
-                log!("rotated trust root to v{version} (center requires >= v{min_ver})");
-            }
-            Ok(version) => {
-                if !was_outdated {
-                    log!("trust root at v{version} is below required v{min_ver}; pausing claims");
-                }
-            }
-            Err(error) => {
-                if !was_outdated {
-                    log!(
-                        "trust root sync to v{min_ver} failed ({error}); pausing claims until updated"
-                    );
-                }
-            }
-        }
-    }
-
-    fn free_memory_mb(&self) -> u32 {
-        self.host
-            .memory()
-            .map_or(0, |memory| to_mb(memory.available_bytes))
-    }
-
-    /// 领单时上报的空闲内存。中心按它定任务的内存上限，而 [`Self::reserve`] 会在领到后按当时的
-    /// 空闲内存复核；长轮询期间空闲内存常会少一些，所以先留出余量，否则领到的任务都得拒掉。
-    fn claimable_memory_mb(&self) -> u32 {
-        let Some(host) = self.host.memory() else {
-            return 0;
-        };
-        let reserved = lock(&self.running).memory_mb;
-        let total = to_mb(host.total_bytes);
-        // 商不超过原值，转换不会失败。
-        let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
-        let limit = (total / 2).min(self.settings.max_memory_mb.unwrap_or(u32::MAX));
-        // 对累计预留总和应用 min(空闲的 60%, 总内存 50%, max_memory_mb)（O3）。
-        let room = home_sandbox_cap_mb(total, steady)
-            .min(limit)
-            .saturating_sub(reserved);
-        if self.profile.memory_tier == MemoryTier::T4_128G {
-            // 中心对这一档直接用上报值作上限，不再乘 60%。
-            return room;
-        }
-        u32::try_from(u64::from(room) * 100 / 60).unwrap_or(u32::MAX)
-    }
-
-    fn free_slots(&self) -> u16 {
-        if self.engine.capabilities().is_empty()
-            || self.paused.load(Ordering::SeqCst)
-            || self.trust_root_outdated.load(Ordering::SeqCst)
-        {
-            return 0;
-        }
-        self.settings.slots.saturating_sub(lock(&self.running).jobs)
-    }
-
-    /// 供 `status` 子命令读取。写失败不影响运行。
-    fn write_status(&self, reply: &HeartbeatResponse) {
-        let Some(path) = &self.settings.status_file else {
-            return;
-        };
-        let usage = self.engine.store().map(LocalStore::usage);
-        let p2p = self.engine.p2p_status();
-        let status = serde_json::json!({
-            "worker_id": self.client.worker_id(),
-            "updated_at_ms": system_now_ms(),
-            "draining": reply.drain,
-            "running_jobs": lock(&self.running).jobs,
-            "slots": self.settings.slots,
-            "capabilities": self.engine.capabilities(),
-            "p2p_enabled": p2p.iroh_node_id.is_some(),
-            "p2p_upload_limit_kbps": p2p.upload_limit_kbps,
-            "trust_root_version": self.engine.trust_root_version(),
-            "min_trust_root_version": reply.min_trust_root_version,
-            "trust_root_outdated": self.trust_root_outdated.load(Ordering::SeqCst),
-            "cache_used_bytes": usage.map(|usage| usage.used),
-            "cache_capacity_bytes": usage.map(|usage| usage.capacity),
-        });
-        let staged = path.with_extension("tmp");
-        let _ = fs::write(&staged, status.to_string()).and_then(|()| fs::rename(&staged, path));
-    }
-
-    // ------------------------------------------------------------ 领单
-
-    /// 此刻是否适合领新任务。
-    fn may_claim(&self) -> bool {
-        self.online.load(Ordering::SeqCst)
-            && !self.paused.load(Ordering::SeqCst)
-            && !self.draining.load(Ordering::SeqCst)
-            && !self.trust_root_outdated.load(Ordering::SeqCst)
-            && self.host_hold().is_none()
-    }
-
-    fn host_hold(&self) -> Option<Hold> {
-        let own_jobs = lock(&self.running).jobs > 0;
-        self.host.hold(own_jobs)
-    }
-
-    fn slot_loop(&self) {
-        let mut backoff = self.backoff();
-        while let Some((assigned, guard)) = self.next_assignment(&mut backoff) {
-            let kept = self.run_job(assigned);
-            drop(guard);
-            if kept {
-                backoff.reset();
-            } else {
-                // 拒单后立刻再领，多半还是同一个做不了的任务。
-                self.pause(backoff.next());
-            }
-        }
-    }
-
-    /// 只允许一个槽位长轮询。取到许可后再检查停机、宿主机和可用资源。
-    /// 领到任务即交给下一槽位，换版守卫则由当前槽位持有到任务结束。
-    fn next_assignment(&self, backoff: &mut Backoff) -> Option<(Assigned, Option<TaskGuard>)> {
-        let _permit = lock(&self.claiming);
-        while !self.stopping() {
-            let capabilities = self.engine.capabilities();
-            if capabilities.is_empty() || !self.may_claim() {
-                self.pause(self.settings.hold_poll);
-                continue;
-            }
-            // 换版与任务互斥：先占住守卫再领单。
-            let guard = match self.gate.as_ref().map(ActivityGate::begin_task) {
-                None => None,
-                Some(Ok(Some(guard))) => Some(guard),
-                Some(Ok(None)) => {
-                    self.pause(self.settings.hold_poll);
-                    continue;
-                }
-                Some(Err(error)) => {
-                    log!("cannot take the activity lock: {error}");
-                    self.pause(backoff.next());
-                    continue;
-                }
-            };
-            let wait_secs = if self.settings.claim_wait_secs >= 10 {
-                // Phase-desync jitter `[w-4, w]` breaks 200-worker 25.0s lockstep waves
-                // hitting `BlockingGate(8)` with 0ms blind gap between long polls.
-                let span = 5u64;
-                let offset = (std::hash::BuildHasher::hash_one(
-                    &std::collections::hash_map::RandomState::new(),
-                    self.client.worker_id(),
-                ) % span) as u8;
-                self.settings.claim_wait_secs.saturating_sub(offset)
-            } else {
-                self.settings.claim_wait_secs
-            };
-            let request = ClaimRequest {
-                protocol_version: EDGE_PROTOCOL_VERSION,
-                worker_id: self.client.worker_id().to_owned(),
-                wait_secs,
-                memory_tier: self.profile.memory_tier,
-                free_ram_mb: self.claimable_memory_mb(),
-                capabilities,
-                toolchains: self.engine.toolchains(),
-            };
-            let began = Instant::now();
-            let (claimed, guard) = self.claim(request, guard)?;
-            match claimed {
-                Ok(Some(assigned)) => return Some((assigned, guard)),
-                Ok(None) => {
-                    drop(guard);
-                    backoff.reset();
-                    self.pause(self.empty_claim_delay(began.elapsed()));
-                }
-                Err(error) => {
-                    drop(guard);
-                    let wait = self.wait_after(&error, backoff);
-                    log!("claim failed: {error}; retrying in {}s", wait.as_secs());
-                    self.pause(wait);
-                }
-            }
-        }
-        None
-    }
-
-    /// 正常到期立即续领。连一半都没等到的空答只做一次基础退避，避免拖长后续重试。
-    fn empty_claim_delay(&self, elapsed: Duration) -> Duration {
-        let wait = Duration::from_secs(self.settings.claim_wait_secs.into());
-        if elapsed < wait / 2 {
-            self.backoff().next()
-        } else {
-            Duration::ZERO
-        }
-    }
-
-    /// 长轮询放在独立线程里，收到退出信号时不必等它结束。
-    /// 返回 `None` 表示正在退出；此后若仍领到任务，由该线程负责退回。
-    #[allow(clippy::type_complexity)]
-    fn claim(
-        &self,
-        request: ClaimRequest,
-        guard: Option<TaskGuard>,
-    ) -> Option<(Result<Option<Assigned>, CallError>, Option<TaskGuard>)> {
-        let (sender, receiver) = mpsc::sync_channel(0);
-        let client = Arc::clone(&self.client);
-        thread::spawn(move || {
-            let claimed = client.claim(&request);
-            if let Err(mpsc::SendError((Ok(Some(assigned)), _guard))) =
-                sender.send((claimed, guard))
-            {
-                let lease = assigned.assignment.lease.lease_ref();
-                let _ = client.decline(&lease, DeclineReason::ShuttingDown);
-            }
-        });
-        loop {
-            match receiver.recv_timeout(TICK) {
-                Ok(answer) => return Some(answer),
-                Err(mpsc::RecvTimeoutError::Timeout) if !self.stopping() => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => return None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let error = CallError::Protocol("claim thread failed".into());
-                    return Some((Err(error), None));
-                }
-            }
-        }
-    }
-
-    /// 按任务要求的上限预留内存。给不出时拒绝，不会悄悄降低上限再跑：
-    /// 那样触顶会被误当成任务需要更大的机器。
-    ///
-    /// 对累计预留总和同时应用空闲内存 60% 与总内存 50% 上限（审查发现 O3）。
-    fn reserve(&self, memory_mb: u32) -> Option<Slot<'_>> {
-        let host = self.host.memory()?;
-        let mut running = lock(&self.running);
-        let after = running.memory_mb.checked_add(memory_mb)?;
-        if self.settings.max_memory_mb.is_some_and(|max| after > max) {
-            return None;
-        }
-        let requested = u64::from(memory_mb).checked_mul(MIB)?;
-        let reserved = u64::from(running.memory_mb).checked_mul(MIB)?;
-        let granted = reserve_memory_cap(host, reserved, requested)?;
-        if granted < requested {
-            return None;
-        }
-        running.memory_mb = after;
-        running.jobs += 1;
-        Some(Slot {
-            running: &self.running,
-            memory_mb,
-        })
-    }
-
-    // ------------------------------------------------------------ 任务
-
-    /// 返回 `false` 表示拒了单或没能开工。
-    fn run_job(&self, assigned: Assigned) -> bool {
-        let Assigned {
-            assignment,
-            deadline,
-        } = assigned;
-        let lease = assignment.lease.lease_ref();
-        log!(
-            "claimed {} ({})",
-            lease.lease_id,
-            assignment.execution_spec.capability
-        );
-        let control = JobControl::new(deadline);
-        // 退出信号可能和领单答复同时到达，不能依赖监视线程先于开工运行。
-        if self.stopping() {
-            self.give_back(&lease, &control, DeclineReason::ShuttingDown);
-            return false;
-        }
-        thread::scope(|scope| {
-            let _done = Done(&control.done);
-            scope.spawn(|| self.watch(&control));
-            scope.spawn(|| self.renew_loop(&lease, &control));
-            self.drive(&assignment, &lease, &control)
-        })
-    }
-
-    fn drive(&self, job: &ClaimAssignment, lease: &LeaseRef, control: &JobControl) -> bool {
-        let began = Instant::now();
-        let prepared = self.prepare(job, control);
-        let (prepared, _slot) = match prepared {
-            Ok(ready) => ready,
-            Err(reason) => {
-                self.give_back(lease, control, reason);
-                return false;
-            }
-        };
-        if !self.start(lease, control) {
-            // 先清理工作区再答复服务端。
-            drop(prepared);
-            self.give_back(lease, control, DeclineReason::DependencyUnavailable);
-            return false;
-        }
-        let submission = catch_unwind(AssertUnwindSafe(|| {
-            self.engine.execute(prepared, job, control)
-        }))
-        .unwrap_or_else(|_| infra_fault(FailureClass::Environment, "internal worker error"));
-        if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.stop_reason() {
-            log!("{}: {}; result discarded", lease.lease_id, stop.as_str());
-            return true;
-        }
-        // 引擎不能替草稿声称正式通过，反之亦然。
-        let submission = if submission
-            .result
-            .fits_capability(&job.execution_spec.capability)
-        {
-            submission
-        } else {
-            infra_fault(
-                FailureClass::Environment,
-                "result does not fit the capability",
-            )
-        };
-        self.submit(lease, control, began, submission);
-        true
-    }
-
-    fn prepare(
-        &self,
-        job: &ClaimAssignment,
-        control: &JobControl,
-    ) -> Result<(E::Prepared, Slot<'_>), DeclineReason> {
-        if self.trust_root_outdated.load(Ordering::SeqCst) {
-            return Err(DeclineReason::DependencyUnavailable);
-        }
-        if !self
-            .engine
-            .capabilities()
-            .contains(&job.execution_spec.capability)
-        {
-            return Err(DeclineReason::UnsupportedEnvironment);
-        }
-        let slot = self
-            .reserve(job.execution_spec.memory_cap_mb)
-            .ok_or(DeclineReason::InsufficientMemory)?;
-        let prepared = catch_unwind(AssertUnwindSafe(|| self.engine.prepare(job, control)))
-            .unwrap_or(Err(DeclineReason::DependencyUnavailable))?;
-        // 下载可能花了很久，开工前再看一眼主人是否回来了。
-        if self.host_hold_before_start() {
-            control.stop(Stop::HostBusy);
-        }
-        if control.cancelled() {
-            return Err(DeclineReason::HostBusy);
-        }
-        Ok((prepared, slot))
-    }
-
-    fn host_hold_before_start(&self) -> bool {
-        // 自己已占着一个槽位，但还没有运行编译；只有别的任务才算自己的负载。
-        let other_jobs = lock(&self.running).jobs > 1;
-        self.host.hold(other_jobs).is_some()
-    }
-
-    /// 得到服务端许可才返回 `true`。响应丢失时重发，服务端只计一次。
-    fn start(&self, lease: &LeaseRef, control: &JobControl) -> bool {
-        if self.stopping() {
-            control.stop_before_start(Stop::Shutdown);
-        }
-        if !control.begin_start() {
-            return false;
-        }
-        let mut backoff = self.backoff();
-        while !control.cancelled() {
-            match self.client.start(lease) {
-                Ok(deadline) => {
-                    control.set_deadline(deadline);
-                    // 即使停止信号同时到达，也已经计次，按已开工处理。
-                    return true;
-                }
-                Err(error) if error.is_transient() => {
-                    let until = Instant::now() + backoff.after(&error);
-                    while Instant::now() < until && !control.cancelled() {
-                        thread::sleep(TICK);
-                    }
-                }
-                Err(CallError::Edge(EdgeErrorCode::StaleLease)) => control.stop(Stop::LeaseLost),
-                Err(error) => {
-                    log!("{}: start refused: {error}", lease.lease_id);
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    /// 开工前放弃任务。
-    fn give_back(&self, lease: &LeaseRef, control: &JobControl, reason: DeclineReason) {
-        let reason = match control.stop_reason() {
-            Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) => {
-                log!("{}: {}", lease.lease_id, stop.as_str());
-                return;
-            }
-            Some(Stop::Shutdown) => DeclineReason::ShuttingDown,
-            Some(Stop::HostBusy | Stop::LowBattery) => DeclineReason::HostBusy,
-            None => reason,
-        };
-        log!("{}: declining: {reason:?}", lease.lease_id);
-        let mut backoff = self.backoff();
-        for _ in 0..3 {
-            match self.client.decline(lease, reason) {
-                Err(error) if error.is_transient() && Instant::now() < control.deadline() => {
-                    thread::sleep(backoff.next().min(Duration::from_secs(2)));
-                }
-                // `start` 其实成功了，只是响应丢失；此时只能如实报故障。
-                Err(CallError::Edge(EdgeErrorCode::AlreadyStarted)) => {
-                    let fault = infra_fault(
-                        FailureClass::Environment,
-                        "the node gave up before running the job",
-                    );
-                    self.submit(lease, control, Instant::now(), fault);
-                    return;
-                }
-                _ => return,
-            }
-        }
-    }
-
-    /// 提交结果。响应丢失时原样重发，直到成功、被拒绝或租约到期。
-    /// 装不进一个请求的凭证先分块送完。
-    fn submit(
-        &self,
-        lease: &LeaseRef,
-        control: &JobControl,
-        began: Instant,
-        mut submission: Submission,
-    ) {
-        let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut chunks = ChunkedUpload::take(&mut submission);
-        loop {
-            if let Some(upload) = &mut chunks {
-                match self.send_chunks(lease, control, upload) {
-                    Ok(()) => {}
-                    Err(NotSent::LeaseOver) => {
-                        log!("{}: lease is over; certificate discarded", lease.lease_id);
-                        return;
-                    }
-                    Err(NotSent::Fault(class, detail)) => {
-                        log!("{}: certificate not uploaded: {detail}", lease.lease_id);
-                        submission = infra_fault(class, &detail);
-                        chunks = None;
-                    }
-                }
-            }
-            let meta = SubmitResultRequest {
-                protocol_version: EDGE_PROTOCOL_VERSION,
-                worker_id: self.client.worker_id().to_owned(),
-                lease: lease.clone(),
-                elapsed_ms,
-                result: (*submission.result).clone(),
-            };
-            let encoded = match EncodedSubmission::new(&meta, &submission.attachments) {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    log!("{}: cannot encode the result: {error}", lease.lease_id);
-                    return;
-                }
-            };
-            let refused = self.submit_encoded(lease, control, &encoded);
-            // 被拒说明这次提交没有记录，可以换成别的内容。
-            let Some(code) = refused else { return };
-            let certificate = matches!(*submission.result, EdgeResult::KproofUploaded(_));
-            let (class, detail) = match (code, &mut chunks) {
-                // 直传的凭证也可能解压后超过上限。
-                (EdgeErrorCode::PayloadTooLarge, _) if certificate => {
-                    (FailureClass::ResourceLimit, CERTIFICATE_TOO_LARGE)
-                }
-                (EdgeErrorCode::IncompleteUpload, Some(upload))
-                    if upload.rounds < ChunkedUpload::MAX_STRIKES =>
-                {
-                    upload.rounds += 1;
-                    continue;
-                }
-                (EdgeErrorCode::IncompleteUpload, Some(_)) => (
-                    FailureClass::Environment,
-                    "the center keeps losing chunks of the certificate",
-                ),
-                // 每一块都对而整体对不上，重发同样的内容没有用。
-                (EdgeErrorCode::InvalidRequest, Some(_)) => (
-                    FailureClass::Environment,
-                    "the center could not reassemble the certificate",
-                ),
-                _ => return,
-            };
-            submission = infra_fault(class, detail);
-            chunks = None;
-        }
-    }
-
-    /// 返回服务端明确拒绝时的错误码；送达或放弃时返回 `None`。
-    fn submit_encoded(
-        &self,
-        lease: &LeaseRef,
-        control: &JobControl,
-        encoded: &EncodedSubmission,
-    ) -> Option<EdgeErrorCode> {
-        let mut backoff = self.backoff();
-        let give_up = || {
-            let now = Instant::now();
-            now >= control.deadline() || self.leave_by().is_some_and(|end| now >= end)
-        };
-        loop {
-            match self.client.submit(encoded, &give_up) {
-                Ok(reply) => {
-                    log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
-                    return None;
-                }
-                Err(error) if error.is_transient() => {
-                    log!("{}: submit failed: {error}", lease.lease_id);
-                    let until = Instant::now() + backoff.after(&error);
-                    while Instant::now() < until {
-                        if give_up() {
-                            log!("{}: gave up submitting", lease.lease_id);
-                            return None;
-                        }
-                        thread::sleep(TICK);
-                    }
-                }
-                Err(error) => {
-                    log!("{}: result refused: {error}", lease.lease_id);
-                    return match error {
-                        CallError::Edge(code) => Some(code),
-                        _ => None,
-                    };
-                }
-            }
-        }
-    }
-
-    /// 收到退出信号后，最晚何时放弃提交。
-    fn leave_by(&self) -> Option<Instant> {
-        self.stopping().then(|| {
-            *self
-                .leave_by
-                .get_or_init(|| Instant::now() + self.settings.shutdown_submit)
-        })
-    }
-
-    /// 逐块发送，直到服务端一块不缺。每次出错后先问进度，已收到的块不再发。
-    fn send_chunks(
-        &self,
-        lease: &LeaseRef,
-        control: &JobControl,
-        upload: &mut ChunkedUpload,
-    ) -> Result<(), NotSent> {
-        control.set_phase(ExecutionPhase::ExportingKproof);
-        let environment = |detail: String| NotSent::Fault(FailureClass::Environment, detail);
-        let lease_over = || {
-            Instant::now() >= control.deadline()
-                || matches!(
-                    control.stop_reason(),
-                    Some(Stop::LeaseLost | Stop::Cancelled)
-                )
-        };
-        // 退出时只用一半时间续传，另一半留给上报放弃。
-        let leaving = || {
-            self.leave_by()
-                .is_some_and(|end| Instant::now() + self.settings.shutdown_submit / 2 >= end)
-        };
-        let halt = || lease_over() || leaving();
-        let mut backoff = self.backoff();
-        // Fresh upload (rounds == 0): start optimistically with chunk 0 to eliminate
-        // one full cross-network probe RTT + SQLite write lock; probe only on resume.
-        let mut next = (upload.rounds == 0).then_some(0);
-        loop {
-            if lease_over() {
-                return Err(NotSent::LeaseOver);
-            }
-            if leaving() {
-                return Err(environment(
-                    "the worker shut down before the certificate was uploaded".into(),
-                ));
-            }
-            let chunk = next.and_then(|index| Some((index, upload.chunk(index)?)));
-            let wait = match self
-                .client
-                .kproof_chunk(lease, &upload.report, chunk, &halt)
-            {
-                Ok(missing) => {
-                    let sent = std::mem::replace(&mut next, missing.first().copied());
-                    match sent {
-                        _ if missing.is_empty() => return Ok(()),
-                        // 答复成功却仍说缺这一块。
-                        Some(sent) if missing.contains(&sent) => {
-                            upload.strike(sent)?;
-                            backoff.next()
-                        }
-                        _ => {
-                            backoff.reset();
-                            continue;
-                        }
-                    }
-                }
-                Err(error) if error.is_transient() => {
-                    if !halt() {
-                        log!("{}: certificate upload: {error}", lease.lease_id);
-                    }
-                    next = None;
-                    backoff.after(&error)
-                }
-                Err(CallError::Edge(EdgeErrorCode::StaleLease)) => return Err(NotSent::LeaseOver),
-                Err(CallError::Edge(EdgeErrorCode::PayloadTooLarge)) => {
-                    return Err(NotSent::Fault(
-                        FailureClass::ResourceLimit,
-                        CERTIFICATE_TOO_LARGE.into(),
-                    ));
-                }
-                // 块在途中损坏时，服务端核对摘要会得到这个答复。
-                Err(CallError::Edge(EdgeErrorCode::InvalidRequest)) if chunk.is_some() => {
-                    if let Some(sent) = next.take() {
-                        upload.strike(sent)?;
-                    }
-                    backoff.next()
-                }
-                Err(error) => {
-                    return Err(environment(format!(
-                        "cannot upload the certificate: {error}"
-                    )))
-                }
-            };
-            let until = Instant::now() + wait;
-            while Instant::now() < until && !halt() {
-                thread::sleep(TICK);
-            }
-        }
-    }
-
-    /// 不做网络请求，所以断网时也能准时停下。
-    fn watch(&self, control: &JobControl) {
-        let mut next_host_check = Instant::now() + self.settings.hold_poll;
-        while !control.done.load(Ordering::SeqCst) {
-            if Instant::now() >= control.deadline() {
-                control.stop(Stop::LeaseLost);
-            }
-            if self.stopping() {
-                control.stop(Stop::Shutdown);
-            }
-            if Instant::now() >= next_host_check {
-                next_host_check = Instant::now() + self.settings.hold_poll;
-                match self.host.hold(true) {
-                    Some(Hold::LowBattery) => control.stop(Stop::LowBattery),
-                    // 已开工的任务受内存上限约束，让它跑完，免得白费一次尝试。
-                    Some(_) => control.stop_before_start(Stop::HostBusy),
-                    None => {}
-                }
-            }
-            thread::sleep(TICK);
-        }
-    }
-
-    fn renew_loop(&self, lease: &LeaseRef, control: &JobControl) {
-        let mut backoff = self.backoff();
-        let mut last = Instant::now();
-        let mut retry_at: Option<Instant> = None;
-        while !control.done.load(Ordering::SeqCst) {
-            let now = Instant::now();
-            // 租约比默认间隔短时，剩余时间过三分之一就续。
-            let left = control.deadline().saturating_duration_since(last);
-            let due = retry_at.unwrap_or(last + self.settings.renew_interval.min(left / 3));
-            if now < due || now >= control.deadline() {
-                thread::sleep(TICK);
-                continue;
-            }
-            match self
-                .client
-                .renew(lease, control.phase(), self.host.memory_pressure())
-            {
-                Ok(renewed) => {
-                    backoff.reset();
-                    retry_at = None;
-                    last = Instant::now();
-                    control.set_deadline(renewed.deadline);
-                    if renewed.cancel {
-                        control.stop(Stop::Cancelled);
-                        return;
-                    }
-                }
-                Err(error) if error.is_transient() => {
-                    let wait = backoff.after(&error).min(Duration::from_secs(10));
-                    retry_at = Some(Instant::now() + wait);
-                }
-                Err(error) => {
-                    // 提交成功后租约随即失效，此时的拒绝不必记录。
-                    if !control.done.load(Ordering::SeqCst) {
-                        control.stop(Stop::LeaseLost);
-                        log!("{}: renew refused: {error}", lease.lease_id);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-}
-
-fn to_mb(bytes: u64) -> u32 {
-    u32::try_from(bytes / MIB).unwrap_or(u32::MAX)
-}
-
-// ---------------------------------------------------------------- 缓存上报
-
-/// 产生连续编号的缓存增量，中心要求时改发全量快照。未获确认的一条会原样重发，
-/// 服务端按编号去重。
-pub(crate) struct CacheReporter {
-    incarnation: u64,
-    seq: u64,
-    generation: u64,
-    reported: HashSet<u64>,
-    /// 已见过的包及其全部文件。
-    packs: HashMap<Hash, Vec<Hash>>,
-    pending: Option<CacheReport>,
-    want_baseline: bool,
-}
-
-impl CacheReporter {
-    pub(crate) fn new(incarnation: u64) -> Self {
-        Self {
-            incarnation,
-            seq: 0,
-            generation: 0,
-            reported: HashSet::new(),
-            packs: HashMap::new(),
-            pending: None,
-            want_baseline: false,
-        }
-    }
-
-    fn next(&mut self, store: Option<&LocalStore>) -> CacheReport {
-        if let Some(pending) = &self.pending {
-            return pending.clone();
-        }
-        let held = store.map(|store| self.held(store)).unwrap_or_default();
-        if self.want_baseline {
-            match self.snapshot(&held) {
-                Ok(report) => return report,
-                Err(error) => log!("cannot build the cache baseline: {error}"),
-            }
-        }
-        self.diff(&held)
-    }
-
-    /// 文件齐全的包只报 bao_root，其余逐个报文件；超出上限时保留最近使用的。
-    pub(crate) fn held(&mut self, store: &LocalStore) -> HashSet<u64> {
-        let hashes = store.hashes();
-        let present: HashSet<&Hash> = hashes.iter().collect();
-        let roots = store.cached_pack_roots();
-        let mut known = std::mem::take(&mut self.packs);
-        for root in roots {
-            // 清单由哈希命名，内容不变，每个包只解析一次。
-            let files = known
-                .remove(&root)
-                .unwrap_or_else(|| store.pack_files(&root).unwrap_or_default());
-            self.packs.insert(root, files);
-        }
-        let mut keys = Vec::new();
-        let mut covered: HashSet<&Hash> = HashSet::new();
-        for (root, files) in &self.packs {
-            if !files.is_empty() && files.iter().all(|file| present.contains(file)) {
-                keys.push(digest_key(root.as_bytes()));
-                covered.extend(files);
-            }
-        }
-        let loose = hashes.iter().filter(|hash| !covered.contains(hash));
-        keys.into_iter()
-            .chain(loose.map(|hash| digest_key(hash.as_bytes())))
-            .take(MAX_REPORTED_KEYS)
-            .collect()
-    }
-
-    /// 全量快照。它取代此前的全部增量，因此 `covers_seq` 是最后一条增量的编号，
-    /// 本条消息不再另带增量。
-    fn snapshot(&mut self, held: &HashSet<u64>) -> Result<CacheReport, DigestError> {
-        let keys: Vec<u64> = held.iter().copied().collect();
-        let filter = BaselineFilter::build(&keys)?.encode();
-        self.generation += 1;
-        self.reported = held.clone();
-        let report = CacheReport {
-            incarnation: self.incarnation,
-            baseline: Some(BaselineDigest {
-                generation: self.generation,
-                covers_seq: self.seq,
-                filter_b64: base64::engine::general_purpose::STANDARD.encode(filter),
-            }),
-            ..CacheReport::default()
-        };
-        self.pending = Some(report.clone());
-        Ok(report)
-    }
-
-    fn diff(&mut self, held: &HashSet<u64>) -> CacheReport {
-        // 先报淘汰：误称持有比漏报更糟。
-        let evicted: Vec<u64> = self
-            .reported
-            .difference(held)
-            .copied()
-            .take(MAX_DELTA_KEYS)
-            .collect();
-        let added: Vec<u64> = held
-            .difference(&self.reported)
-            .copied()
-            .take(MAX_DELTA_KEYS - evicted.len())
-            .collect();
-        if evicted.is_empty() && added.is_empty() {
-            return CacheReport {
-                incarnation: self.incarnation,
-                ..CacheReport::default()
-            };
-        }
-        self.seq += 1;
-        for key in &evicted {
-            self.reported.remove(key);
-        }
-        self.reported.extend(&added);
-        let report = CacheReport {
-            incarnation: self.incarnation,
-            delta_seq: self.seq,
-            delta_added: added,
-            delta_evicted: evicted,
-            baseline: None,
-        };
-        self.pending = Some(report.clone());
-        report
-    }
-
-    fn acknowledged(&mut self, need_baseline: bool) {
-        self.pending = None;
-        self.want_baseline = need_baseline;
-    }
-}
-
-/// `BLAKE3(nonce || 文件片段)`。文件不在、读不到或偏移越界都答“没有”，不编造。
-fn answer_custody(challenge: &CustodyChallenge, store: Option<&LocalStore>) -> CustodyResponse {
-    let digest = || -> Option<String> {
-        let hash = Hash::from_hex(&challenge.file_blake3).ok()?;
-        let nonce: [u8; 32] = hex::decode(&challenge.nonce).ok()?.try_into().ok()?;
-        let object = store?.get(&hash)?;
-        if challenge.byte_offset >= object.len() {
-            return None;
-        }
-        let mut file = object.open().ok()?;
-        file.seek(SeekFrom::Start(challenge.byte_offset)).ok()?;
-        let mut slice = Vec::new();
-        file.take(CUSTODY_SLICE_BYTES)
-            .read_to_end(&mut slice)
-            .ok()?;
-        Some(custody_digest(&nonce, &slice).to_hex().to_string())
-    };
-    CustodyResponse {
-        nonce: challenge.nonce.clone(),
-        digest: digest(),
-    }
 }
 
 #[cfg(test)]
+use {
+    self::cache::answer_custody,
+    self::submit::{ChunkedUpload, NotSent},
+    crate::client::system_now_ms,
+    base64::Engine as _,
+    pmev_contract::cache_digest::{digest_key, BaselineFilter},
+    pmev_contract::tier::{home_sandbox_cap_mb, MemoryTier},
+    pmev_sandbox::limits::MIB,
+    std::collections::{HashMap, HashSet},
+    std::io::Read,
+};
+
+#[cfg(test)]
+mod drain_pause_tests;
+#[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod memory_budget_tests;

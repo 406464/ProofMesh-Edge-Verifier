@@ -3,6 +3,7 @@
 
 mod client;
 mod config;
+mod diagnostics;
 mod host;
 mod kproof_exporter;
 mod lean_engine;
@@ -21,12 +22,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pmev_cas::inflight_gate::InflightRawGate;
 use pmev_cas::local_store::{LocalStore, StoreError};
-use pmev_cas::packfile::TrustRootLedger;
+use pmev_cas::packfile::{TrustRootLedger, UnpackerLimits, MAX_PACK_RAW_LEN};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::NodeProfile;
 use pmev_contract::tier::MemoryTier;
-use pmev_sandbox::limits::{GIB, MIB};
+use pmev_sandbox::limits::{HostMemory, GIB, MIB};
 
 use client::EdgeClient;
 use config::{Config, Dirs, KproofExport, Token, TOKEN_ENV};
@@ -44,19 +46,30 @@ const USAGE: &str = "\
   enroll        从标准输入读取访问令牌并保存为仅本人可读的文件
   start         连接中心并执行任务
   status        显示最近一次心跳时的状态
+  diagnose      离线体检，解释本机配置和历史接单能力
+                指定配置时请用本地 .json 文件的绝对路径，此时跳过历史记录
   benchmark     在沙箱里试运行每个工具链，报告耗时与峰值内存
   cache-clean   清空本地依赖缓存（需先停止 worker）
   upgrade       检查并安装已签名的新版本
   self-check    打印版本，供升级器核对
 
-令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。";
+令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。
+可选的 PMEV_R2_UPLOAD_ENDPOINT 指定允许直传凭证的 R2 HTTPS 源，不含桶名或密钥。";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 type Outcome = Result<(), String>;
 
 fn main() -> ExitCode {
-    match dispatch(std::env::args().skip(1).collect()) {
+    // args() 遇到无法解码的路径会 panic 并可能把原文写到终端。
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "无法识别命令行参数的文字编码".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(dispatch) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("pmev-worker: {message}");
@@ -75,6 +88,14 @@ fn dispatch(args: Vec<String>) -> Outcome {
     if command == "help" {
         println!("{USAGE}");
         return Ok(());
+    }
+    if command == "diagnose" {
+        return diagnostics::run(config.as_deref());
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(command.as_str(), "start" | "benchmark") {
+        pmev_sandbox::linux_ns::suppress_core_dumps()
+            .map_err(|error| format!("cannot limit worker core dumps: {error}"))?;
     }
     let dirs = Dirs::from_env(|name| std::env::var_os(name).map(PathBuf::from))
         .ok_or("cannot determine the home directory")?;
@@ -189,7 +210,12 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     }
 
     let token = Token::load(from_env, &token_file(dirs)).map_err(|error| error.to_string())?;
-    let client = Arc::new(EdgeClient::new(&config.server_url, &token)?);
+    let mut client = EdgeClient::new(&config.server_url, &token)?;
+    if let Some(endpoint) = std::env::var_os("PMEV_R2_UPLOAD_ENDPOINT") {
+        let endpoint = endpoint.to_str().ok_or("invalid PMEV_R2_UPLOAD_ENDPOINT")?;
+        client = client.with_r2_upload_endpoint(endpoint)?;
+    }
+    let client = Arc::new(client);
     drop(token);
     install_signal_handler()?;
     host::lower_priority();
@@ -197,12 +223,30 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     let store = open_store(dirs, config)?;
     let p2p = start_p2p(&config.p2p, store.clone());
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
+    let profile = profile(config)?;
+    let threads = lean_threads(config, profile.cpu_logical_cores);
+    let limits = if config.constrained_unpack {
+        UnpackerLimits::constrained_edge()
+    } else {
+        UnpackerLimits::default()
+    };
+    let gate = InflightRawGate::with_workspace_limit(limits.max_inflight_raw_bytes, move || {
+        host::host_memory().map_or(0, |memory| {
+            unpack_workspace_limit(memory, profile.sandbox_cap_ram_mb)
+        })
+    });
     let mut engine = LeanEngine::new(
         EngineConfig {
             toolchains,
             store,
             jobs_root: jobs_root(dirs),
-            fetcher: HttpFetcher::new(fetch_config(&client, p2p.keep_packs())),
+            fetcher: HttpFetcher::with_unpack_gate(
+                fetch_config(&client, p2p.keep_packs()),
+                limits,
+                Arc::new(gate),
+            )
+            .with_delta_origin(config.delta_origin.as_deref())
+            .map_err(|e| e.to_string())?,
             trust: match &config.pack_trust_root {
                 Some(root) => {
                     let genesis = lean_engine::trust_root(root).map_err(|e| e.to_string())?;
@@ -217,7 +261,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
                 }
             },
             trust_root_base_url: config.trust_root_base_url.clone(),
-            threads: lean_threads(config),
+            threads,
             home: dirs.config.ancestors().nth(2).map(Path::to_owned),
         },
         sandbox,
@@ -268,25 +312,19 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     };
     let settings = Settings {
         slots: config.slots,
+        lean_threads: threads,
         max_memory_mb: config.max_memory_mb,
         status_file: Some(dirs.state.join("status.json")),
         ..Settings::default()
     };
     let gate = ActivityGate::new(&dirs.state).map_err(|error| error.to_string())?;
-    let runner = Runner::new(
-        client,
-        &engine,
-        &probe,
-        profile(config)?,
-        settings,
-        &SHUTDOWN,
-    )
-    .with_gate(gate)
-    .with_on_online(|| {
-        if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
-            log!("cannot confirm the new version: {error}");
-        }
-    });
+    let runner = Runner::new(client, &engine, &probe, profile, settings, &SHUTDOWN)
+        .with_gate(gate)
+        .with_on_online(|| {
+            if let Some(Err(error)) = updater.as_ref().map(Updater::confirm_startup) {
+                log!("cannot confirm the new version: {error}");
+            }
+        });
     std::thread::scope(|scope| {
         let installed = updater.as_ref().map(|updater| {
             let every = Duration::from_secs(u64::from(config.update_interval_hours) * 3600);
@@ -314,6 +352,14 @@ fn start_p2p(config: &config::P2pConfig, store: LocalStore) -> p2p::WorkerP2p {
             p2p::WorkerP2p::disabled()
         }
     }
+}
+
+// One gate sums workspace across jobs, prewarming and peers. Sample live
+// host/cgroup headroom for each admission and apply the profile cap once.
+fn unpack_workspace_limit(memory: HostMemory, sandbox_cap_ram_mb: u32) -> u64 {
+    memory
+        .sandbox_cap()
+        .min(u64::from(sandbox_cap_ram_mb) * MIB)
 }
 
 /// 中心本身是本机明文 HTTP 服务时，才允许从回环地址用 HTTP 取包（此时取包也不走代理）。
@@ -387,12 +433,24 @@ fn jobs_root(dirs: &Dirs) -> PathBuf {
     dirs.cache.join("jobs")
 }
 
+fn tier_capacities(limit: u64, cold_mib: u32) -> (u64, u64) {
+    // Never let the optional tier crowd out a maximum-size raw pack.
+    let cold = (u64::from(cold_mib) * MIB).min(limit.saturating_sub(MAX_PACK_RAW_LEN));
+    (limit - cold, cold)
+}
+
 /// 上限取配置值与“磁盘剩余空间减去预留”两者中较小的。
 fn open_store(dirs: &Dirs, config: &Config) -> Result<LocalStore, String> {
     config::create_private_dir(&dirs.cache).map_err(|error| format!("cache directory: {error}"))?;
     let limit = u64::from(config.cache_max_gb) * GIB;
     let open = |capacity| {
-        LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
+        let (hot, cold) = tier_capacities(capacity, config.cold_cache_mib);
+        if config.cold_cache_mib == 0 {
+            LocalStore::open(dirs.cache.join("cas"), hot)
+        } else {
+            LocalStore::open_two_tier(dirs.cache.join("cas"), hot, cold)
+        }
+        .map_err(|error| match error {
             StoreError::Locked => "another pmev-worker is using this cache".to_owned(),
             error => format!("cache: {error}"),
         })
@@ -402,6 +460,7 @@ fn open_store(dirs: &Dirs, config: &Config) -> Result<LocalStore, String> {
     let room = store
         .usage()
         .used
+        .saturating_add(store.cold_usage().map_or(0, |usage| usage.used))
         .saturating_add(free)
         .saturating_sub(u64::from(config.disk_reserve_gb) * GIB);
     if room >= limit {
@@ -473,7 +532,41 @@ impl SandboxRunner for NoSandbox {
 }
 
 fn logical_cores() -> u16 {
-    std::thread::available_parallelism().map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX))
+    let visible = std::thread::available_parallelism()
+        .map_or(1, |n| u16::try_from(n.get()).unwrap_or(u16::MAX));
+    #[cfg(target_os = "linux")]
+    if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup") {
+        return quota_threads(visible, Path::new("/sys/fs/cgroup"), &groups);
+    }
+    visible
+}
+
+/// Round fractional quotas down, with one runnable thread for a sub-CPU quota.
+#[cfg(any(target_os = "linux", test))]
+fn quota_threads(visible: u16, mount: &Path, groups: &str) -> u16 {
+    let Some(group) = groups.lines().find_map(|line| line.strip_prefix("0::/")) else {
+        return visible;
+    };
+    let mut limit = visible;
+    let mut dir = mount.to_owned();
+    for component in Path::new(group).components() {
+        let std::path::Component::Normal(name) = component else {
+            return 1;
+        };
+        dir.push(name);
+    }
+    for path in dir.ancestors().take_while(|path| path.starts_with(mount)) {
+        let Ok(raw) = std::fs::read_to_string(path.join("cpu.max")) else {
+            continue;
+        };
+        let mut fields = raw.split_whitespace();
+        let mut number = || fields.next()?.parse::<u64>().ok();
+        if let (Some(quota), Some(period)) = (number(), number()) {
+            let cores = quota.checked_div(period).unwrap_or(1).max(1);
+            limit = limit.min(u16::try_from(cores).unwrap_or(u16::MAX));
+        }
+    }
+    limit
 }
 
 const MAX_AUTO_LEAN_THREADS: u16 = 8;
@@ -485,8 +578,12 @@ fn lean_threads_for(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
     configured.unwrap_or(share).clamp(1, cores)
 }
 
-fn lean_threads(config: &Config) -> u16 {
-    let threads = lean_threads_for(config.lean_threads, logical_cores(), config.slots);
+fn lean_threads(config: &Config, cores: u16) -> u16 {
+    let threads = lean_threads_for(config.lean_threads, cores, config.slots);
+    let slots = config.slots.min(cores / threads);
+    if slots < config.slots || config.lean_threads.is_some_and(|n| n > threads) {
+        log!("thread_bound: {} slots requested, {:?} lean_threads, {cores} CPU threads available, using {slots} slots × {threads} threads", config.slots, config.lean_threads);
+    }
     if config.lean_threads.is_some() && threads > MAX_AUTO_LEAN_THREADS {
         log!(
             "warning: explicit lean_threads={threads} exceeds recommended cap ({MAX_AUTO_LEAN_THREADS}); high Lean thread counts can hit sandbox/container pids limits"
@@ -498,17 +595,41 @@ fn lean_threads(config: &Config) -> u16 {
 fn profile(config: &Config) -> Result<NodeProfile, String> {
     let memory = host::host_memory().map_err(|error| error.to_string())?;
     let total = u32::try_from(memory.total_bytes / MIB).unwrap_or(u32::MAX);
-    let memory_tier = MemoryTier::from_total_ram_mb(total)
-        .ok_or("this machine has too little memory to take part")?;
     let zram = u32::try_from(host::usable_swap() / MIB).unwrap_or(u32::MAX);
+    let profile = profile_for(config, total, zram, logical_cores())?;
+    if total < MemoryTier::T1_FULL_RAM_MB {
+        log!(
+            "low-memory T1: {total} MiB effective RAM, at most {} MiB shared by all jobs",
+            profile.sandbox_cap_ram_mb
+        );
+    }
+    Ok(profile)
+}
+
+fn profile_for(config: &Config, total: u32, zram: u32, cores: u16) -> Result<NodeProfile, String> {
+    let memory_tier = MemoryTier::from_total_ram_mb(total).ok_or_else(|| {
+        format!(
+            "detected {total} MiB effective RAM, need at least {} MiB after system reservations and cgroup limits (8 GiB class)",
+            MemoryTier::MIN_HOME_RAM_MB
+        )
+    })?;
+    // A full Mathlib import on a busy 8 GiB Linux desktop can spend the
+    // entire ordinary lease refaulting clean pages. Advertise enough for
+    // narrow leaves by default. An explicit limit can opt into larger jobs,
+    // still subject to the live host budget and cgroup hard limits.
+    let default_mb = if cfg!(target_os = "linux") && total <= 8 * 1024 {
+        2_816
+    } else {
+        total / 2
+    };
     Ok(NodeProfile {
         display_name: config.display_name.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         memory_tier,
         total_ram_mb: total,
-        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(u32::MAX)),
+        sandbox_cap_ram_mb: (total / 2).min(config.max_memory_mb.unwrap_or(default_mb)),
         zram_cap_mb: zram.min(memory_tier.zram_mb()),
-        cpu_logical_cores: logical_cores(),
+        cpu_logical_cores: cores,
         isp_region_tag: config.isp_region_tag.clone(),
     })
 }
@@ -610,12 +731,18 @@ fn upgrade(dirs: &Dirs, config: &Config) -> Outcome {
 fn cache_clean(dirs: &Dirs, config: &Config) -> Outcome {
     let capacity = u64::from(config.cache_max_gb) * GIB;
     let store =
-        LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
-            StoreError::Locked => "stop the running worker first".to_owned(),
-            error => format!("cache: {error}"),
+        LocalStore::open_two_tier(dirs.cache.join("cas"), capacity, u64::MAX).map_err(|error| {
+            match error {
+                StoreError::Locked => "stop the running worker first".to_owned(),
+                error => format!("cache: {error}"),
+            }
         })?;
-    let before = store.usage().used;
-    let after = store.shrink_to(0);
+    let before = store.usage().used + store.cold_usage().map_or(0, |u| u.used);
+    // The store lock excludes any live worker. Remove abandoned hard links first.
+    #[cfg(target_os = "linux")]
+    lean_engine::remove_stale_jobs(&jobs_root(dirs))
+        .map_err(|error| format!("job directory: {error}"))?;
+    let after = store.shrink_to(0) + store.shrink_cold_to(0);
     println!("已释放 {} MiB", before.saturating_sub(after) / MIB);
     Ok(())
 }
@@ -634,7 +761,7 @@ fn benchmark(dirs: &Dirs, config: &Config) -> Outcome {
         let report = toolchains[name].benchmark(
             &*sandbox,
             &dirs.cache.join("probe"),
-            lean_threads(config),
+            lean_threads(config, logical_cores()),
         )?;
         println!(
             "{name}：{:.1} 秒，峰值内存 {} MiB",
@@ -750,6 +877,113 @@ mod tests {
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    #[test]
+    fn cache_clean_reclaims_cold_frames_even_after_disabling_tiering() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|_| Some(root.path().to_owned())).unwrap();
+        let mut config = Config::parse(
+            br#"{
+            "server_url":"https://e.org","cache_max_gb":4,"disk_reserve_gb":0,
+            "cold_cache_mib":512,"constrained_unpack":true,"delta_origin":"https://delta.example.com"
+        }"#,
+        )
+        .unwrap();
+        assert!(config.constrained_unpack);
+        assert_eq!(
+            config.delta_origin.as_deref(),
+            Some("https://delta.example.com")
+        );
+        let store = open_store(&dirs, &config).unwrap();
+        assert_eq!(store.cold_usage().unwrap().capacity, 512 * MIB);
+        let hash = blake3::hash(b"raw");
+        let path = store.put_bytes(hash, b"raw").unwrap().path();
+        let cold = store
+            .root()
+            .join(".cold")
+            .join(format!("{}.pmoz", hash.to_hex()));
+        std::fs::copy(&path, &cold).unwrap();
+        assert!(cache_clean(&dirs, &config).is_err());
+        drop(store);
+        config.cold_cache_mib = 0;
+        cache_clean(&dirs, &config).unwrap();
+        assert!(!cold.exists() && !path.exists());
+        assert!(open_store(&dirs, &config).unwrap().cold_usage().is_none());
+    }
+
+    #[test]
+    fn cold_budget_is_inside_the_disk_ceiling_and_preserves_hot_space() {
+        assert_eq!(
+            tier_capacities(6 * GIB, 512),
+            (6 * GIB - 512 * MIB, 512 * MIB)
+        );
+        assert_eq!(tier_capacities(3 * GIB, u32::MAX), (2 * GIB, GIB));
+        assert_eq!(tier_capacities(GIB, 512), (GIB, 0));
+        assert_eq!(tier_capacities(6 * GIB, 0), (6 * GIB, 0));
+    }
+
+    #[test]
+    fn unpack_workspace_uses_the_full_profile_even_when_thread_bound() {
+        let mut config = Config::parse(br#"{"server_url":"https://e.org"}"#).unwrap();
+        for (total, slots, cores) in [(16_384, 8, 16), (65_536, 64, 8)] {
+            config.slots = slots;
+            let profile = profile_for(&config, total, 0, cores).unwrap();
+            let total_bytes = u64::from(total) * MIB;
+            let idle = HostMemory {
+                total_bytes,
+                available_bytes: total_bytes,
+            };
+            let cap = unpack_workspace_limit(idle, profile.sandbox_cap_ram_mb);
+            assert_eq!(cap, total_bytes / 2);
+            assert_eq!(unpack_workspace_limit(idle, 3_072), 3 * GIB);
+            let busy = HostMemory {
+                available_bytes: 5 * GIB,
+                ..idle
+            };
+            assert_eq!(
+                unpack_workspace_limit(busy, profile.sandbox_cap_ram_mb),
+                3 * GIB
+            );
+        }
+    }
+
+    #[test]
+    fn home_profiles_use_effective_memory_without_rounding_up_to_a_tier_size() {
+        let mut config = Config::parse(br#"{"server_url":"https://e.org"}"#).unwrap();
+        let min = MemoryTier::MIN_HOME_RAM_MB;
+        let error = profile_for(&config, min - 1, 0, 4).unwrap_err();
+        assert!(error.contains(&(min - 1).to_string()));
+        assert!(error.contains(&min.to_string()));
+        for total in [min, 7_823, 8_192, MemoryTier::T1_FULL_RAM_MB, 16_384] {
+            let profile = profile_for(&config, total, 16_384, 4).unwrap();
+            assert_eq!(profile.memory_tier, MemoryTier::T1_16G);
+            assert_eq!(profile.total_ram_mb, total);
+            let expected = if cfg!(target_os = "linux") && total <= 8_192 {
+                2_816
+            } else {
+                total / 2
+            };
+            assert_eq!(profile.sandbox_cap_ram_mb, expected);
+            assert_eq!(profile.zram_cap_mb, 0);
+            assert_eq!(profile.cpu_logical_cores, 4);
+        }
+        for (limit, expected) in [(2_048, 2_048), (4_096, 4_096), (8_192, 4_096)] {
+            config.max_memory_mb = Some(limit);
+            assert_eq!(
+                profile_for(&config, 8_192, 0, 4)
+                    .unwrap()
+                    .sandbox_cap_ram_mb,
+                expected
+            );
+        }
+        config.max_memory_mb = Some(3_072);
+        assert_eq!(
+            profile_for(&config, 8_192, 0, 4)
+                .unwrap()
+                .sandbox_cap_ram_mb,
+            3_072
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ semver = { version = "1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+tempfile = "3"
 thiserror = "2"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = "2.5"
@@ -42,4 +43,7 @@ cc = "1.2"
 getrandom = "0.4"
 # 测试要自己打包并签名。
 pmev-cas = { workspace = true, features = ["publisher"] }
-tempfile = "3"
+# Loopback integration with the actual center. Never linked into the worker binary.
+pmev-server = { path = "../pmev-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

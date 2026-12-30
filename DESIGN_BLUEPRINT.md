@@ -6,7 +6,9 @@
 
 ---
 
-## 第 0 章：写给接手开发的“克劳德小姐” —— 全局背景与四大铁律
+## 第 0 章：设计背景与原则
+
+本文记录原始架构目标；后续采用的技术方案和验收口径见 `docs/DECISIONS.md` 与 `docs/STATUS.md`。文中的性能数字与里程碑是设计目标，不替代实测。
 
 ### 0.1 为什么不修旧 `ProofMesh-Verifier`，而要全新起一个独立仓库？
 我们对现有 `ProofMesh-Verifier (v4.2.0)` 与 `proofmesh-client` 完成了逐行源码审计，发现旧验证器在面向大规模社区家用机与多数学库（Mathlib + GRH + BSD + Linnik + 万级社区引理）时存在 **6 处结构性基因缺陷**：
@@ -17,14 +19,14 @@
 5. **家用机宿主机 OOM 冻死风险**：移除了 `RLIMIT_AS` 且无 cgroup `memory.max` 与实时 PSI 抖动看门狗，`lean -M` 管不住 `.olean` `mmap` RSS 与 GMP 大整数，16G/32G 家用机接重单极易冻死玩家桌面。
 6. **100 GB 级雷霆大证明必死**：容量上报仅有 `mathlib: bool` 二元分档，无多档内存阶梯自动升档（连烧 3 次即变 `Exhausted` 死单），且面对多模块百 GB 证明体既传不回 30M 家用窄上行，又无分片流式核验能力。
 
-### 0.2 你的最高开发铁律（开发全周期严禁违背）
-1. **铁律一（上游 `ProofMesh` 零破坏性重构）**：
-   `ProofMesh` 主仓的 `pm-host` 只通过 **3 个 HTTP 接口**（`POST /v1/enqueue-lean`、`POST /v1/enqueue`、`POST /v1/status`）与外部验证器交互，并通过 `HMAC-SHA256(key, "pm-verifier-v1\n" || canonical_json)` 校验回执。你的新服务必须 **逐字节、逐错误码、逐状态不变量** 100% 兼容该协议（详见第 2 章），使得 `pm-host` **一行代码不改**，仅切 `PM_VERIFY_URL` 环境变量即可无缝接入！
-2. **铁律二（下游 `fast-lean-kernel` / `leck` 零破坏性复用）**：
-   直接通过标准 CLI 与 `stdin/stdout` JSONL 协议（`--serve-kproof --kproof-root <dir>`、`--lazy-proofs`、`leck match --goal-id`）将团队现成二进制纳为后端可信终审引擎，不侵入修改下游内核仓库。
-3. **铁律三（家用机体验生命线 —— 宁可秒退任务，绝不卡死玩家鼠标一秒）**：
-   边缘客户端默认去 Docker 化（原生单二进制 + OS 级轻量沙箱），硬锁内存上限 `<= min(宿主机空闲内存 * 60%, 宿主机总内存 * 50%)`，禁用大磁盘 Swap 死抖，P2P 上传硬限 `<= 20% 物理上行带宽（默认封顶 1~2 MB/s）` 且遇延迟抬升立即退避。
-4. **铁律四（数学健全性零妥协 —— 遵循 de Bruijn 准则）**：
+### 0.2 开发原则
+1. **上游 `ProofMesh` 接口兼容与协同**：
+   原有 `ProofMesh` 主仓的 `pm-host` 主要通过 **3 个 HTTP 接口**（`POST /v1/enqueue-lean`、`POST /v1/enqueue`、`POST /v1/status`）与外部验证器交互，并通过 `HMAC-SHA256(key, "pm-verifier-v1\n" || canonical_json)` 校验回执。新服务保持既有协议的字段、错误码及状态语义兼容（详见第 2 章）；新增功能或修复需要跨仓修改时，应协调接口版本和验收。
+2. **下游 `fast-lean-kernel` / `leck` 复用**：
+   直接通过标准 CLI 与 `stdin/stdout` JSONL 协议（`--serve-kproof --kproof-root <dir>`、`--lazy-proofs`、`leck match --goal-id`）将团队现成二进制纳为后端可信终审引擎；需要扩展时与下游协同。
+3. **家用机资源与交互体验**：
+   边缘客户端提供原生单二进制 + OS 级轻量沙箱，硬锁内存上限 `<= min(宿主机空闲内存 * 60%, 宿主机总内存 * 50%)`，禁用大磁盘 Swap 死抖，P2P 上传硬限 `<= 20% 物理上行带宽（默认封顶 1~2 MB/s）` 且遇延迟抬升立即退避。
+4. **数学健全性与独立核验**：
    永远假设 100% 的社区边缘家用机都可能被黑客篡改了 OS 和二进制。任何进入 `Formal Passed` 并签发 HMAC 回执的结论，**必须经过中心可信 `fast-lean-kernel` 对 `.kproof` 证明凭证的独立复核**（或针对超大不可回传分片的 **异构独立多机 Quorum + 密码学承诺 + 随机抽签调卷复核**）。同时，任何从 P2P/CDN 下载到家用机的 `.olean` 数据块，**必须在映射进内存前通过主站 Ed25519 签名的 BLAKE3 `bao` 16KiB 流式哈希校验**，杜绝恶意 `.olean` 触发志愿者电脑 RCE。
 
 ---
@@ -323,7 +325,7 @@ ProofMesh-Edge-Verifier/
 │       └── src/
 │           ├── main.rs                # CLI: enroll / start / status / benchmark / cache-clean / upgrade
 │           ├── loop_runner.rs         # 容量自检 -> 心跳/质询应答 -> 长轮询领单 -> 沙箱执行 -> 凭证回传
-│           └── self_updater.rs        # 基于 Ed25519 签名清单 + SHA256 锁定的安全自升级 (彻底取代 Watchtower)
+│           └── self_updater.rs        # 基于 Ed25519 签名清单 + SHA256 锁定的安全自升级
 └── tests/
     ├── compat_pm_host_e2e.rs          # 直接复制 pm-host 的 verify_signed_status 逻辑做 100% 契约回归测试
     ├── canary_stealth_test.rs         # 验证金丝雀与真实任务在全部协议字段分布上的不可区分性
@@ -608,7 +610,7 @@ CREATE TABLE IF NOT EXISTS module_artifacts (
   1. 初始化 Cargo Workspace 与 8 个 crate 空壳，编写 `xtask check-layers` 锁死单向依赖。
   2. 在 `pmev-contract::pm_v1` 中实现 `Request`、`ExecutionLease`、`Receipt`、`SignedReceipt`、`VerifierLeanPayload`，以及 `pmev-arbiter::receipt_signer`（严格使用 `b"pm-verifier-v1\n"` 域前缀）。
   3. 编写 `tests/compat_pm_host_e2e.rs`：**直接把 `ProofMesh` 主仓 `client.rs:280-415` 的 `verify_signed_status` 验签函数逐行复制进集成测试作为裁判**，对所有状态（`queued`、`leased`、`exhausted`、`lean4:l1-draft` 无签名回包、Formal 4 种合法结果元组、密钥轮转 fallback key）跑 100% 模糊与边界测试。
-- **验收门禁**：`compat_pm_host_e2e` 全部测试 100% 绿灯，确保上游零返工。
+- **验收**：使用 `compat_pm_host_e2e` 检查现行接口与回执行为。
 
 ### Milestone 1（第 1 周后半 ~ 第 2 周）：`pmev-store` SQLite WAL 状态机 + `pmev-server` 双端口高并发底座
 - **核心任务**：
@@ -628,7 +630,7 @@ CREATE TABLE IF NOT EXISTS module_artifacts (
   1. 实现 Linux 双层保命沙箱（`cgroup v2` 50% RAM 硬顶 + ZRAM 探测 + 500ms 周期 `PSI` 与 `dRSS/dt > 2GB/s` 斜率熔断看门狗 + `RLIMIT_FSIZE = 2GiB` + `unshare` 物理禁网与挂载隔离 + `Landlock/seccomp`）及 WSL2/Windows `JobObject` 适配层。
   2. 实现 `kproof_exporter.rs`：在禁网沙箱内调用官方 `lean v4.36.0` 编译拼装源码并导出 `KPRF\x01` 凭证；若遇 `lean4:l1-draft`（`allow_sorry=true`）则走轻量草稿诊断流。
   3. 编写 `preload/aegis_mmap_lock.c` 锁死 `[64GB, 448GB)` 虚存池。
-  4. 实现基于 Ed25519 签名 Release 清单的单二进制安全自升级器与一键安装脚本（**彻底废弃 Docker Watchtower 挂 `docker.sock`**）。
+  4. 实现基于 Ed25519 签名 Release 清单的单二进制安全自升级器与一键安装脚本。
 - **验收门禁**：在一台 16 GB 内存的桌面 Linux / WSL2 测试机上故意投喂 50 GB 内存爆炸死循环毒单，沙箱在 `< 3 秒` 内精准击毙子进程，宿主机桌面帧率与鼠标响应 **零卡顿**，且在沙箱内执行任意恶意元程序无法读取宿主机 PAT 或访问外网。
 
 ### Milestone 4（第 6 ~ 7 周）：`pmev-cas` 零主站带宽体系（65% 剥离 + 39-bit 重定位 + R2 + 算力换带宽 + `iroh` P2P）

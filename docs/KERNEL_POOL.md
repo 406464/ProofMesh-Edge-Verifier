@@ -1,5 +1,7 @@
 # 中心内核终审：实现、证据与复现
 
+2026-12-27 的 [Linux 同凭证配对与中心双检实测](HOME_BENCHMARKS.md#sieve-与官方的配对对照) 使用独立核对过摘要的西邮二进制。下面保留既有的固定版本和 Windows 测量记录。两套构建与样本有差异，分开比较。
+
 代码在 `crates/pmev-arbiter/src/`：`kernel_pool.rs`（可选第二独立内核如固定版 sieve 的常驻进程池与单次模式）、`official_replay.rs`（必选的官方 Lean 4.36.0 内核重放池）、`final_review.rs`（终审编排与签发）。规则见 `docs/DECISIONS.md` 的 D15 至 D18、D22、D25、D27、D29、D33、D34、D40、D46。
 
 ## 签发条件

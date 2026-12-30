@@ -62,7 +62,11 @@ mod platform {
 
     /// 手动启动时没有 systemd 的 `Nice=`，自己降低优先级，沙箱会继承。
     pub fn lower_priority() {
-        let _ = rustix::process::nice(10);
+        // A packaged service already starts at Nice=10. An additional
+        // relative nice(10) would demote it to 19 on every fresh launch.
+        if rustix::process::getpriority_process(None).is_ok_and(|nice| nice < 10) {
+            let _ = rustix::process::setpriority_process(None, 10);
+        }
     }
 }
 

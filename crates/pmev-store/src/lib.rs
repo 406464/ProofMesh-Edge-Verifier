@@ -59,6 +59,7 @@ mod job_repo;
 mod module_repo;
 mod payload;
 mod quorum_repo;
+mod uptime;
 mod worker_repo;
 
 pub use canary_repo::{NewCanary, ReportedCanary, RescindOutcome, StoredCanary};
@@ -66,12 +67,12 @@ pub use dag_repo::{DagRecord, NewDag};
 pub use db::{Store, StoreOptions};
 pub use error::{Result, StoreError};
 pub use job_repo::{
-    CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate, JobEscalation,
-    JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup, LeaseRecord, LeaseState,
-    MemberFaultStatus, MemberFaults, NewJob, PendingVerification, Postponed, QueueCounts,
-    ReapSummary, ResourceDecision, Submission, SubmitOutcome, SubmitReply, Verdict,
-    VerificationMode, WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT, PRIORITY_BACKGROUND,
-    PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL, PRIORITY_TIMEOUT_RETRY,
+    ActiveAllocation, CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate,
+    JobEscalation, JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup,
+    LeaseRecord, LeaseState, MemberFaultStatus, MemberFaults, NewJob, PendingVerification,
+    Postponed, QueueCounts, ReapSummary, ResourceDecision, Submission, SubmitOutcome, SubmitReply,
+    Verdict, VerificationMode, WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT,
+    PRIORITY_BACKGROUND, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL, PRIORITY_TIMEOUT_RETRY,
     PRIORITY_TRUSTED_CONFIRM,
 };
 pub use module_repo::{
@@ -79,7 +80,8 @@ pub use module_repo::{
 };
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
+pub use uptime::{UptimeWindow, UptimeWorker, UPTIME_WINDOW_MS};
 pub use worker_repo::{
-    HostStats, HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile, WorkerRecord,
-    WorkerTrust,
+    HostCapacityWorker, HostStats, HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile,
+    WorkerRecord, WorkerTrust,
 };

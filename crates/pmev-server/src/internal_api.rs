@@ -4,131 +4,41 @@
 //! Every lane has its own listener, token and router state. Nothing in a request
 //! can select another lane.
 
+mod capacity;
+mod enqueue;
+mod stats;
+mod status;
+
+pub(crate) use capacity::CapacityReportsInner;
+pub use capacity::ReportedCapacity;
+pub use status::{StatusSubscription, StatusWaiters};
+
 use crate::config::{LaneConfig, PlansConfig};
-use crate::http_util::{
-    json, parse_json, raw_json, read_body, stopped, ApiError, BlockingGate, TokenDigest,
-};
+use crate::http_util::{raw_json, ApiError, BlockingGate, TokenDigest};
 use crate::metrics::Metrics;
-use crate::now_ms;
-use crate::plans::{read_plan, PlanError};
-use axum::body::Body;
 use axum::extract::{Request as HttpRequest, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use pmev_arbiter::guard_v2::{guard, GuardInput};
-use pmev_contract::edge_v2::TrustState;
-use pmev_contract::lane::LeanLane;
-use pmev_contract::pm_v1::{
-    is_valid_identifier, sanitize_detail, EnqueueAck, EnqueueStatus, FailureClass, JobState,
-    LeanPayload, LeanPlan, Request, StatusRequest, DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES,
-    MAX_RESPONSE_BYTES,
-};
-use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
-use pmev_store::{
-    HostStats, JobSchedule, NewJob, Store, StoreError, WorkerRecord, PRIORITY_FAST, PRIORITY_GLUE,
-    PRIORITY_NORMAL,
-};
-use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use enqueue::{enqueue_lean, enqueue_plan};
+use pmev_store::{Store, StoreError};
+use stats::stats;
+use status::status;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, Semaphore};
-use tokio::time::{timeout, Instant};
+
+// Keep the original tracing target for the lane handlers.
+const LOG_TARGET: &str = module_path!();
 
 const SMALL_BODY_BYTES: usize = 64 * 1024;
 /// Large bodies held in memory at once, per lane.
 const LARGE_BODIES: usize = 16;
-const LARGE_BODY_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const ONLINE_WINDOW_MS: u64 = 120_000;
-const LISTED_WINDOW_MS: u64 = 86_400_000;
-const MAX_LISTED_WORKERS: u32 = 2_000;
-/// Bounded below internal `connection_timeout (40s) - body_timeout (12s) = 28s`.
-const MAX_STATUS_WAIT_SECS: u64 = 20;
 /// Cap concurrent `/v1/status` long-polls so `/v1/enqueue-lean` is never starved.
 const MAX_STATUS_LONG_POLLS: usize = 128;
-
-/// Per-`request_id` O(1) completion wakeup registry for `/v1/status` long-polls.
-/// Eliminates both HTTP polling amplification and O(N^2) broadcast wakeups,
-/// performing ZERO intermediate SQLite reads while parked.
-#[derive(Default)]
-pub struct StatusWaiters {
-    entries: Mutex<HashMap<String, Weak<Notify>>>,
-}
-
-impl StatusWaiters {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    pub fn subscribe(self: &Arc<Self>, request_id: &str) -> StatusSubscription {
-        let notify = {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard.get(request_id).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(Notify::new());
-                guard.insert(request_id.to_owned(), Arc::downgrade(&fresh));
-                fresh
-            }
-        };
-        StatusSubscription {
-            registry: Arc::clone(self),
-            request_id: request_id.to_owned(),
-            notify: Some(notify),
-        }
-    }
-
-    /// Wakes only the long-poll waiter(s) subscribed to `request_id`.
-    pub fn notify_request(&self, request_id: &str) {
-        let notify = {
-            let guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.get(request_id).and_then(Weak::upgrade)
-        };
-        if let Some(notify) = notify {
-            notify.notify_waiters();
-        }
-    }
-}
-
-pub struct StatusSubscription {
-    registry: Arc<StatusWaiters>,
-    request_id: String,
-    notify: Option<Arc<Notify>>,
-}
-
-impl StatusSubscription {
-    fn notify(&self) -> &Notify {
-        self.notify.as_ref().expect("active status subscription")
-    }
-}
-
-impl Drop for StatusSubscription {
-    fn drop(&mut self) {
-        // Drop our Arc first so `Weak::upgrade()` returns None iff we were the last
-        // waiter for this `request_id` (race-free & ABA-free cleanup).
-        drop(self.notify.take());
-        let mut guard = self
-            .registry
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if guard
-            .get(&self.request_id)
-            .is_some_and(|weak| weak.upgrade().is_none())
-        {
-            guard.remove(&self.request_id);
-        }
-    }
-}
 
 /// Blocking slots shared by the lanes. Reads have their own, so a burst of durable
 /// writes cannot delay `/v1/status` and `/v1/stats`.
@@ -147,6 +57,11 @@ impl Default for StoreGates {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct CapacityReports {
+    inner: Arc<Mutex<CapacityReportsInner>>,
+}
+
 pub struct LaneState {
     id: String,
     idle_lane: String,
@@ -156,6 +71,7 @@ pub struct LaneState {
     accepts_drafts: bool,
     l1_family: bool,
     plans: Option<PlansConfig>,
+    large_leaf_timeout_secs: u32,
     token: TokenDigest,
     store: Store,
     gates: StoreGates,
@@ -170,6 +86,9 @@ pub struct LaneState {
     status_waiters: Arc<StatusWaiters>,
     /// Bounds concurrent `/v1/status` long-polls per lane.
     long_poll_slots: Semaphore,
+    /// Stable pool ordering used by `/v1/stats` to expose every lane's queue
+    /// counts without making the lane selected by the URL special.
+    lane_ids: Vec<String>,
     /// Exits parked `/v1/status` long-polls immediately on server shutdown.
     shutdown: watch::Receiver<bool>,
 }
@@ -201,7 +120,7 @@ impl LaneState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_pool(
+    pub fn for_pool(
         config: &LaneConfig,
         lanes: &[LaneConfig],
         store: Store,
@@ -228,6 +147,7 @@ impl LaneState {
             accepts_drafts: l1_family,
             l1_family,
             plans: config.plans.clone(),
+            large_leaf_timeout_secs: config.large_leaf_timeout_secs,
             token: TokenDigest::new(&config.submit_token),
             store,
             gates,
@@ -238,98 +158,9 @@ impl LaneState {
             settle,
             status_waiters,
             long_poll_slots: Semaphore::new(MAX_STATUS_LONG_POLLS),
+            lane_ids: lanes.iter().map(|lane| lane.id.clone()).collect(),
             shutdown,
         })
-    }
-
-    fn serves(&self, request: &Request, drafts: bool) -> bool {
-        request.environment_id == self.environment
-            && (request.capability == self.capability
-                || (drafts && self.accepts_drafts && request.capability == DRAFT_CAPABILITY))
-    }
-
-    /// Blocking; invoked exclusively through `lane.gates.writes.run(...)`
-    /// (`tokio::task::spawn_blocking`), so enqueue-time `guard_v2::guard()` source scans
-    /// (up to 2 MiB) never stall Tokio async worker threads.
-    fn enqueue(&self, envelope: String, payload: LeanPayload) -> Result<EnqueueAck, ApiError> {
-        let schedule = schedule(&payload.request);
-        let is_draft = payload.request.capability == DRAFT_CAPABILITY;
-        let can_fast_reject = is_draft || self.settle.is_some();
-        if can_fast_reject {
-            if let Err(rejection) = guard(&GuardInput::from_payload(&payload)) {
-                if rejection.class == FailureClass::ProofRejected {
-                    let detail = sanitize_detail(&rejection.detail).unwrap_or_default();
-                    let request_id = payload.request.request_id.clone();
-                    let ack = self
-                        .store
-                        .enqueue_rejected(
-                            NewJob {
-                                lane_id: self.id.clone(),
-                                payload,
-                                request_envelope: Some(envelope),
-                                schedule,
-                            },
-                            &detail,
-                            now_ms(),
-                        )
-                        .map_err(store_error)?;
-                    if ack.status == EnqueueStatus::Enqueued {
-                        // Wake parked `/v1/status` long-poll waiters immediately on sync
-                        // guard rejection instead of letting them wait out the 20s window.
-                        self.status_waiters.notify_request(&request_id);
-                        if let Some(settle) = &self.settle {
-                            settle.notify_one();
-                        }
-                    }
-                    return Ok(ack);
-                }
-            }
-        }
-        let ack = self
-            .store
-            .enqueue(
-                NewJob {
-                    lane_id: self.id.clone(),
-                    payload,
-                    request_envelope: Some(envelope),
-                    schedule,
-                },
-                now_ms(),
-            )
-            .map_err(store_error)?;
-        if ack.status == EnqueueStatus::Enqueued {
-            self.wake.notify_waiters();
-        }
-        Ok(ack)
-    }
-}
-
-/// The Host waits about 20 seconds for glue checks before it answers "pending", so
-/// they go first and never move to larger tiers. It marks them by the bench, also
-/// on plain `lean4:l1` lanes.
-///
-/// The budget counts from the first start and ends in a signed `infra_fault`. A job
-/// nobody started keeps waiting (D29).
-///
-/// Four-band priority schedule reusing `idx_jobs_waiting (lane_id, priority DESC, queue_at_ms)`:
-/// - `PRIORITY_GLUE` (100): Host-blocking glue checks.
-/// - `PRIORITY_FAST` (50): Interactive drafts (and `center_only` refutation confirmations).
-/// - `PRIORITY_NORMAL` (20): Fresh formal leaf jobs (strictly above timeout retries and
-///   `PRIORITY_BACKGROUND = 0` demoted repeat timeouts).
-fn schedule(request: &Request) -> JobSchedule {
-    let glue = request.capability == "lean4:l1-glue" || request.bench_id == "lean4-glue";
-    let priority = if glue {
-        PRIORITY_GLUE
-    } else if request.capability == DRAFT_CAPABILITY {
-        PRIORITY_FAST
-    } else {
-        PRIORITY_NORMAL
-    };
-    JobSchedule {
-        priority,
-        escalation_allowed: !glue,
-        run_budget_ms: Some(if glue { GLUE_BUDGET_MS } else { LEAF_BUDGET_MS }),
-        ..JobSchedule::default()
     }
 }
 
@@ -408,347 +239,22 @@ async fn healthz(State(lane): State<Lane>) -> Response {
     raw_json(StatusCode::OK, b"{\"ok\":true}".to_vec())
 }
 
-async fn enqueue_lean(State(lane): State<Lane>, body: Body) -> Result<Response, ApiError> {
-    // Held until the job is stored, so buffered bodies stay bounded.
-    let _slot = match timeout(LARGE_BODY_WAIT, lane.large_bodies.acquire()).await {
-        Ok(Ok(slot)) => slot,
-        _ => return Err(ApiError::BUSY),
-    };
-    let bytes = read_body(body, MAX_LEAN_PAYLOAD_BYTES, lane.body_timeout).await?;
-    let worker = lane.clone();
-    let ack = lane
-        .gates
-        .writes
-        .run(move || {
-            let payload: LeanPayload = parse_json(&bytes)?;
-            payload.validate().map_err(|_| ApiError::INVALID)?;
-            let request = &payload.request;
-            // Known to the contract, but as unsupported here as an unknown capability.
-            if LeanLane::from_scope(&request.capability, &request.environment_id)
-                .is_some_and(LeanLane::is_dag)
-            {
-                return Err(ApiError::INVALID);
-            }
-            if !worker.serves(request, true) {
-                return Err(ApiError::SCOPE);
-            }
-            worker.enqueue(envelope(&payload.request)?, payload)
-        })
-        .await?;
-    Ok(json(StatusCode::OK, &ack))
-}
+#[cfg(test)]
+mod capacity_tests {
+    use super::CapacityReports;
 
-async fn enqueue_plan(State(lane): State<Lane>, body: Body) -> Result<Response, ApiError> {
-    let bytes = read_body(body, SMALL_BODY_BYTES, lane.body_timeout).await?;
-    let worker = lane.clone();
-    let ack = lane
-        .gates
-        .writes
-        .run(move || {
-            let request: Request = parse_json(&bytes)?;
-            request.validate().map_err(|_| ApiError::INVALID)?;
-            if !worker.serves(&request, false) {
-                return Err(ApiError::SCOPE);
-            }
-            worker.enqueue_from_plan(request)
-        })
-        .await?;
-    Ok(json(StatusCode::OK, &ack))
-}
+    #[test]
+    fn stale_trust_check_cannot_lift_a_new_or_reissued_drain() {
+        let reports = CapacityReports::default();
+        let worker = "worker";
+        let healthy = reports.drain_generation(worker);
+        reports.set_center_draining(worker, true);
+        assert!(reports.after_trust_check(worker, healthy).is_none());
 
-impl LaneState {
-    /// Blocking. The Host deletes a plan once it has the verdict, so a repeated
-    /// submission without a plan is still answered from the store.
-    fn enqueue_from_plan(&self, request: Request) -> Result<EnqueueAck, ApiError> {
-        if !self.l1_family {
-            return Err(ApiError::LEAN_REQUIRED);
-        }
-        let Some(plans) = &self.plans else {
-            return Err(ApiError::LEAN_REQUIRED);
-        };
-        let known = self
-            .store
-            .job_status(&self.id, &request.request_id)
-            .map_err(store_error)?
-            .map(|job| job.view.request);
-        if known.as_ref().is_some_and(|stored| *stored != request) {
-            return Err(ApiError::CONFLICT);
-        }
-        let bytes = match read_plan(plans, &request.request_id) {
-            Ok(bytes) => bytes,
-            Err(PlanError::Missing) if known.is_some() => {
-                return Ok(EnqueueAck {
-                    status: EnqueueStatus::Replayed,
-                    request_id: request.request_id,
-                    enqueue_seq: None,
-                });
-            }
-            Err(PlanError::Missing) => return Err(ApiError::PLAN_REJECTED),
-            Err(PlanError::Unsafe(reason)) => {
-                tracing::warn!(lane = %self.id, reason, "refused a plan file");
-                return Err(ApiError::PLAN_REJECTED);
-            }
-            Err(PlanError::Io) => {
-                tracing::error!(lane = %self.id, "cannot read a plan file");
-                return Err(ApiError::PLAN_UNREADABLE);
-            }
-        };
-        let plan = LeanPlan::parse(&bytes, &request).map_err(|_| ApiError::PLAN_REJECTED)?;
-        // Only the payload leaves this function: the toolchain paths in the plan
-        // describe the Host machine and never reach the store or an edge node.
-        self.enqueue(envelope(&request)?, plan.to_payload())
-    }
-}
-
-/// The request as sent back by `/v1/status`.
-fn envelope(request: &Request) -> Result<String, ApiError> {
-    serde_json::to_string(request).map_err(|_| ApiError::INTERNAL)
-}
-
-async fn read_status_view(
-    lane: &Lane,
-    request_id: &str,
-) -> Result<pmev_contract::pm_v1::StatusView, ApiError> {
-    let reader = lane.clone();
-    let req_id = request_id.to_owned();
-    lane.gates
-        .reads
-        .run(move || {
-            Ok(reader
-                .store
-                .job_status(&reader.id, &req_id)
-                .map_err(store_error)?
-                .filter(|job| {
-                    !LeanLane::from_scope(
-                        &job.view.request.capability,
-                        &job.view.request.environment_id,
-                    )
-                    .is_some_and(LeanLane::is_dag)
-                })
-                .ok_or(ApiError::NOT_FOUND)?
-                .view)
-        })
-        .await
-}
-
-async fn status(
-    State(lane): State<Lane>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response, ApiError> {
-    let bytes = read_body(body, SMALL_BODY_BYTES, lane.body_timeout).await?;
-    let query: StatusRequest = parse_json(&bytes)?;
-    if !is_valid_identifier(&query.request_id) {
-        return Err(ApiError::INVALID);
-    }
-    let wait_secs = headers
-        .get("x-pm-wait-secs")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(MAX_STATUS_WAIT_SECS);
-    let _long_poll_permit = if wait_secs > 0 {
-        lane.long_poll_slots.try_acquire().ok()
-    } else {
-        None
-    };
-    let effective_wait = if _long_poll_permit.is_some() {
-        wait_secs
-    } else {
-        0
-    };
-    let view = if effective_wait == 0 {
-        read_status_view(&lane, &query.request_id).await?
-    } else {
-        let subscription = lane.status_waiters.subscribe(&query.request_id);
-        let deadline = Instant::now() + Duration::from_secs(effective_wait);
-        let mut shutdown = lane.shutdown.clone();
-        loop {
-            // Arm notification strictly BEFORE querying SQLite so a concurrent
-            // settlement between read and await can never be missed.
-            let notified = subscription.notify().notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let view = read_status_view(&lane, &query.request_id).await?;
-            if matches!(view.state, JobState::Completed | JobState::Exhausted) {
-                break view;
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break view;
-            };
-            // Pure event-driven park: ZERO intermediate SQLite reads while waiting!
-            tokio::select! {
-                biased;
-                () = stopped(&mut shutdown) => break view,
-                () = notified.as_mut() => continue,
-                () = tokio::time::sleep(remaining) => break view,
-            }
-        }
-    };
-    let bytes = view.encode().map_err(|_| {
-        // Sending it anyway would make the Host treat the verdict as forged.
-        tracing::error!(lane = %lane.id, "stored job violates the status contract");
-        ApiError::INTERNAL
-    })?;
-    let mut response = raw_json(StatusCode::OK, bytes);
-    let kid = view.signed.and_then(|signed| signed.kid);
-    if let Some(kid) = kid.and_then(|kid| HeaderValue::from_str(&kid).ok()) {
-        response.headers_mut().insert("x-pm-signature-kid", kid);
-    }
-    Ok(response)
-}
-
-#[derive(Serialize)]
-struct WorkerRow {
-    worker_id: String,
-    member_id: String,
-    display_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    worker_version: Option<String>,
-    status: &'static str,
-    health_status: &'static str,
-    ready: bool,
-    probe_pending: bool,
-    trusted: bool,
-    participant_shared_drafts: bool,
-    capability: String,
-    environment_id: String,
-    active_jobs: u64,
-    max_concurrency: u64,
-    available_slots: u64,
-    canary_passed: u64,
-    canary_failed: u64,
-    quarantined: bool,
-    /// Unix seconds.
-    last_seen: u64,
-}
-
-#[derive(Serialize)]
-struct StatsAnswer {
-    online_workers: u64,
-    total_workers: u64,
-    trusted_workers: u64,
-    draft_workers: u64,
-    quarantined_workers: u64,
-    busy_slots: u64,
-    total_slots: u64,
-    queued_jobs: u64,
-    queued_trusted_jobs: u64,
-    queued_draft_jobs: u64,
-    leased_jobs: u64,
-    workers: Vec<WorkerRow>,
-}
-
-async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
-    let reader = lane.clone();
-    let bytes = lane
-        .gates
-        .reads
-        .run(move || {
-            let now = now_ms();
-            let stats = reader
-                .store
-                .host_stats(
-                    &reader.id,
-                    &reader.idle_lane,
-                    now,
-                    now.saturating_sub(LISTED_WINDOW_MS),
-                    now.saturating_sub(ONLINE_WINDOW_MS),
-                    MAX_LISTED_WORKERS,
-                )
-                .map_err(store_error)?;
-            encode_stats(stats_answer(&reader, stats, now))
-        })
-        .await?;
-    Ok(raw_json(StatusCode::OK, bytes))
-}
-
-/// Only the detail list is sampled. Keep full-window counts through both
-/// the SQL row limit and the response byte limit.
-fn stats_answer(lane: &LaneState, stats: HostStats, now: u64) -> StatsAnswer {
-    let mut rows: Vec<_> = stats
-        .workers
-        .into_iter()
-        .map(|worker| worker_row(lane, worker.record, worker.active_jobs, now))
-        .collect();
-    // Stable: the most recently seen stay first within each group.
-    rows.sort_by_key(|row| !row.ready);
-    StatsAnswer {
-        online_workers: stats.online_workers,
-        total_workers: stats.total_workers,
-        trusted_workers: stats.online_workers,
-        draft_workers: if lane.pool_accepts_drafts {
-            stats.online_workers
-        } else {
-            0
-        },
-        quarantined_workers: stats.quarantined_workers,
-        busy_slots: stats.busy_slots,
-        total_slots: stats.total_slots,
-        queued_jobs: stats.formal.queued + stats.draft.queued,
-        queued_trusted_jobs: stats.formal.queued,
-        queued_draft_jobs: stats.draft.queued,
-        leased_jobs: stats.formal.leased + stats.draft.leased,
-        workers: rows,
-    }
-}
-
-fn worker_row(lane: &LaneState, worker: WorkerRecord, active: u64, now: u64) -> WorkerRow {
-    let quarantined = worker.trust_state == TrustState::Quarantined;
-    let probing = worker.trust_state == TrustState::Probation;
-    let online = now.saturating_sub(worker.last_seen_at_ms) <= ONLINE_WINDOW_MS;
-    let (status, health_status) = match (quarantined, online, probing) {
-        (true, _, _) => ("QUARANTINED", "QUARANTINED"),
-        (_, false, _) => ("OFFLINE", "OFFLINE"),
-        (_, _, true) => ("PROBING", "STARTING"),
-        _ => ("ONLINE", "HEALTHY"),
-    };
-    let ready = status == "ONLINE";
-    // The worker's configured slot limit is unknown. Keep the one-slot floor
-    // and raise it only for observed concurrent work.
-    let max_concurrency = active.max(1);
-    WorkerRow {
-        worker_id: worker.profile.worker_id,
-        member_id: worker.profile.member_id,
-        display_name: worker.profile.display_name,
-        worker_version: worker.client_version.map(|v| {
-            if v.starts_with("pmev-") {
-                v
-            } else {
-                format!("pmev-{v}")
-            }
-        }),
-        status,
-        health_status,
-        ready,
-        probe_pending: online && probing,
-        trusted: ready,
-        participant_shared_drafts: lane.pool_accepts_drafts && ready,
-        capability: lane.capability.clone(),
-        environment_id: lane.environment.clone(),
-        active_jobs: active,
-        max_concurrency,
-        available_slots: if ready { max_concurrency - active } else { 0 },
-        canary_passed: worker.canary_passed.into(),
-        canary_failed: worker.canary_failed.into(),
-        quarantined,
-        last_seen: worker.last_seen_at_ms / 1000,
-    }
-}
-
-/// The Host refuses answers over the limit, so worker rows are dropped from the end
-/// until the answer fits. The totals still count them.
-fn encode_stats(mut answer: StatsAnswer) -> Result<Vec<u8>, ApiError> {
-    loop {
-        let bytes = serde_json::to_vec(&answer).map_err(|_| ApiError::INTERNAL)?;
-        if bytes.len() < MAX_RESPONSE_BYTES {
-            return Ok(bytes);
-        }
-        if answer.workers.is_empty() {
-            return Err(ApiError::INTERNAL);
-        }
-        let keep = answer.workers.len() * (MAX_RESPONSE_BYTES - 1) / bytes.len();
-        answer.workers.truncate(keep.min(answer.workers.len() - 1));
+        let first = reports.drain_generation(worker);
+        reports.lift_center_draining(worker);
+        reports.set_center_draining(worker, true);
+        assert!(reports.after_trust_check(worker, first).is_none());
+        assert!(reports.for_claim(worker, 0).1);
     }
 }

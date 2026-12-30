@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 from cook_base_pack import CookError, cook, pack
+from without_core import without_core
 
 LEAN_HOME = os.environ.get("PMEV_LEAN_HOME")
 RELOCATE = os.environ.get("PMEV_RELOCATE")
@@ -56,6 +57,34 @@ end
 """
 
 
+@unittest.skipUnless(sys.platform == "linux", "Linux process limits")
+class CoreLimitTest(unittest.TestCase):
+    def test_child_limits_survive_exec_without_changing_the_test_runner(self):
+        import resource
+
+        before = resource.getrlimit(resource.RLIMIT_CORE)
+        probe = [
+            sys.executable, "-IS", "-c",
+            "import resource; print(*resource.getrlimit(resource.RLIMIT_CORE)); "
+            "print(open('/proc/self/coredump_filter').read().strip()); raise SystemExit(17)",
+        ]
+        for hard_zero in (False, True):
+            with self.subTest(hard_zero=hard_zero):
+                command = without_core(probe)
+                if hard_zero:
+                    command = [
+                        sys.executable, "-IS", "-c",
+                        "import os, resource, sys; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+                        "os.execv(sys.argv[1], sys.argv[1:])",
+                        *command,
+                    ]
+                run = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 17, run.stderr)
+                cap = 0 if hard_zero or before[1] == 0 else 1
+                self.assertEqual(run.stdout.splitlines(), [f"{cap} {cap}", "00000000"])
+                self.assertEqual(resource.getrlimit(resource.RLIMIT_CORE), before)
+
+
 @unittest.skipUnless(LEAN_HOME and RELOCATE, "set PMEV_LEAN_HOME and PMEV_RELOCATE")
 class CookTest(unittest.TestCase):
     def setUp(self):
@@ -70,7 +99,8 @@ class CookTest(unittest.TestCase):
         # leanchecker looks up lean on PATH.
         env = os.environ | {"LEAN_PATH": str(path), "PATH": f"{bin}{os.pathsep}{os.environ['PATH']}"}
         command = [str(bin / (name + EXE)), *args]
-        return subprocess.run(command, cwd=self.dir, env=env, capture_output=True, text=True, encoding="utf-8")
+        return subprocess.run(without_core(command), cwd=self.dir, env=env, capture_output=True,
+                              text=True, encoding="utf-8")
 
     def compile(self, name: str, text: str) -> None:
         source = self.dir / f"{name}.lean"
@@ -88,15 +118,21 @@ class CookTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return run.stdout
 
+    def check_modules(self, path: Path, *modules: str) -> None:
+        # Lean 4.36 can crash replaying a module and its import concurrently,
+        # even on the original files. Keep the joint import in use() above.
+        for module in modules:
+            with self.subTest(module=module):
+                run = self.tool("leanchecker", module, path=path)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_official_lean_loads_cooked_modules(self):
         self.compile("A", MODULE)
         self.compile("L", LEGACY)
         out = self.cook("one")
         cooked = out / "lib/lean"
         self.assertEqual(self.use(cooked), self.use(self.lib))
-        for module in ("A", "L"):
-            run = self.tool("leanchecker", module, path=cooked)
-            self.assertEqual(run.returncode, 0, run.stderr)
+        self.check_modules(cooked, "A", "L")
         for olean in cooked.rglob("*.olean*"):
             (base,) = struct.unpack("<Q", olean.read_bytes()[80:88])
             self.assertTrue(0x10_0000_0000 <= base < 0x70_0000_0000, hex(base))
@@ -173,8 +209,7 @@ class CookTest(unittest.TestCase):
         files = lambda root: {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
         self.assertEqual(files(self.dir / "good"), files(cooked / "lib/lean"))
         self.assertEqual(self.use(self.dir / "good"), self.use(self.lib))
-        run = self.tool("leanchecker", "A", "L", "Z", path=self.dir / "good")
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.check_modules(self.dir / "good", "A", "L", "Z")
 
         # Two signatures do not reach a threshold of three, and a foreign key counts for nothing.
         for out, threshold, keys in (("few", 3, public), ("foreign", 1, public[2:])):

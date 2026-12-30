@@ -138,8 +138,27 @@ mod tests {
         assert!(!wanted(MmapLockMode::Auto, 47));
         assert!(wanted(MmapLockMode::On, 47));
         assert!(!wanted(MmapLockMode::Off, 39));
-        #[cfg(target_arch = "x86_64")]
+        // Only Linux embeds the LD_PRELOAD library. A Windows thread stack
+        // can reside at a low address even in a 64-bit process.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert!((40..=47).contains(&address_bits()), "{}", address_bits());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_installs_or_injects_the_linux_preload() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sandbox = with_mmap_lock(
+            Box::new(Recorder(seen.clone())),
+            MmapLockMode::On,
+            dir.path(),
+        );
+        let limits = Limits::new(1 << 30, std::time::Duration::from_secs(1));
+        let _ = sandbox.run(&ExecSpec::default(), &limits, &AtomicBool::new(false));
+        let spec = seen.lock().unwrap().pop().unwrap();
+        assert!(spec.env.is_empty() && spec.read_only.is_empty());
+        assert!(!dir.path().join(FILE_NAME).exists());
     }
 
     #[test]

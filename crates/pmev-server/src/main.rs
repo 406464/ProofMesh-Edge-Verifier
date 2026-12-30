@@ -44,7 +44,8 @@ fn resolve_tokio_worker_threads(raw: Option<&str>, hw_cores: usize) -> usize {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::from_env()?;
-    let hw_cores = std::thread::available_parallelism().map_or(DEFAULT_MIN_TOKIO_WORKERS, |n| n.get());
+    let hw_cores =
+        std::thread::available_parallelism().map_or(DEFAULT_MIN_TOKIO_WORKERS, |n| n.get());
     let worker_threads = resolve_tokio_worker_threads(
         std::env::var("PMEV_TOKIO_WORKER_THREADS").ok().as_deref(),
         hw_cores,

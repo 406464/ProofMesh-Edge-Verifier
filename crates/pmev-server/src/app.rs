@@ -2,35 +2,25 @@
 //!
 //! To add a listener, build its `Router` in [`start`] and call `Server::listen`.
 
-use crate::admin_metrics::{self, AdminState};
-use crate::callback::{run_outbox, QuarantineClient};
-use crate::central_review::{CentralReview, CentralReviewSetup};
-use crate::central_setup::{self, CentralSetup};
-use crate::config::{ConfigError, ConnectionLimits, LaneConfig, ServerConfig};
-use crate::edge_api::{self, EdgeHooks, EdgeSetup, EdgeSetupError};
-use crate::http_util::{serve, stopped, BlockingGate};
-use crate::internal_api::{self, store_error, LaneState, StatusWaiters, StoreGates};
-use crate::metrics::Metrics;
-use crate::now_ms;
+mod maintenance;
+mod startup;
+
+pub use startup::start;
+
+use crate::config::{ConfigError, ConnectionLimits, LaneConfig};
+use crate::edge_api::{self, EdgeSetupError};
+use crate::http_util::serve;
 use axum::Router;
 use pmev_arbiter::receipt_signer::{ReceiptKey, ReceiptSigner, SignerError};
-use pmev_store::{Store, StoreOptions};
+use pmev_store::Store;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-const REAP_INTERVAL: Duration = Duration::from_secs(1);
-const REAP_BATCH: u32 = 256;
-const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
-// 128 rows keeps each prune transaction under ~20 ms p50 on 100k+ row DBs while still
-// draining >1,900,000 settled rows/hour under catch-up pacing.
-const PRUNE_BATCH: u32 = 128;
-const PRUNE_PACE: Duration = Duration::from_millis(15);
+const LOG_TARGET: &str = module_path!();
 
 #[derive(Debug)]
 pub enum StartError {
@@ -39,6 +29,7 @@ pub enum StartError {
     Signer(String, SignerError),
     Bind(String, std::io::Error),
     Edge(EdgeSetupError),
+    Dag(String),
     Callback,
 }
 
@@ -50,6 +41,7 @@ impl fmt::Display for StartError {
             Self::Signer(lane, error) => write!(f, "receipt keys of lane {lane}: {error}"),
             Self::Bind(name, error) => write!(f, "cannot listen for {name}: {error}"),
             Self::Edge(error) => write!(f, "edge listener: {error}"),
+            Self::Dag(error) => write!(f, "DAG setup: {error}"),
             Self::Callback => f.write_str("cannot set up the Host callback client"),
         }
     }
@@ -129,281 +121,25 @@ pub fn lane_signer(state_dir: &Path, lane: &LaneConfig) -> Result<ReceiptSigner,
     )
 }
 
-pub async fn start(
-    config: ServerConfig,
-    shutdown: watch::Receiver<bool>,
-) -> Result<Server, StartError> {
-    let mut signers = Vec::new();
-    for lane in &config.lanes {
-        // Unusable keys must stop the start, not the first verdict.
-        let signer = lane_signer(&config.state_dir, lane)
-            .map_err(|error| StartError::Signer(lane.id.clone(), error))?;
-        signers.push((lane.id.clone(), signer));
-    }
-    let options = StoreOptions {
-        job_limit_ms: u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX),
-        ..StoreOptions::default()
-    };
-    let store = Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
-    let metrics = Arc::new(Metrics::default());
-    let wake = Arc::new(Notify::new());
-    let settle = (config.edge.is_some() && config.callback.is_some())
-        .then(|| Arc::new(Notify::new()));
-    let status_waiters = StatusWaiters::new();
-    let gates = StoreGates::default();
-    let background = BlockingGate::new(2, Duration::from_secs(5));
-    let mut server = Server {
-        addresses: Vec::new(),
-        store: store.clone(),
-        tasks: JoinSet::new(),
-        shutdown: shutdown.clone(),
-    };
-
-    for lane in &config.lanes {
-        let state = LaneState::for_pool(
-            lane,
-            &config.lanes,
-            store.clone(),
-            gates.clone(),
-            config.limits.body_timeout,
-            metrics.clone(),
-            wake.clone(),
-            settle.clone(),
-            status_waiters.clone(),
-            shutdown.clone(),
-        );
-        server
-            .listen(
-                &lane.id,
-                lane.bind,
-                internal_api::router(state),
-                config.limits,
-            )
-            .await?;
-    }
-
-    if let Some(admin) = &config.admin {
-        let state = AdminState::new(
-            &admin.token,
-            store.clone(),
-            config.lanes.iter().map(|lane| lane.id.clone()).collect(),
-            background.clone(),
-            metrics.clone(),
-        );
-        let limits = ConnectionLimits {
-            max_connections: 8,
-            ..config.limits
-        };
-        server
-            .listen("admin", admin.bind, admin_metrics::router(state), limits)
-            .await?;
-    }
-
-    if let (Some(edge), Some(callback)) = (&config.edge, &config.callback) {
-        let central = CentralReview::new(CentralReviewSetup {
-            store: store.clone(),
-            state_dir: &config.state_dir,
-            lanes: &config.lanes,
-            metrics: metrics.clone(),
-            wake: wake.clone(),
-        })
-        .map_err(|error| StartError::Signer("of the central review".into(), error))?;
-        central.attach_status_waiters(status_waiters.clone());
-        let service = edge_api::build(EdgeSetup {
-            config: edge.clone(),
-            state_dir: &config.state_dir,
-            lanes: &config.lanes,
-            host_origin: &callback.origin,
-            store: store.clone(),
-            metrics: metrics.clone(),
-            wake: wake.clone(),
-            hooks: EdgeHooks {
-                review: Some(central.clone()),
-                settle,
-                status_waiters: Some(status_waiters.clone()),
-                ..EdgeHooks::default()
-            },
-            shutdown: shutdown.clone(),
-        })
-        .map_err(StartError::Edge)?;
-        // Finish what nodes have already delivered before anything can expire or be
-        // handed out again (D32). Meanwhile the Host can submit and ask for its jobs.
-        service.recover.await;
-        for task in service.tasks {
-            server.tasks.spawn(task);
+// Invalidate conservatively on deployment changes, including a toolchain
+// replacement under an unchanged environment ID. Never hash signed URLs.
+pub(crate) fn resource_runtime(
+    environments: &std::collections::BTreeMap<String, edge_api::EdgeEnvironment>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for (name, env) in environments {
+        for field in [name, &env.toolchain] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field);
         }
-        server.tasks.spawn(central.clone().run(shutdown.clone()));
-        match &config.central {
-            Some(environments) => {
-                let setup = CentralSetup {
-                    config: environments.clone(),
-                    edge: edge.clone(),
-                    state_dir: config.state_dir.clone(),
-                    metrics: metrics.clone(),
-                    central,
-                    canaries: service.canaries,
-                    packs: service.packs,
-                };
-                server
-                    .tasks
-                    .spawn(central_setup::run(setup, shutdown.clone()));
-            }
-            None => tracing::error!(
-                "PM_VERIFY_CENTRAL_REVIEW is not set; delivered proofs wait and nothing is signed as passed"
-            ),
-        }
-        server
-            .listen("edge", edge.bind, service.router, edge.connection_limits())
-            .await?;
-    }
-
-    server.tasks.spawn(run_reaper(
-        store.clone(),
-        background.clone(),
-        metrics.clone(),
-        wake,
-        status_waiters,
-        shutdown.clone(),
-    ));
-    server.tasks.spawn(run_pruner(
-        store.clone(),
-        signers,
-        config.retention,
-        background.clone(),
-        shutdown.clone(),
-    ));
-    match &config.callback {
-        Some(_) if !config.deliver_quarantine => tracing::warn!(
-            "PM_VERIFY_HOLD_QUARANTINE_NOTICES is set; quarantine notices are stored but not delivered"
-        ),
-        Some(callback) => {
-            let client = QuarantineClient::new(callback).map_err(|_| StartError::Callback)?;
-            server
-                .tasks
-                .spawn(run_outbox(store, client, background, metrics, shutdown));
-        }
-        None => tracing::warn!(
-            "PM_VERIFY_HOST_URL is not set; quarantine notices are stored but not delivered"
-        ),
-    }
-    Ok(server)
-}
-
-/// End expired leases once per second. Also the one place that reports a damaged
-/// database: from then on the store refuses every call, while the process stays up so
-/// that it is not restarted into the same damage over and over.
-async fn run_reaper(
-    store: Store,
-    gate: BlockingGate,
-    metrics: Arc<Metrics>,
-    wake: Arc<Notify>,
-    status_waiters: Arc<StatusWaiters>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    loop {
-        if store.is_damaged() {
-            tracing::error!(
-                "the database is damaged; all work has stopped until it is restored from a backup"
-            );
-            return stopped(&mut shutdown).await;
-        }
-        let pass = {
-            let store = store.clone();
-            gate.run(move || {
-                store
-                    .reap_expired(now_ms(), REAP_BATCH)
-                    .map_err(store_error)
-            })
-            .await
-        };
-        if let Ok(summary) = pass {
-            let ended = summary.requeued.len() + summary.exhausted.len() + summary.timed_out.len();
-            metrics.leases_reaped.add(ended as u64);
-            if !summary.requeued.is_empty() {
-                wake.notify_waiters();
-            }
-            for (_, request_id) in summary.exhausted.iter().chain(&summary.timed_out) {
-                status_waiters.notify_request(request_id);
-            }
-            if ended >= REAP_BATCH as usize && !*shutdown.borrow() {
-                continue;
+        for packs in [&env.base_packs, &env.extension_packs] {
+            digest.update((packs.len() as u64).to_be_bytes());
+            for pack in packs {
+                digest.update((pack.bao_root.len() as u64).to_be_bytes());
+                digest.update(&pack.bao_root);
             }
         }
-        tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            () = tokio::time::sleep(REAP_INTERVAL) => {}
-        }
     }
-}
-
-/// Delete jobs settled longer ago than `retention`, with their receipt files.
-async fn run_pruner(
-    store: Store,
-    signers: Vec<(String, ReceiptSigner)>,
-    retention: Option<Duration>,
-    gate: BlockingGate,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let signers = Arc::new(signers);
-    {
-        let store = store.clone();
-        let _ = gate
-            .run(move || store.sweep_payloads().map_err(store_error))
-            .await;
-    }
-    let Some(retention) = retention else {
-        stopped(&mut shutdown).await;
-        return;
-    };
-    let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
-    let mut pruned_this_cycle = false;
-    loop {
-        let pass = {
-            let (store, signers) = (store.clone(), signers.clone());
-            gate.run(move || {
-                let before = now_ms().saturating_sub(retention_ms);
-                let pruned = store
-                    .prune_settled(before, PRUNE_BATCH)
-                    .map_err(store_error)?;
-                for (lane, request_id) in &pruned {
-                    let Some((_, signer)) = signers.iter().find(|(id, _)| id == lane) else {
-                        continue; // The lane is no longer configured.
-                    };
-                    if let Err(error) = signer.remove(request_id) {
-                        tracing::warn!(lane, %error, "cannot remove an expired receipt");
-                    }
-                }
-                Ok(pruned.len())
-            })
-            .await
-        };
-        if let Ok(n) = pass {
-            if n > 0 {
-                pruned_this_cycle = true;
-            }
-            if n >= PRUNE_BATCH as usize && !*shutdown.borrow() {
-                // Pace catch-up batches so live enqueue/renew traffic keeps the writer
-                // responsive during a large retention backlog drain.
-                tokio::select! {
-                    () = stopped(&mut shutdown) => return,
-                    () = tokio::time::sleep(PRUNE_PACE) => {}
-                }
-                continue;
-            }
-        }
-        if pruned_this_cycle && !*shutdown.borrow() {
-            pruned_this_cycle = false;
-            let store = store.clone();
-            if let Err(error) = gate
-                .run(move || store.optimize().map_err(store_error))
-                .await
-            {
-                tracing::warn!(?error, "PRAGMA optimize failed after prune cycle");
-            }
-        }
-        tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            () = tokio::time::sleep(PRUNE_INTERVAL) => {}
-        }
-    }
+    digest.finalize().into()
 }

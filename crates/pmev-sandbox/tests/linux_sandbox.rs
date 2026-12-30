@@ -101,9 +101,13 @@ struct Job {
 
 impl Job {
     fn new(probe: &str) -> Self {
+        Self::new_in(probe, &std::env::temp_dir())
+    }
+
+    fn new_in(probe: &str, base: &Path) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("pmev-test-{}-{id}", std::process::id()));
+        let dir = base.join(format!("pmev-test-{}-{id}", std::process::id()));
         fs::create_dir_all(dir.join("scratch")).unwrap();
         let program = std::env::current_exe().unwrap();
         let mut limits = Limits::new(256 * MIB, Duration::from_secs(20));
@@ -329,16 +333,15 @@ fn growth_watchdog_fires_below_the_hard_limit() {
 #[test]
 #[ignore = "run by delegated_suite"]
 fn sustained_pressure_is_reported_as_such() {
-    let mut job = Job::new("thrash");
-    // Page cache is charged to whoever reads it first, so drop our own copy.
+    // /tmp can be tmpfs: its pages cannot be reclaimed without swap. Use the
+    // build filesystem and let the sandbox make the first page-cache charges.
+    let exe = std::env::current_exe().unwrap();
+    let mut job = Job::new_in("thrash", exe.parent().unwrap());
     let big = job.dir.join("big");
-    let mut file = fs::File::create(&big).unwrap();
-    for _ in 0..200 {
-        file.write_all(&vec![3u8; MIB as usize]).unwrap();
-    }
-    file.sync_all().unwrap();
-    // SAFETY: valid descriptor; the call is advisory.
-    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    fs::File::create_new(&big)
+        .unwrap()
+        .set_len(200 * MIB)
+        .unwrap();
     job.spec.read_only.push(big.clone());
     job.limits.memory_bytes = 64 * MIB;
     job.limits.scratch_bytes = 8 * MIB;
@@ -402,6 +405,28 @@ fn disk_cannot_be_filled() {
 fn a_single_huge_file_hits_the_file_limit() {
     let report = Job::new("huge file").run().unwrap();
     assert_eq!(killed(&report), Some(KillReason::FileSizeLimit));
+}
+
+fn core_limit() -> (libc::rlim_t, libc::rlim_t) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes a single local rlimit.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+    (limit.rlim_cur, limit.rlim_max)
+}
+
+#[test]
+#[ignore = "run by delegated_suite"]
+fn core_protection_survives_exec_and_is_local_to_the_job() {
+    let before = core_limit();
+    let expected = before.1.min(1);
+    let facts = Job::new("core limits").facts();
+    assert_eq!(facts["core"], format!("{expected},{expected}"));
+    assert_eq!(facts["mask"], "00000000");
+    assert!(facts["reset core"].starts_with("denied"));
+    assert_eq!(core_limit(), before);
 }
 
 #[test]
@@ -615,6 +640,19 @@ fn probe_child() {
     let var = |name: &str| std::env::var(name).unwrap();
     match probe.as_str() {
         "nothing" => {}
+        "core limits" => {
+            let (soft, hard) = core_limit();
+            fact("core", format!("{soft},{hard}"));
+            let mask = fs::read_to_string("/proc/self/coredump_filter").unwrap();
+            fact("mask", mask.trim());
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: setrlimit reads a single local rlimit.
+            let result = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+            syscall("reset core", result.into());
+        }
         "read" => probe_read(),
         "network" => {
             let limit = Duration::from_secs(1);
@@ -661,21 +699,28 @@ fn probe_child() {
             }
         }
         "thrash" => {
-            // Random reads over more than fits make the kernel evict pages still in use.
-            let pages = fs::metadata(var("BIG")).unwrap().len() / 4096;
-            let threads: Vec<std::thread::JoinHandle<()>> = (1..=16u64)
-                .map(|mut state| {
+            // Keep 40 MiB resident under the 64 MiB limit. With 4 KiB
+            // random reads a slow virtual disk can spend the entire test
+            // waiting on I/O without ever charging enough cache to reclaim.
+            // Use disjoint sequential streams so readahead fills the rest.
+            let resident = vec![1u8; 40 * MIB as usize];
+            let bytes = fs::metadata(var("BIG")).unwrap().len();
+            const STREAMS: u64 = 8;
+            let span = bytes / STREAMS;
+            let threads: Vec<std::thread::JoinHandle<()>> = (0..STREAMS)
+                .map(|i| {
                     std::thread::spawn(move || {
                         let file = fs::File::open(var("BIG")).unwrap();
-                        let mut page = [0u8; 4096];
+                        let mut block = vec![0u8; 128 * 1024];
+                        let mut offset = 0;
                         loop {
-                            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                            let at = (state >> 33) % pages * 4096;
-                            file.read_exact_at(&mut page, at).unwrap();
+                            file.read_exact_at(&mut block, i * span + offset).unwrap();
+                            offset = (offset + block.len() as u64) % span;
                         }
                     })
                 })
                 .collect();
+            std::hint::black_box(&resident);
             for thread in threads {
                 thread.join().unwrap();
             }
