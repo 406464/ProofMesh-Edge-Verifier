@@ -54,10 +54,26 @@ pub(super) fn candidate_sql(named: bool) -> String {
             "j.canary_kind IS NULL AND :request IS NULL",
         )
     };
+    scoped_sql(index, scope)
+}
+
+/// Only this mode allows the writer to take an unassigned probe. A normal
+/// named claim always requires a previous reservation.
+fn probe_sql() -> String {
+    scoped_sql(
+        "",
+        "j.request_id = :request AND j.canary_kind = 'draft_probe' AND EXISTS
+             (SELECT 1 FROM canaries c WHERE c.job_id = j.job_id
+               AND (c.worker_id IS NULL OR c.worker_id = :worker))",
+    )
+}
+
+fn scoped_sql(index: &str, scope: &str) -> String {
     format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
-                j.authoritative_attempts, j.last_epoch, j.queue_at_ms
+                j.authoritative_attempts, j.last_epoch, j.queue_at_ms,
+                j.canary_kind IS 'draft_probe'
          FROM jobs j {index}
          WHERE {scope} AND j.state = 'queued' AND j.lane_id = :lane
            AND j.capability = :capability AND j.min_memory_tier = :tier

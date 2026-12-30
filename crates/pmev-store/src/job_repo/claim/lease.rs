@@ -1,7 +1,8 @@
 //! Acquire a lease, optionally charging its start in the same transaction.
 
-use super::candidates::find_candidates;
+use super::candidates::{check_filter, find_candidates};
 use super::claimant;
+use crate::canary_repo::DraftProgress;
 use crate::convert::{after, int, uint};
 use crate::db::{Durability, Store};
 use crate::error::{Result, StoreError};
@@ -10,7 +11,7 @@ use crate::job_repo::transitions::charge_start;
 use crate::job_repo::validation::check_ttl;
 use crate::job_repo::{ClaimFilter, ClaimedJob, Held, JobLease};
 use pmev_contract::edge_v2::LeaseRef;
-use pmev_contract::pm_v1::format_lease_id;
+use pmev_contract::pm_v1::{format_lease_id, DRAFT_CAPABILITY};
 use rusqlite::params;
 
 impl Store {
@@ -34,17 +35,62 @@ impl Store {
         if self.candidates(&filter, now_ms, 1)?.is_empty() {
             return Ok(None);
         }
+        self.claim_filtered(filter, effective_slots, now_ms, None)
+    }
+
+    /// Reserve and lease a named draft probe in one transaction. Recheck
+    /// the judge's progress snapshot and the worker's idle slot under the
+    /// writer lock before consuming stock, including on a retry.
+    pub fn claim_draft_probe(
+        &self,
+        filter: ClaimFilter,
+        expected: &DraftProgress,
+        now_ms: u64,
+    ) -> Result<Option<ClaimedJob>> {
+        check_filter(&filter)?;
+        if filter.trusted
+            || filter.request_id.is_none()
+            || filter.capabilities.as_slice() != [DRAFT_CAPABILITY]
+        {
+            return Err(StoreError::Invalid("invalid draft probe filter"));
+        }
+        self.claim_filtered(filter, 1, now_ms, Some(expected.clone()))
+    }
+
+    fn claim_filtered(
+        &self,
+        filter: ClaimFilter,
+        effective_slots: u32,
+        now_ms: u64,
+        probe: Option<DraftProgress>,
+    ) -> Result<Option<ClaimedJob>> {
         let now = int(now_ms)?;
         let expires_at = after(now_ms, filter.start_ttl_ms)?;
         let policy = self.inner.resources;
-        self.write(Durability::Normal, move |conn, ctx| {
+        let durability = if probe.is_some() {
+            Durability::Full
+        } else {
+            Durability::Normal
+        };
+        self.write(durability, move |conn, ctx| {
             let who = claimant(conn, &filter.worker_id)?;
             if active_lease_count(conn, &filter.worker_id, now)? >= effective_slots {
                 return Ok(None);
             }
-            let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
+            let Some(found) =
+                find_candidates(conn, &filter, &who, policy, now, 1, probe.as_ref())?.pop()
+            else {
                 return Ok(None);
             };
+            if probe.is_some() {
+                // probe_sql required this worker or an unassigned sample.
+                // A previous owner cannot be changed, even to the same id.
+                conn.prepare_cached(
+                    "UPDATE canaries SET worker_id = ?2, assigned_at_ms = ?3
+                     WHERE job_id = ?1 AND worker_id IS NULL",
+                )?
+                .execute(params![found.job_id, filter.worker_id, now])?;
+            }
             Held::fence_expired(conn, &filter.worker_id, now)?;
             let attempt = found.attempts + 1;
             let epoch = found
@@ -122,7 +168,8 @@ impl Store {
         let policy = self.inner.resources;
         self.write(Durability::Normal, move |conn, ctx| {
             let who = claimant(conn, &filter.worker_id)?;
-            let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
+            let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1, None)?.pop()
+            else {
                 return Ok(None);
             };
             Held::fence_expired(conn, &filter.worker_id, now)?;

@@ -1,6 +1,7 @@
 //! Validate claim filters and rank eligible jobs across capabilities and tiers.
 
-use super::{candidate_sql, claimant};
+use super::{candidate_sql, claimant, probe_sql};
+use crate::canary_repo::{probe_claim_allowed, DraftProgress};
 use crate::convert::{check, int, small, uint};
 use crate::dag_repo::{DAG_CAPABILITY, DAG_MODULE_CAPABILITY};
 use crate::db::Store;
@@ -21,12 +22,18 @@ pub(super) fn find_candidates(
     policy: crate::db::ResourcePolicy,
     now: i64,
     limit: u32,
+    probe: Option<&DraftProgress>,
 ) -> Result<Vec<JobCandidate>> {
     let profile = who.resource_profile(policy);
     let mut found = Vec::new();
     let environments = serde_json::to_string(&filter.environment_ids)
         .map_err(|_| StoreError::Invalid("invalid environment_ids"))?;
-    let mut stmt = conn.prepare_cached(&candidate_sql(filter.request_id.is_some()))?;
+    let sql = if probe.is_some() {
+        probe_sql()
+    } else {
+        candidate_sql(filter.request_id.is_some())
+    };
+    let mut stmt = conn.prepare_cached(&sql)?;
     // The center builds a DAG; no worker can take one as a whole.
     for capability in filter.capabilities.iter().filter(|c| *c != DAG_CAPABILITY) {
         for min_memory_tier in MemoryTier::ALL.into_iter().filter(|t| *t <= who.tier) {
@@ -47,6 +54,12 @@ pub(super) fn find_candidates(
                 ":limit": limit,
             })?;
             while let Some(r) = rows.next()? {
+                if r.get::<_, bool>(12)?
+                    && (filter.trusted
+                        || !probe_claim_allowed(conn, r.get(8)?, &filter.worker_id, probe, now)?)
+                {
+                    continue;
+                }
                 let hash = |index| -> Result<u64> { Ok(r.get::<_, i64>(index)? as u64) };
                 found.push(JobCandidate {
                     request_id: r.get(0)?,
@@ -69,7 +82,7 @@ pub(super) fn find_candidates(
     Ok(found)
 }
 
-fn check_filter(filter: &ClaimFilter) -> Result<()> {
+pub(super) fn check_filter(filter: &ClaimFilter) -> Result<()> {
     check(is_valid_identifier(&filter.lane_id), "invalid lane_id")?;
     check(is_valid_worker_id(&filter.worker_id), "invalid worker_id")?;
     check(
@@ -113,6 +126,7 @@ impl Store {
                 self.inner.resources,
                 now,
                 limit.clamp(1, 1_024),
+                None,
             )
         })
     }

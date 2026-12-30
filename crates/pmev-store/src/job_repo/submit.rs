@@ -183,8 +183,14 @@ pub(super) fn apply_report(
                 detail: Some(detail),
             };
             if held.canary && *confirmations > 1 {
-                conclude(conn, ctx, held, &reported, now)?;
-                return Ok(SubmitOutcome::AwaitingConfirmation);
+                let result = conclude(conn, ctx, held, &reported, now)?;
+                // Internal judging is pending in both cases. Match the response
+                // of a regular job in the same capability.
+                return Ok(if held.is_draft() {
+                    result
+                } else {
+                    SubmitOutcome::AwaitingConfirmation
+                });
             }
             let others: i64 = conn
                 .prepare_cached(
