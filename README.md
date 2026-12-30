@@ -1,6 +1,6 @@
 # ProofMesh-Edge-Verifier（pm-aegis）
 
-- [Linux Docker Compose 试验部署](deploy/docker/README.md) 需要 Sysbox，尚待实机验收。默认仍用原生 worker。
+- [Linux Docker Compose 试验部署](deploy/docker/README.md) 使用 runc，要求 Docker Engine 28+ 和 AppArmor 4，尚待实机验收。默认仍用原生 worker。
 
 ProofMesh 的下一代证明验证服务。边缘节点编译证明，中心锁定题面、使用官方 Lean 内核复核，再签发回执。可选接入第二内核，见 [D46](docs/DECISIONS.md)。对上游保持旧 verifier 的接口。
 
