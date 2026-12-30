@@ -170,6 +170,23 @@ impl LeanEngine {
             let report = self.run_draft_target(&run, &prepared, base_lib, source)?;
             (report, None)
         };
+        // Capture the actual target report before classification, including
+        // rejected proofs and interrupted runs. Never measure uploads as Lean.
+        use pmev_contract::metrics::{CompileSample, CompileStop};
+        use pmev_sandbox::outcome::{KillReason, Termination};
+        let _ = control.compile.set(CompileSample {
+            wall_ms: u64::try_from(compile.wall_time.as_millis()).unwrap_or(u64::MAX),
+            peak_bytes: compile.peak_memory_bytes,
+            limit_bytes: compile.memory_limit_bytes,
+            stop: match compile.termination {
+                Termination::Killed(KillReason::MemoryLimit) => CompileStop::MemoryLimit,
+                Termination::Killed(KillReason::Cancelled | KillReason::FileSizeLimit) => {
+                    CompileStop::Other
+                }
+                Termination::Signaled(_) | Termination::Killed(_) => CompileStop::Interrupted,
+                Termination::Exited(_) => CompileStop::Other,
+            },
+        });
         let want = Expectation {
             memory_bytes: run.memory_bytes(),
             lean_version: &toolchain.version,
