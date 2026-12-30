@@ -1,9 +1,9 @@
 use super::{worker_record, HostCapacityWorker, HostStats, HostWorker, WORKER_COLUMNS};
 use crate::{
-    convert::{int, small, uint},
+    convert::{int, parse_enum, small, uint},
     dag_repo::DAG_MODULE_CAPABILITY,
     db::Store,
-    error::Result,
+    error::{Result, StoreError},
     job_repo::LaneStats,
 };
 use rusqlite::params;
@@ -106,9 +106,41 @@ impl Store {
                     active_jobs: uint(r.get("active_jobs")?),
                 });
             }
+            // Read evidence and penalties with the same snapshot as worker
+            // trust and leases. Do not issue a separate query for each row.
+            let mut progress = crate::DraftProgress::load_recent(conn, online)?;
             let mut stmt = conn.prepare_cached(&format!(
                 "WITH pool AS ({HOST_WORKER_LOAD})
                  SELECT w.worker_id, w.member_id, w.cpu_logical_cores, pool.active_lease_count,
+                        w.trust_state, w.custody_failed, w.spot_audit_failed,
+                        w.memory_tier, w.total_ram_mb, w.sandbox_cap_ram_mb,
+                        EXISTS (
+                            SELECT 1 FROM job_leases l INDEXED BY idx_leases_worker_active
+                            JOIN jobs j USING (job_id)
+                            WHERE l.worker_id = w.worker_id AND l.released_at_ms IS NULL
+                              AND l.lease_state IN ('claimed','started','submitted')
+                              AND j.canary_kind = 'draft_probe'
+                        ) AS pending_draft_probe,
+                        (EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.released_at_ms IS NULL AND l.lease_state = 'submitted'
+                              AND l.kproof_sha256 IS NOT NULL
+                         ) OR EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.evidence_rejected_at_ms >= ?7
+                         ) OR EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.hoarded AND l.released_at_ms >= ?7
+                         ) OR EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.fault = 1 AND l.started_at_ms >= ?7
+                              AND l.reported_failure_class IS NOT 'resource_limit'
+                              AND l.ip_prefix_16 <> 'center'
+                         )) AS check_formal_limits,
                         pool.active_jobs, pool.ready, pool.owned
                  FROM pool JOIN workers w ON w.rowid = pool.worker_rowid
                  WHERE pool.seen_at >= ?6
@@ -120,12 +152,25 @@ impl Store {
                 DAG_MODULE_CAPABILITY,
                 idle_lane,
                 since,
-                online
+                online,
+                // A superset of both one-hour claim limit windows.
+                int(now_ms.saturating_sub(86_400_000))?
             ])?;
             while let Some(r) = rows.next()? {
+                let worker_id: String = r.get("worker_id")?;
                 stats.capacity_workers.push(HostCapacityWorker {
-                    worker_id: r.get("worker_id")?,
+                    draft_progress: progress.remove(&worker_id).unwrap_or_default(),
+                    pending_draft_probe: r.get("pending_draft_probe")?,
+                    check_formal_limits: r.get("check_formal_limits")?,
+                    worker_id,
                     member_id: r.get("member_id")?,
+                    trust_state: parse_enum(r.get("trust_state")?)?,
+                    custody_failed: small(r.get("custody_failed")?),
+                    spot_audit_failed: small(r.get("spot_audit_failed")?),
+                    memory_tier: super::MemoryTier::try_from(r.get::<_, u8>("memory_tier")?)
+                        .map_err(|_| StoreError::BadRecord("invalid memory tier".into()))?,
+                    total_ram_mb: small(r.get("total_ram_mb")?),
+                    sandbox_cap_ram_mb: small(r.get("sandbox_cap_ram_mb")?),
                     cpu_logical_cores: u16::try_from(small(r.get("cpu_logical_cores")?))
                         .unwrap_or(u16::MAX),
                     active_lease_count: uint(r.get("active_lease_count")?),

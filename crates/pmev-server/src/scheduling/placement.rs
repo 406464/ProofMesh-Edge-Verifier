@@ -270,6 +270,9 @@ impl Scheduler {
             }
         }
         if found.is_empty() {
+            // Even an empty scan has checked the reserved heads explicitly.
+            // A withdrawn job must not block the next assessment forever.
+            self.state().policy.clear_heads(seekers);
             return Ok(Vec::new());
         }
         let active = self.store.active_allocations(now_ms)?;

@@ -1,6 +1,8 @@
-use super::{now_ms, parse, CanaryDesk, StoreError, TrustRecord, LOG_TARGET};
+use super::{lock, now_ms, parse, CanaryDesk, StoreError, TrustRecord, LOG_TARGET};
 use pmev_scheduler::stealth_canary::{CanaryJudgement, CanaryViolation, DispatchedCanary};
 use pmev_store::{QuarantineOrder, ReportedCanary, WorkerTrust};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 const JUDGED_PER_ROUND: u32 = 256;
 
@@ -33,42 +35,107 @@ pub(crate) fn write_back(record: TrustRecord, trust: &mut WorkerTrust) {
 }
 
 impl CanaryDesk {
-    pub(super) fn judge_all(&self) {
-        let reported = match self.store.reported_canaries(JUDGED_PER_ROUND) {
-            Ok(reported) => reported,
-            Err(_) => {
-                tracing::warn!(target: LOG_TARGET, "cannot list canary results");
+    // Keep blocked reports for the original checker. Make the forgotten
+    // environment visible even after generation or its lane was disabled.
+    fn warn_missing_checkers(&self, environments: &[String]) {
+        {
+            let mut last = lock(&self.last_pending_check);
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
                 return;
             }
-        };
-        for canary in reported {
-            if self.judge(canary).is_err() {
-                tracing::error!(target: LOG_TARGET, "cannot judge a canary");
+            *last = Some(Instant::now());
+        }
+        match self.store.pending_canary_counts() {
+            Ok(pending) => {
+                for (environment, count) in pending {
+                    if environments.binary_search(&environment).is_err() {
+                        tracing::warn!(target: LOG_TARGET, %environment, count,
+                            "submitted canaries await a trusted checker for this environment");
+                    }
+                }
             }
+            Err(_) => tracing::warn!(target: LOG_TARGET, "cannot count pending canaries"),
         }
     }
 
-    fn judge(&self, reported: ReportedCanary) -> Result<(), StoreError> {
+    pub(super) fn judge_all(&self) {
+        // Filter at the store, before LIMIT. A checker-less environment can
+        // retain any number of submitted leases while the other lanes drain.
+        let environments: Vec<_> = lock(&self.entries)
+            .iter()
+            .filter(|(_, entry)| !entry.fingerprint.trim().is_empty())
+            .map(|(environment, _)| environment.clone())
+            .collect();
+        self.warn_missing_checkers(&environments);
+        if environments.is_empty() {
+            return;
+        }
+        let cursor = self.judge_cursor.load(Ordering::Relaxed);
+        let reported =
+            match self
+                .store
+                .reported_canaries_for(&environments, JUDGED_PER_ROUND, cursor)
+            {
+                Ok(reported) => reported,
+                Err(_) => {
+                    tracing::warn!(target: LOG_TARGET, "cannot list canary results");
+                    return;
+                }
+            };
+        let count = reported.len();
+        let mut skipped = 0;
+        for canary in reported {
+            let Some(fingerprint) = self.fingerprint(&canary.environment_id) else {
+                skipped += 1;
+                continue;
+            };
+            if self.judge(canary, &fingerprint).is_err() {
+                skipped += 1;
+                tracing::error!(target: LOG_TARGET, "cannot judge a canary");
+            }
+        }
+        // Settled rows disappear. Step past errors left in the queue to avoid
+        // head-of-line blocking. Never busy-loop on an entirely failed page.
+        // Return to the oldest row after a clean page. A permanently nonzero
+        // offset could starve a recovered row under sustained high load.
+        let next_cursor = if skipped == 0 {
+            0
+        } else {
+            cursor.saturating_add(skipped as u64)
+        };
+        self.judge_cursor.store(next_cursor, Ordering::Relaxed);
+        if count == JUDGED_PER_ROUND as usize && skipped < count {
+            self.judge_poke.notify_one();
+        }
+    }
+
+    fn judge(&self, reported: ReportedCanary, fingerprint: &str) -> Result<(), StoreError> {
+        // Use the job kind, never a parse failure, to choose the ledger.
+        if reported.is_draft_probe {
+            return self.judge_probe(reported, fingerprint);
+        }
         let ReportedCanary {
             canary_id,
             record,
             worker_id,
             member_id,
             outcome,
+            environment_id,
+            lease,
             ..
         } = reported;
         let Some(canary) = parse(&record)
+            .filter(|r| {
+                r.canary_id == canary_id
+                    && r.task.request.request_id == lease.request_id
+                    && r.task.request.environment_id == environment_id
+            })
             .and_then(|record| DispatchedCanary::resume(record, worker_id.clone(), member_id))
         else {
             tracing::error!(target: LOG_TARGET, "a reported canary is damaged and withdrawn");
             return self.store.conclude_canary(&canary_id, now_ms()).map(drop);
         };
-        // Without a checker nobody can say whether the environment is still the same.
-        // The result waits.
-        let Some(fingerprint) = self.fingerprint(&canary.task().request.environment_id) else {
-            return Ok(());
-        };
-        let judgement = canary.judge(outcome, &fingerprint, now_ms());
+        let judgement = canary.judge(outcome, fingerprint, now_ms());
         let counter = match &judgement {
             CanaryJudgement::Caught => &self.metrics.canaries_caught,
             CanaryJudgement::FalsePass(_) => &self.metrics.canaries_false_pass,
