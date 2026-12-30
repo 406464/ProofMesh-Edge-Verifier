@@ -695,7 +695,7 @@ fn malformed_cache_reports_do_no_harm() {
 }
 
 #[test]
-fn legacy_low_peak_t4_stops_after_two_trusted_runs_without_a_promotion() {
+fn legacy_low_peak_t4_stops_after_one_center_confirmation() {
     let rig = Rig::new();
     let mut a = node(1, T4);
     a.trusted = true;
@@ -704,9 +704,10 @@ fn legacy_low_peak_t4_stops_after_two_trusted_runs_without_a_promotion() {
     b.memory_cap_mb = a.memory_cap_mb;
     rig.join(&a);
     rig.join(&b);
+    assert!(rig.plan(&[&a]).is_empty());
     rig.leaf("legacy", "env-a");
     let mut ids = HashSet::new();
-    for (i, worker) in [&b, &a, &a].into_iter().enumerate() {
+    for (i, worker) in [&b, &a].into_iter().enumerate() {
         let claimed = rig.claim(worker, "legacy").unwrap();
         let lease = claimed.lease.lease_ref();
         assert!(ids.insert(lease.lease_id.clone()));
@@ -743,8 +744,36 @@ fn legacy_low_peak_t4_stops_after_two_trusted_runs_without_a_promotion() {
                 rig.now(),
             )
             .unwrap();
-        if i < 2 {
+        if i == 0 {
             assert!(matches!(reply.outcome, SubmitOutcome::Escalated { .. }));
+            assert!(
+                !rig.store
+                    .escalation(LANE, "legacy")
+                    .unwrap()
+                    .unwrap()
+                    .trusted_only
+            );
+            let other = node(3, T4);
+            rig.join(&other);
+            assert!(rig.plan(&[&other]).is_empty());
+            assert_eq!(
+                rig.plan(&[&other, &a]),
+                [(a.worker_id.clone(), "legacy".into())]
+            );
+            // An ineligible offer releases the preference immediately,
+            // even if this center was eligible on the preceding poll.
+            let mut small = a.clone();
+            small.memory_cap_mb = 1_024;
+            assert_eq!(
+                rig.plan(&[&other, &small]),
+                [(other.worker_id.clone(), "legacy".into())]
+            );
+            assert_eq!(
+                rig.plan(&[&other, &a]),
+                [(a.worker_id.clone(), "legacy".into())]
+            );
+            rig.wait(HOLD_MS);
+            assert_eq!(rig.plan(&[&other]), [(other.worker_id, "legacy".into())]);
         } else {
             assert_eq!(
                 reply.outcome,
@@ -756,7 +785,7 @@ fn legacy_low_peak_t4_stops_after_two_trusted_runs_without_a_promotion() {
         }
         rig.wait(31_000);
     }
-    assert_eq!(ids.len(), 3);
+    assert_eq!(ids.len(), 2);
     assert!(rig.claim(&a, "legacy").is_none());
     let job = rig.store.job(LANE, "legacy").unwrap().unwrap();
     assert_eq!((job.attempts, job.oom_escalations), (1, 0));

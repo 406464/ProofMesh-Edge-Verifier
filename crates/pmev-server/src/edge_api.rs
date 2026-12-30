@@ -2623,6 +2623,21 @@ impl Edge {
                 } else {
                     false
                 };
+            if !pending.central
+                && matches!(
+                    report,
+                    WorkerReport::InfraFault {
+                        failure_class: FailureClass::ResourceLimit,
+                        ..
+                    }
+                )
+            {
+                let held = shared
+                    .store
+                    .find_lease(&pending.lease.lease_id)?
+                    .ok_or(EdgeError::STALE)?;
+                resource_effect = Some(shared.scheduler.prefer_center_once(&held));
+            }
             let lease_id = pending.lease.lease_id.clone();
             let submission = Submission {
                 lease: pending.lease,

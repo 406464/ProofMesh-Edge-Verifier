@@ -85,6 +85,15 @@ impl ResourceReport<'_> {
         }
     }
 
+    /// Legacy Lean allocation failures warrant a center check, but do
+    /// not establish sandbox exhaustion or a permanent trust restriction.
+    pub fn low_peak_memory(&self) -> bool {
+        self.evidence == ResourceEvidence::MemoryCap
+            && self.limit_bytes > 0
+            && self.peak_bytes > 0
+            && !self.consistent()
+    }
+
     fn runaway(&self) -> bool {
         matches!(
             self.evidence,
@@ -369,7 +378,10 @@ impl EscalationState {
         let mut escalated = false;
         let mut min_offer_mb = 0;
         let cause = if !believed {
-            if report.trusted && self.trusted_only {
+            if report.trusted
+                && (self.trusted_only
+                    || (report.low_peak_memory() && report.worker_tier.next().is_none()))
+            {
                 Some(TerminalCause::Unverifiable)
             } else {
                 self.unconfirmed = self.unconfirmed.saturating_add(1);
@@ -921,7 +933,7 @@ mod tests {
             duration_ms,
         };
         let cases = [
-            (ResourceEvidence::MemoryCap, GIB, 8 * GIB),
+            (ResourceEvidence::MemoryCap, 0, 8 * GIB),
             (ResourceEvidence::MemoryCap, u64::MAX, 0),
             (stall(19, 60_000), 8 * GIB, 8 * GIB),
             (stall(101, 60_000), 8 * GIB, 8 * GIB),
@@ -945,6 +957,67 @@ mod tests {
         };
         let decision = leaf(T1).observe(&mut ReportBudget::new(), &report, true, 0);
         assert_eq!(decision, retry(T1, T2, false, true));
+    }
+
+    #[test]
+    fn low_peak_memory_max_requests_one_center_check_without_proving_oom() {
+        let mut budget = ReportBudget::new();
+        let edge = ResourceReport {
+            peak_bytes: 9791 * MIB,
+            limit_bytes: 12288 * MIB,
+            ..oom("edge", T4, false)
+        };
+        let center = ResourceReport {
+            trusted: true,
+            member_id: "center",
+            worker_id: "center",
+            ..edge
+        };
+        assert!(edge.low_peak_memory());
+        let mut s = leaf(T4);
+        assert_eq!(
+            s.preview(&budget, &edge, true, 0),
+            (retry(T4, T4, false, false), false)
+        );
+        assert_eq!(s.excluded_members(), ["edge"]);
+        let mut restored = EscalationState::from_json(&s.to_json()).unwrap();
+        assert_eq!(
+            cause(restored.observe(&mut budget, &center, true, 1)),
+            Some(TerminalCause::Unverifiable)
+        );
+        assert_eq!(restored.escalations(), 0);
+
+        // The first center verdict also decides at T4 even without a live
+        // center in the scheduler snapshot. An edge alone never does.
+        let mut offline = leaf(T4);
+        assert_eq!(
+            offline.observe(&mut budget, &edge, false, 0),
+            retry(T4, T4, false, false)
+        );
+        assert_eq!(
+            cause(leaf(T4).observe(&mut budget, &center, false, 0)),
+            Some(TerminalCause::Unverifiable)
+        );
+
+        // Actual center OOM still promotes, even after a suspect edge report.
+        let suspect = ResourceReport {
+            worker_tier: T1,
+            ..edge
+        };
+        for restricted in [false, true] {
+            let mut lower = leaf(T1);
+            if restricted {
+                lower.restrict_to_trusted();
+            }
+            assert_eq!(
+                lower.observe(&mut budget, &suspect, true, 0),
+                retry(T1, T1, restricted, false)
+            );
+            assert_eq!(
+                lower.observe(&mut budget, &oom("center", T1, true), true, 1),
+                retry(T2, T2, restricted, true)
+            );
+        }
     }
 
     #[test]

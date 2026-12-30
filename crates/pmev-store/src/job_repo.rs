@@ -345,6 +345,8 @@ pub struct WaitingJob {
     pub timeout_secs: u32,
     pub priority: u8,
     pub created_at_ms: u64,
+    /// Fences temporary scheduling preferences to the lease that produced them.
+    pub last_epoch: u64,
     pub first_started_at_ms: Option<u64>,
     /// End of the run budget. `None` before the first start.
     pub deadline_ms: Option<u64>,
@@ -816,21 +818,28 @@ impl Held {
         }
     }
 
-    /// The second comparable trusted run is the confirmation. Count actual
-    /// started leases, since a lossless OOM retry refunds its attempt.
-    fn repeated_resource_limit(&self, conn: &Connection) -> Result<bool> {
+    /// Called only for flat retries. A center run decides at the top of the
+    /// ladder, or when independently confirming an edge resource fault. On
+    /// lower tiers allow one comparable center retry for a center-first fault.
+    fn final_resource_limit(&self, conn: &Connection) -> Result<bool> {
         if !self.trusted || !self.is_formal() || self.capability == DAG_MODULE_CAPABILITY {
             return Ok(false);
+        }
+        if self.worker_tier.next().is_none() || !self.escalation_allowed {
+            return Ok(true);
         }
         Ok(conn
             .prepare_cached(
                 "SELECT EXISTS (
                 SELECT 1 FROM job_leases prev JOIN job_leases cur ON cur.job_id = prev.job_id
                 WHERE cur.lease_id = ?1 AND prev.epoch < cur.epoch
-                  AND prev.trusted = 1 AND prev.started_at_ms IS NOT NULL
+                  AND prev.started_at_ms IS NOT NULL
                   AND prev.lease_state IN ('oom_escalated', 'faulted')
                   AND prev.reported_failure_class = 'resource_limit'
-                  AND prev.claim_resource_profile = cur.claim_resource_profile
+                  AND ((prev.trusted = 1 AND prev.claim_resource_profile = cur.claim_resource_profile)
+                    OR (prev.trusted = 0 AND prev.member_id <> cur.member_id COLLATE NOCASE
+                        AND substr(prev.claim_resource_profile, 1, 32)
+                          = substr(cur.claim_resource_profile, 1, 32)))
                   AND prev.worker_tier >= cur.worker_tier
                   AND prev.memory_cap_mb >= cur.memory_cap_mb
             )",
@@ -1971,16 +1980,27 @@ impl Store {
             for index in affected {
                 let job = &mut jobs[index];
                 for ((profile, tier, cap), workers) in &groups {
-                    let allowed: bool = eligible.query_row(
-                        named_params! {
-                            ":job": job.cursor.job_id, ":now": now, ":window": policy.window_ms,
-                            ":profile": profile, ":worker_tier": tier, ":memory_cap": cap,
-                        },
-                        |row| row.get(0),
-                    )?;
-                    if !allowed {
-                        job.backing_off
-                            .extend(workers.iter().map(|s| s.to_string()));
+                    let mut allowed = |worker: Option<&str>| {
+                        eligible.query_row(
+                            named_params! {
+                                ":job": job.cursor.job_id, ":now": now, ":window": policy.window_ms,
+                                ":profile": profile, ":worker_tier": tier, ":memory_cap": cap,
+                                ":worker": worker,
+                            },
+                            |row| row.get::<_, bool>(0),
+                        )
+                    };
+                    // NULL includes every edge worker. If even that history
+                    // is insufficient, the whole group can run. An empty ID
+                    // matches none, leaving only the profile-wide evidence.
+                    if workers.len() > 1 && allowed(None)? {
+                        continue;
+                    }
+                    let all = workers.len() > 1 && !allowed(Some(""))?;
+                    for &worker in workers {
+                        if all || !allowed(Some(worker))? {
+                            job.backing_off.push(worker.to_owned());
+                        }
                     }
                 }
             }
@@ -2148,6 +2168,8 @@ pub(crate) struct Claimant {
 
 impl Claimant {
     fn resource_profile(&self, policy: crate::db::ResourcePolicy) -> Vec<u8> {
+        // resource_backoff.sql compares the fixed 32-byte runtime prefix
+        // separately when an edge and a center run different worker versions.
         [policy.runtime.as_slice(), self.version.as_bytes()].concat()
     }
 }
@@ -2229,7 +2251,7 @@ fn waiting_sql(range: &str) -> String {
                 required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
                 min_memory_tier, infra_oom_escalations, escalation_allowed,
                 trusted_only OR center_only OR authoritative_attempts >= max_attempts,
-                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs
+                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs, last_epoch
          FROM jobs {index}
          WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
            AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
@@ -2264,6 +2286,7 @@ fn append_waiting(
             est_peak_ram_mb: small(r.get(10)?),
             priority: cursor.priority,
             timeout_secs: small(r.get(20)?),
+            last_epoch: uint(r.get(21)?),
             created_at_ms: uint(r.get(2)?),
             deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
             min_tier: tier(r.get(12)?)?,
@@ -3273,7 +3296,7 @@ fn apply_report(
                 || (!escalated
                     && min_tier <= held.worker_tier
                     && min_offer_mb <= held.memory_cap_mb
-                    && held.repeated_resource_limit(conn)?)
+                    && held.final_resource_limit(conn)?)
             {
                 return conclude(conn, ctx, held, &reported, now);
             }
@@ -3354,7 +3377,7 @@ fn apply_report(
             if held.is_final(now)
                 || timeout_final
                 || (*failure_class == FailureClass::ResourceLimit
-                    && held.repeated_resource_limit(conn)?)
+                    && held.final_resource_limit(conn)?)
             {
                 return conclude(conn, ctx, held, &reported, now);
             }
