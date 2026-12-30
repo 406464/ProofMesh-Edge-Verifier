@@ -28,7 +28,7 @@ docker compose logs -f lean worker
 
 Compose 优先使用版本化镜像。镜像尚未发布或无法拉取时可从本仓库自动构建，
 首次编译需要联网、时间和额外磁盘空间。lean 初始化容器从 Lean 官方 GitHub Release
-下载 4.36.0 的 Linux 包，使用发布资产摘要校验，并按试点手册中的固定 SHA-256 校验配置。
+下载 4.36.0 的 Linux 包，使用固定的官方发布资产 SHA-256 校验，并按试点手册中的固定 SHA-256 校验配置。
 它核对中心为 https://proofmesh.goldbach.tech，保留发布配置中的信任根，移除自更新、
 外部导出器路径和 P2P 配置。安装完成后原子移动到 tools 卷，下次复用。
 worker 只读挂载 tools，home 卷持久化状态和 CAS。缺少证书导出器时只接可用的草稿任务。

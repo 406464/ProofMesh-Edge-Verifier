@@ -5,27 +5,31 @@ cd "$(dirname "$0")"
 export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID" PMEV_MEMORY=6g PMEV_VERSION=ci
 printf '%s\n' 'offline-ci-placeholder' >token
 chmod 600 token
-cat >ci.yaml <<EOF
-services:
-  worker:
-    command: ["benchmark"]
-  lean:
-    environment:
-      PMEV_LEAN_DIGEST: "$(cat "$RUNNER_TEMP/digest")"
-EOF
+echo 'services: {worker: {command: ["benchmark"], network_mode: none}}' >ci.yaml
 export COMPOSE_FILE=compose.yaml:ci.yaml
 docker version
 docker compose version
 docker compose config -q
 trap 'docker compose logs --no-color; sudo journalctl -k --grep=apparmor -n 30; docker compose down -v; rm -f token ci.yaml' EXIT
-docker compose build worker
-docker compose up -d --no-build --pull never
+docker compose up -d
 id=$(docker compose ps -aq worker)
 test -n "$id"
 status=$(docker wait "$id")
 docker logs "$id"
 test "$status" = 0
 docker logs "$id" 2>&1 | grep -F 'leanprover/lean4:v4.36.0'
+
+# Run the real startup path without contacting a centre. A failed heartbeat
+# proves the worker got past token loading, configuration and the live probe.
+echo 'services: {worker: {network_mode: none}}' >ci.yaml
+docker compose up -d --pull never --no-build
+for attempt in {1..30}; do
+    logs=$(docker compose logs --no-color worker)
+    if [[ "$logs" == *"heartbeat failed"* ]]; then break; fi
+    sleep 1
+done
+[[ "$logs" == *"heartbeat failed"* && "$logs" != *"offline-ci-placeholder"* ]]
+docker compose stop worker
 
 # Use the existing ignored tests under the same non-root delegation, without
 # starting systemd or adding test binaries to the published worker image.

@@ -5,7 +5,7 @@ RUN cargo build --locked --release -p pmev-worker && strip target/release/pmev-w
 
 FROM build AS tests
 RUN cargo test --locked --release -p pmev-sandbox --test linux_sandbox --no-run \
-    && cp "$(find target/release/deps -type f -name 'linux_sandbox-*' -executable -print -quit)" /linux_sandbox
+    && cp "$(find target/release -type f -name 'linux_sandbox-*' -executable -print -quit)" /linux_sandbox
 FROM scratch AS suite
 COPY --from=tests /linux_sandbox /
 

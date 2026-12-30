@@ -12,13 +12,9 @@ fetch() {
 tmp=$(mktemp -d /tools/.install.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 file=lean-$version-linux.tar.zst
-digest=${PMEV_LEAN_DIGEST:-}
-if [ -z "$digest" ]; then
-fetch "https://api.github.com/repos/leanprover/lean4/releases/tags/v$version" "$tmp/release"
-digest=$(jq -er --arg f "$file" '.assets[] | select(.name==$f) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$tmp/release")
-fi
+digest=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
 fetch "https://github.com/leanprover/lean4/releases/download/v$version/$file" "$tmp/$file"
-echo "${digest#sha256:}  $tmp/$file" | sha256sum -c -
+echo "$digest  $tmp/$file" | sha256sum -c -
 mkdir "$tmp/tree"
 tar --zstd -xf "$tmp/$file" -C "$tmp/tree" --strip-components=1 --no-same-owner
 "$tmp/tree/bin/lean" --version | grep -F "version $version,"
