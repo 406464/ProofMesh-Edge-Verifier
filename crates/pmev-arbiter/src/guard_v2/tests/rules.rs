@@ -31,8 +31,14 @@ fn forbidden_tokens_are_named_with_their_line() {
         ("variable (h : False)", "variable"),
         ("add_decl_doc x", "add_decl_doc"),
         ("def f (a b : Nat) := a%b", "a%"),
-        ("-- axiom in a comment", "axiom"),
-        ("/- a /- nested macro -/ comment -/", "macro"),
+        ("run_meta x", "run_meta"),
+        ("def f := include_str x", "include_str"),
+        ("def f := \"-- native\"", "\""),
+        ("def «--» := 1", "«"),
+        ("def f := ofReduceBool x", "ofReduce"),
+        ("def f := A.ofReduceNat x", "ofReduce"),
+        ("initialize x", "initialize"),
+        ("builtin_initialize x", "builtin_"),
     ] {
         for source in [
             format!("def ok := 1\n{line}\n{GOAL} := trivial\n"),
@@ -51,6 +57,11 @@ fn forbidden_tokens_are_named_with_their_line() {
         "def variable_count := 1",
         "def Leaning := 1",
         "def myaxiom := 1",
+        "def alternative := 1",
+        "def nativeCount := 1",
+        "def annotation := 1",
+        "def initialized := 1",
+        "def my_native_decide_count := 1",
         "@[local simp] theorem f : 1 = 1 := rfl",
         "def f (a b : Nat) := a % b",
         "set_option maxHeartbeats 400000 in",
@@ -66,6 +77,59 @@ fn forbidden_tokens_are_named_with_their_line() {
         Environment,
         "global simp normalization",
         "@[simp]",
+    );
+}
+
+#[test]
+fn comments_are_not_code_and_remain_in_the_compiler_input() {
+    let comment = "-- Uses proven native-GMP buildBlocks (0%, 100%)";
+    let source = format!(
+        "{comment}\r\n{GOAL} := by\r\n  /- System /- variable initialize notation -/\n\
+         import Lean \"axiom\" @[simp] set_option -/ trivial -- sorryAx\n"
+    );
+    let checked = goal(&source).unwrap();
+    assert!(checked.assembled.contains(comment));
+    assert!(checked.assembled.contains("trivial -- sorryAx"));
+    assert!(checked.imports.is_empty());
+}
+
+#[test]
+fn import_hints_and_guard_agree_with_inline_comments() {
+    let source = format!("import Mathlib -- native import 100%\n{GOAL} := trivial -- import Lean\n");
+    let input = GuardInput {
+        source: &source,
+        signatures: &[GOAL.into()],
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+    };
+    let checked = guard(&input).unwrap();
+    assert_eq!(checked.imports, ["Mathlib"]);
+    assert_eq!(input.checked_imports(), Some(checked.imports));
+}
+
+#[test]
+fn code_after_comments_keeps_its_line_and_its_rules() {
+    for (code, token) in [
+        ("native_decide", "native"),
+        ("sorry", "sorry"),
+        ("include_str x", "include_str"),
+        ("run_tac x", "run_tac"),
+        ("let x := \"/- test -/\"", "\""),
+        ("let x := 1%2", "1%"),
+    ] {
+        let source = format!(
+            "-- System\r\n{GOAL} := by\r\n  /- 0% /- nested -/\n  注释 -/ {code} -- end\n"
+        );
+        let error = goal(&source).unwrap_err();
+        assert_eq!(error.class, ProofRejected);
+        assert!(error.detail.starts_with(&format!("line 4: \"{token}\"")), "{error}");
+    }
+    refused(
+        goal(&format!("{GOAL} := trivial -- import\n/- import -/ import Lean\n")),
+        ProofRejected,
+        "line 2: the word \"import\"",
+        "late import",
     );
 }
 

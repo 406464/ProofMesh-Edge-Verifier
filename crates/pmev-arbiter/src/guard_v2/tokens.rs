@@ -25,7 +25,7 @@ fn mask_options(value: &str, errors: &mut Issues) -> String {
     let mut line = 1;
     for (start, keyword) in value.match_indices("set_option") {
         let rest = &value[start + keyword.len()..];
-        if !rest.starts_with(space) {
+        if value[..start].ends_with(ascii_word) || !rest.starts_with(space) {
             continue;
         }
         let Some((name, rest)) = rest.trim_start_matches(space).split_once(space) else {
@@ -63,7 +63,7 @@ fn mask_options(value: &str, errors: &mut Issues) -> String {
     masked
 }
 
-/// Forbidden words, applied to code and comments alike.
+/// Check code after both comment masks agreed, preserving source line numbers.
 pub(super) fn strict_lean_tokens(source: &str) -> Vec<String> {
     let mut errors = Issues::default();
     let masked = mask_options(source, &mut errors).replace("@[local simp]", " ");
@@ -87,7 +87,7 @@ pub(super) fn strict_lean_tokens(source: &str) -> Vec<String> {
             ""
         };
         errors.push(format!(
-            "line {}: \"{token}\" is not allowed in a proof file (code or comment){hint}",
+            "line {}: \"{token}\" is not allowed in proof code{hint}",
             idx + 1
         ));
     }
@@ -98,22 +98,25 @@ fn take_prefix(text: &str, matches: fn(char) -> bool) -> &str {
     &text[..text.find(|c| !matches(c)).unwrap_or(text.len())]
 }
 
-/// First forbidden token of a line. The rules mix substrings, prefixes and whole
-/// words, with ASCII word boundaries even in Unicode source.
+/// Match identifier components separately on each side of a dot. Keep ASCII
+/// boundaries conservative around Unicode notation. A leading numeral does
+/// not start an identifier.
 fn forbidden_token(line: &str) -> Option<&str> {
+    const SYMBOLS: &[&str] = &["\"", "«", "»", "$(", "%[", "@["];
     #[rustfmt::skip]
-    const SUBSTRINGS: &[&str] = &[
-        "\"", "«", "»", "simproc", "builtin_", "native", "bv_decide", "ofReduce", "reduceNat",
-        "reduceBool", "RealWorld", "BaseIO", "include_str", "notation", "polyrith", "initialize",
-        "run_cmd", "run_tac", "run_elab", "run_meta", "by_elab", "unsafe", "sorry", "$(", "%[",
-        "@[", "register_", "declare_", "lcProof", "lcUnreachable", "set_option",
-        "binder_predicate", "unif_hint", "unseal", "compile_inductive", "irreducible_def",
+    const PREFIXES: &[&str] = &[
+        "elab", "macro", "infix", "simproc", "dsimproc", "builtin_", "bv_decide", "ofReduce",
+        "reduceNat", "reduceBool", "unsafe", "sorry", "register_", "declare_", "lcProof",
+        "lcUnreachable",
     ];
     #[rustfmt::skip]
     const WORDS: &[&str] = &[
         "Lean", "System", "IO", "Elab", "Meta", "Lake", "FS", "Process", "EIO", "syntax",
         "attribute", "axiom", "opaque", "partial", "admit", "implemented_by", "extern", "prefix",
-        "postfix", "variable",
+        "postfix", "variable", "_root_", "native", "RealWorld", "BaseIO", "include_str",
+        "notation", "polyrith", "initialize", "run_cmd", "run_tac", "run_elab", "run_meta",
+        "by_elab", "set_option", "binder_predicate", "unif_hint", "unseal", "compile_inductive",
+        "irreducible_def",
     ];
 
     let trimmed = line.trim_start_matches(space);
@@ -125,26 +128,25 @@ fn forbidden_token(line: &str) -> Option<&str> {
             return Some(command);
         }
     }
+    let mut word_end = 0;
     for (i, c) in line.char_indices() {
+        if i < word_end {
+            continue;
+        }
         let rest = &line[i..];
-        if let Some(token) = SUBSTRINGS.iter().find(|s| rest.starts_with(**s)) {
+        if let Some(token) = SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
             return Some(token);
         }
-        if rest
-            .strip_prefix("_root_")
-            .is_some_and(|tail| !tail.starts_with(ascii_word))
-        {
-            return Some("_root_");
-        }
-        if ascii_word(c) && !line[..i].ends_with(ascii_word) {
+        if c.is_ascii_alphabetic() || c == '_' {
             let name = take_prefix(rest, ascii_word);
+            word_end = i + name.len();
             if WORDS.contains(&name) {
                 return Some(name);
             }
-            if let Some(prefix) = ["elab", "macro", "infix"]
-                .into_iter()
-                .find(|p| name.starts_with(p))
-            {
+            if name.starts_with("native_decide") {
+                return Some("native");
+            }
+            if let Some(prefix) = PREFIXES.iter().find(|p| name.starts_with(**p)) {
                 return Some(prefix);
             }
         }

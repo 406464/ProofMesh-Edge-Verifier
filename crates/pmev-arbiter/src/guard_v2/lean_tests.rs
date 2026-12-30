@@ -119,6 +119,12 @@ fn honest_proofs_pass_and_the_frozen_prefix_compiles_alone() {
         ("theorem goal : True := by trivial", &["theorem goal : True"][..]),
         ("/- a /- nested -/ comment -/\r\ntheorem goal : True := trivial -- end\r\n", &["theorem goal : True"]),
         (
+            "-- Uses proven native-GMP buildBlocks (100%)\n\
+             def alternative : Nat := 0 /- notation /- variable -/ System -/\n\
+             theorem goal : True := trivial -- import @[simp] initialize\n",
+            &["theorem goal : True"],
+        ),
+        (
             "import Lib.Helper\n\ntheorem goal : 2 + 2 = 4 := helper\n",
             &["theorem goal : 2 + 2 = 4"],
         ),
