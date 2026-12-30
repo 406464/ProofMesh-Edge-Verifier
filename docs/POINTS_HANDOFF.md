@@ -50,6 +50,8 @@ python3 deploy/scripts/points_handoff.py "$CASE/sealed.sqlite3" "$CASE/window.js
 4. 在本地查看 `window.json` 的 `rows`。按 `id` 对照 `roster` 与 SQLite 的 `uptime_workers`。每笔已付项检查 `ledger_id`、`idempotency_key`、`award`、`user_id` 和 `awarded_score`，另查 `attempt` 中 PMEV 的原裁决。空流水项待继续处理，包含需要 Points 正式拒绝的不健康节点。`balanced` 核对个人累计入账，`debited` 核对同笔算力池扣减，`unreversed` 排除已撤回项。不要按用户合并多台设备。
 5. [核账脚本](../deploy/scripts/points_handoff.py) 要求当前游标对应的 PMEV 重复拒绝和 Host 已付证据同时成立，并核对整窗名单及出资。按窗口当时的预算复算每台设备的金额。只处理当前游标起连续已付的部分。`confirmed` 为本次核准台数，`remaining` 为该窗剩余尾部长度，包含暂不能越过的项。缺少证据、金额偏差、已冲正或出现 `HOLD` 时保持原状，交账本维护者复核。
 
+待付设备同样需要通过余额核对。新成员可以同时没有流水和余额记录。已有流水却缺余额、余额与历史流水不符，或空流水项带有扣池标记时，整窗暂停。请使用与核账脚本同版的 SQL 重新导出，旧版导出的空值无法证明余额一致。
+
 ## 演练与恢复
 
 复核无误后，用同一对快照生成新副本。目录必须不存在，程序不写原库、不向 Points 提交任何请求。命令未成功退出时禁止使用输出目录，即使留下了中间文件。

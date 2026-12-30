@@ -44,7 +44,7 @@ def export(paid=("a1", "a2", "b"), workers=WORKERS):
                    member_login=None, awarded_score=None, target_key=None,
                    policy_id=None, pool_id=None, award=None, original=None,
                    original_roster=None, direct=None, direct_roster=None, attempt=None,
-                   balanced=None, unreversed=True, debited=False)
+                   balanced=True, unreversed=True, debited=False)
         if worker in paid:
             original = claim(worker, member)
             key = original["idempotency_key"]
@@ -201,6 +201,26 @@ class HandoffTest(unittest.TestCase):
     def test_rejection_alone_is_not_a_receipt(self):
         with self.assertRaises(ValueError):
             self.check(export(paid=()), self.stage)
+        self.assertFalse(self.stage.exists())
+
+    def test_pending_worker_must_reconcile_before_any_progress(self):
+        for field, value in (("balanced", False), ("balanced", None),
+                             ("debited", True), ("unreversed", False)):
+            with self.subTest(field=field, value=value):
+                data = export(paid=("a1",))
+                data["rows"][2][field] = value
+                with self.assertRaisesRegex(points_handoff.Hold, "pending worker"):
+                    self.check(data, self.stage)
+                self.assertFalse(self.stage.exists())
+
+    def test_invalid_points_weight_on_ineligible_worker_is_not_ignored(self):
+        with closing(sqlite3.connect(self.snapshot)) as db, db:
+            db.execute("UPDATE uptime_workers SET weight=100000000 "
+                       "WHERE start_ms=? AND worker_id='c'", (START,))
+        data = export()
+        data["roster"][3]["verified_jobs_weighted"] = "100000000"
+        with self.assertRaisesRegex(points_handoff.Hold, "bad local row"):
+            self.check(data, self.stage)
         self.assertFalse(self.stage.exists())
 
     def test_cli_explains_hold_without_revealing_ledger(self):

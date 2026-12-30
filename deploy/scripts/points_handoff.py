@@ -38,7 +38,9 @@ def read_window(db):
     """, (start,)):
         check(worker and user and 0 <= lo < 2**60 and 0 <= hi < 2**60
               and box in (0, 1) and warm in (0, 1)
-              and all(0 <= v < 2**32 for v in (env, timeout, weight)), "bad local row")
+              and all(0 <= v < 2**32 for v in (env, timeout))
+              # Points WorkerReceipt permits 12 digits with 4 decimal places.
+              and 0 <= weight < 10**8, "bad local row")
         count = lo.bit_count() + hi.bit_count()
         # Decimal fields as stored by Points WorkerReceipt.model_dump(mode="json").
         roster.append(dict(worker_id=worker, user_id=user, member_login=user,
@@ -126,6 +128,8 @@ def reconcile(start, index, roster, report):
             if i == end:
                 end += 1
         else:
+            check(row["balanced"] is True and row["unreversed"] is True
+                  and row["debited"] is False, "unverified pending worker")
             check(all(row[k] is None for k in (
                 "original", "award", "original_roster", "awarded_score", "user_id",
                 "member_login", "idempotency_key", "target_key", "policy_id", "pool_id")),

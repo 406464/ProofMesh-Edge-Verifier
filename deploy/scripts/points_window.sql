@@ -23,12 +23,19 @@ WITH win AS (
         'verified_jobs_weighted', (receipt->>'verified_jobs_weighted')::numeric
     ) ORDER BY id COLLATE "C") AS body FROM workers
 ), accounting AS (
-    SELECT b.user_id, b.total_score = sum(c.awarded_score)
-        AND b.compute_score = sum(c.awarded_score) FILTER (WHERE c.pool_id = 'compute_pool')
-        AND b.total_score = b.compute_score + b.solve_score AS balanced
-    FROM pm_points.member_balances b JOIN pm_points.credit_ledger c USING(user_id)
-    WHERE b.user_id IN (SELECT uid FROM workers)
-    GROUP BY b.user_id, b.total_score, b.compute_score, b.solve_score
+    -- Check pending recipients too. A new member may have neither a balance
+    -- nor a ledger yet. An absent balance with past credits is not equivalent.
+    SELECT members.uid AS user_id,
+           CASE WHEN b.user_id IS NULL THEN count(c.ledger_id) = 0
+                ELSE b.total_score = coalesce(sum(c.awarded_score), 0)
+                  AND b.compute_score = coalesce(sum(c.awarded_score)
+                      FILTER (WHERE c.pool_id = 'compute_pool'), 0)
+                  AND b.total_score = b.compute_score + b.solve_score
+           END AS balanced
+    FROM (SELECT DISTINCT uid FROM workers) members
+    LEFT JOIN pm_points.member_balances b ON b.user_id = members.uid
+    LEFT JOIN pm_points.credit_ledger c ON c.user_id = members.uid
+    GROUP BY members.uid, b.user_id, b.total_score, b.compute_score, b.solve_score
 ), evidence AS (
     SELECT w.id, c.ledger_id, c.idempotency_key, c.user_id, c.member_login,
            c.awarded_score, c.target_key, c.policy_id, c.pool_id,
