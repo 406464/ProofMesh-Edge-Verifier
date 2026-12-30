@@ -19,17 +19,17 @@ docker logs "$id"
 test "$status" = 0
 docker logs "$id" 2>&1 | grep -F 'leanprover/lean4:v4.36.0'
 
-# Run the real startup path without contacting a centre. A failed heartbeat
-# proves the worker got past token loading, configuration and the live probe.
+# A first transient offline heartbeat is silent. Verify that the real
+# worker stays up and handles SIGTERM cleanly after native initialization.
 echo 'services: {worker: {network_mode: none}}' >ci.yaml
 docker compose up -d --pull never --no-build
-for attempt in {1..30}; do
-    logs=$(docker compose logs --no-color worker)
-    if [[ "$logs" == *"heartbeat failed"* ]]; then break; fi
-    sleep 1
-done
-[[ "$logs" == *"heartbeat failed"* && "$logs" != *"offline-ci-placeholder"* ]]
-docker compose stop worker
+id=$(docker compose ps -aq worker)
+sleep 5
+test "$(docker inspect -f '{{.State.Running}}' "$id")" = true
+docker compose stop -t 30 worker
+test "$(docker wait "$id")" = 0
+logs=$(docker logs "$id" 2>&1)
+[[ "$logs" != *"offline-ci-placeholder"* ]]
 
 # Use the existing ignored tests under the same non-root delegation, without
 # starting systemd or adding test binaries to the published worker image.
