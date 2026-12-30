@@ -10,7 +10,11 @@ cgroup v2、Landlock 以及可用的非特权用户命名空间。仅支持本�
 [试点手册](../../docs/PILOT_ACCOUNT.md)。在 `deploy/docker/.env` 填入令牌和内存上限。选值不超过总内存一半
 和当前可用内存六成中的较小值。worker 启动要求有效内存至少 7168 MiB，以下示例用 8 GiB。
 
-复制 `.env.example` 为 `.env`，填写以下两项。
+首次在 `deploy/docker` 目录以私有权限创建 `.env`，再填写以下两项。
+
+```bash
+install -m 600 .env.example .env
+```
 
 ```dotenv
 PMEV_TOKEN=替换为你的令牌
@@ -20,7 +24,6 @@ PMEV_MEMORY=8g
 在 `deploy/docker` 目录执行
 
 ```bash
-chmod 600 .env
 docker compose up -d
 docker compose logs -f lean worker
 ```
@@ -55,7 +58,9 @@ PMEV_UID 和 PMEV_GID 指定正整数。已有卷的所有权需与选定用户�
 
 ## 升级与回退
 
-发布者推送 worker-compose-v 开头的版本标签时，Actions 在嵌套验证通过后才把同一镜像发布到 GHCR。
+发布者推送 worker-compose-v 开头的版本标签时，Actions 先从本次 checkout 构建唯一标签的镜像，
+核对运行容器的镜像 ID 与源码 revision，嵌套验证通过后保存这个镜像。发布任务加载后重新核对 ID 和 revision，
+再把同一镜像发布到 GHCR。
 默认镜像版本见 compose.yaml。更新仓库，并在 .env 中按需指定 PMEV_VERSION（不含标签前缀）。
 先等现有任务结束，再执行以下命令。回滚时换回旧版本，保留数据卷。
 

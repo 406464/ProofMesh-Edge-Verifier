@@ -2,19 +2,39 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [[ ${GITHUB_ACTIONS:-} == true && ! -e .env && ! -L .env && ! -e ci.yaml && ! -L ci.yaml ]] || exit 2
-export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID" PMEV_VERSION=ci
+export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+revision=$(git rev-parse HEAD)
+test "$revision" = "$GITHUB_SHA"
+export PMEV_VERSION="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$revision"
+image="ghcr.io/proofmesh-org/pmev-worker:$PMEV_VERSION"
 unset PMEV_TOKEN PMEV_MEMORY
-printf 'PMEV_TOKEN=offline-ci-placeholder\nPMEV_MEMORY=8g\n' >.env
-chmod 600 .env
-echo 'services: {worker: {command: ["benchmark"], network_mode: none}}' >ci.yaml
+(umask 077; printf 'PMEV_TOKEN=offline-ci-placeholder\nPMEV_MEMORY=8g\n' >.env)
+cat >ci.yaml <<'YAML'
+services:
+  worker:
+    command: ["benchmark"]
+    network_mode: none
+    build:
+      labels:
+        org.opencontainers.image.revision: "${GITHUB_SHA}"
+YAML
 export COMPOSE_FILE=compose.yaml:ci.yaml
 docker version
 docker compose version
 docker compose config -q
 trap 'docker compose logs --no-color; sudo journalctl -k --grep=apparmor -n 30; docker compose down -v; rm -f .env ci.yaml' EXIT
-docker compose up -d
+# Seed a stale local tag to exercise the exact-checkout build path.
+docker pull debian:trixie-slim
+docker tag debian:trixie-slim "$image"
+stale_id=$(docker image inspect -f '{{.Id}}' "$image")
+docker compose build --pull worker
+image_id=$(docker image inspect -f '{{.Id}}' "$image")
+test "$image_id" != "$stale_id"
+test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$revision"
+docker compose up -d --pull never --no-build
 id=$(docker compose ps -aq worker)
 test -n "$id"
+test "$(docker inspect -f '{{.Image}}' "$id")" = "$image_id"
 status=$(docker wait "$id")
 docker logs "$id"
 test "$status" = 0
@@ -25,6 +45,7 @@ docker logs "$id" 2>&1 | grep -F 'leanprover/lean4:v4.36.0'
 echo 'services: {worker: {network_mode: none}}' >ci.yaml
 docker compose up -d --pull never --no-build
 id=$(docker compose ps -aq worker)
+test "$(docker inspect -f '{{.Image}}' "$id")" = "$image_id"
 docker exec "$id" sh -ec 'test "$(cat /run/secrets/token)" = offline-ci-placeholder'
 env_config=$(docker inspect -f '{{json .Config.Env}}' "$id")
 [[ "$env_config" != *"offline-ci-placeholder"* ]]
@@ -47,8 +68,13 @@ exec /linux_sandbox --ignored --exact --test-threads=1 \
     timeout_and_cancel_end_the_whole_group
 SH
 chmod +x "$RUNNER_TEMP/suite.sh"
-docker compose run -T --no-deps --rm \
+test "$(docker image inspect -f '{{.Id}}' "$image")" = "$image_id"
+docker compose run -T --pull never --no-deps --rm \
     -v "$RUNNER_TEMP/linux_sandbox:/linux_sandbox:ro" \
     -v "$RUNNER_TEMP/suite.sh:/usr/local/bin/pmev-worker:ro" \
     worker benchmark | tee "$RUNNER_TEMP/report"
 grep -F '5 passed' "$RUNNER_TEMP/report"
+
+# The release job may only save and promote the tested image.
+test "$(docker image inspect -f '{{.Id}}' "$image")" = "$image_id"
+printf 'image=%s\nimage_id=%s\nrevision=%s\n' "$image" "$image_id" "$revision" >> "$GITHUB_OUTPUT"
