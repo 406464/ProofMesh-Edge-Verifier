@@ -1,6 +1,27 @@
+name: pmev
+x-image: &image
+  image: ghcr.io/proofmesh-org/pmev-worker:${PMEV_VERSION:-0.4.0-compose.1}
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  platform: linux/amd64
+
 services:
+  policy:
+    provider:
+      type: "${PWD}/policy.sh"
+  lean:
+    <<: *image
+    entrypoint: ["/bin/sh", "/install-lean.sh"]
+    volumes:
+      - tools:/tools
   worker:
-    image: debian:trixie-slim
+    <<: *image
+    depends_on:
+      policy:
+        condition: service_started
+      lean:
+        condition: service_completed_successfully
     runtime: runc
     cap_drop: [ALL]
     cap_add: [CHOWN, SETUID, SETGID]
@@ -14,15 +35,21 @@ services:
     cgroup: private
     environment:
       HOME: /home/worker
+      PMEV_UID: ${PMEV_UID:-}
+      PMEV_GID: ${PMEV_GID:-}
+      PMEV_REQUIRE_SANDBOX: "1"
     mem_limit: ${PMEV_MEMORY:?set PMEV_MEMORY}
     memswap_limit: ${PMEV_MEMORY:?set PMEV_MEMORY}
     stop_grace_period: 2m
     entrypoint: ["/bin/sh", "/entry.sh"]
     command: ["start"]
+    secrets: [token]
     volumes:
-      - ./entry.sh:/entry.sh:ro
-      - ${PMEV_BIN:?set PMEV_BIN}:/usr/local/bin/pmev-worker:ro
-      - ${PMEV_TOOLS:?set PMEV_TOOLS}:/opt/toolchains:ro
-      - ${PMEV_HOME:?set PMEV_HOME}/config:/home/worker/.config/pmev-worker:ro
-      - ${PMEV_HOME:?set PMEV_HOME}/state:/home/worker/.local/state/pmev-worker
-      - ${PMEV_HOME:?set PMEV_HOME}/cache:/home/worker/.cache/pmev-worker
+      - tools:/tools:ro
+      - home:/home/worker
+secrets:
+  token:
+    file: ./token
+volumes:
+  tools:
+  home:

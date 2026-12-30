@@ -6,10 +6,18 @@ if [ "$(cat /proc/self/attr/current)" != "pmev-worker (enforce)" ]; then
     exit 1
 fi
 
+owner=$(stat -c %u /run/secrets/token)
+group=$(stat -c %g /run/secrets/token)
+uid=${PMEV_UID:-$owner}
+gid=${PMEV_GID:-$group}
+[ "$uid" != 0 ] || uid=1000
+[ "$gid" != 0 ] || gid=1000
+for id in "$uid" "$gid"; do
+    case "$id" in ''|0*|*[!0-9]*) echo "expected positive numeric UID/GID" >&2; exit 2;; esac
+done
 case "${1:-}" in
-    self-check) exec setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs pmev-worker self-check ;;
     start|benchmark) ;;
-    *) echo "expected start, benchmark or self-check" >&2; exit 2 ;;
+    *) exit 2 ;;
 esac
 
 # Only delegate a child of this container's private cgroup. No host mounts.
@@ -27,15 +35,14 @@ mkdir "$cg/worker"
 echo "$$" > "$cg/worker/cgroup.procs"
 echo '+memory +pids' > "$cg/cgroup.subtree_control"
 cd "$cg/worker"
-chown 1000:1000 . cgroup.procs cgroup.threads cgroup.subtree_control
+chown "$uid:$gid" . cgroup.procs cgroup.threads cgroup.subtree_control
+chown "$uid:$gid" "$HOME"
 cd "$HOME"
-
-# Drop privileges before reading configuration, credentials or toolchains.
-exec setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-    /bin/sh -ec '
-        umask 077
-        pmev-worker benchmark
-        if [ "$1" = start ]; then
-            exec pmev-worker start
-        fi
-    ' worker "$1"
+if [ "$1" = start ]; then
+    PMEV_WORKER_TOKEN=$(setpriv --reuid="$owner" --regid="$group" --clear-groups cat /run/secrets/token)
+    [ -n "$PMEV_WORKER_TOKEN" ] || { echo "empty token" >&2; exit 1; }
+    export PMEV_WORKER_TOKEN
+fi
+umask 077
+exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+    pmev-worker "$1" --config /tools/lean-4.36.0/config.json

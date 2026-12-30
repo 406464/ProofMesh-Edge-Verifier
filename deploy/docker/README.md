@@ -1,23 +1,9 @@
 # Linux 边缘节点的 Compose 试验部署
 
-默认仍用原生 worker。容器方案面向 Linux Docker Engine 28+（rootful、无 userns-remap）、
-Compose v2.39.4+、runc、AppArmor 4 和统一 cgroup v2。要求宿主机允许嵌套用户命名空间、
-Landlock 及原生 worker 所需的内核特性。尚未完成实机接单验收。
-
-## 隔离边界
-
-常驻容器只托管一个 worker。每次执行仍走 SandboxRunner 和 linux_ns.rs。
-入口只向非 root worker 委托私有 cgroup 根下的 worker 子树。原生代码用
-clone3(CLONE_INTO_CGROUP) 直接把子进程放进任务组，单独创建 PID、网络、挂载等
-命名空间，按 ExecSpec 绑定只读输入，用 tmpfs 暂存并按清单收回产物。
-超时、取消、内存限制和 OOM 归因仍走 linux_cgroup.rs。不要挂宿主机 cgroup 树或 Docker socket。
-
-Docker 默认策略会挡住创建命名空间、挂载及切换根目录。worker-seccomp.json 是外层
-允许列表，Lean 仍受内层 seccomp 和 Landlock 限制。为让子 PID 命名空间挂载私有
-procfs，systempaths=unconfined 移除了 Docker 默认路径遮罩与只读列表。这会改变
-外层进程可见的系统路径，专用 AppArmor 策略另行限制敏感路径，并非与默认遮罩等价。
-入口检查策略为 enforce，缺失就退出。容器没有 CAP_SYS_ADMIN，AppArmor 中的
-capability sys_admin 只允许内核检查已有的权限，供新用户命名空间内挂载使用。
+默认仍用原生 worker。此方案需要已注册 sysbox-runc 的 Docker Engine、Compose v2、
+统一 cgroup v2、可写的私有 cgroup 根、嵌套用户命名空间及原有 Linux 沙箱所需的内核能力。
+普通 Docker 默认的只读 cgroup 挂载无法用于接单。尚未在 Sysbox 上完成端到端验证。
+不要使用 privileged、宿主机 cgroup 树、Docker socket 或关闭沙箱来解决启动失败。
 
 ## 准备
 
@@ -33,14 +19,12 @@ export PMEV_TOOLS="$HOME/.elan/toolchains"
 export PMEV_MEMORY=8g
 mkdir -p -m 700 "$PMEV_HOME"/config "$PMEV_HOME"/cache "$PMEV_HOME"/state
 cd deploy/docker
-# 在 Docker 宿主机上审阅并加载策略，变更后重新加载
-sudo apparmor_parser -r ./pmev-worker.apparmor
 ```
 
 将已登记的专用节点的 config.json 和 token 放在 PMEV_HOME 下的 config 目录。
 token 权限设为 0600。配置中的 toolchains 保留原键，路径改为 /opt/toolchains 下的实际目录，
-不要使用指向挂载外的符号链接。省略 update_feed_url，关闭 P2P。确认宿主机 UID:GID 与容器内一致，
-1000:1000 可以读取配置和工具链、写入 cache 和 state。
+不要使用指向挂载外的符号链接。省略 update_feed_url，关闭 P2P。确认在 Sysbox 的
+UID 映射下容器内 1000:1000 可以读取配置和工具链、写入 cache 和 state。
 只挂专用目录，不与正在运行的原生节点共享身份或可写缓存。
 
 ## 验收与回退
@@ -59,7 +43,7 @@ self-check 仅检查二进制。启动脚本在私有层级中创建子组，委
 启动后的资源或工具链状态变化仍由原生 worker 处理。检查停止时租约回收及重建后的缓存复用。
 
 容器常驻，任务仍由原生沙箱隔离。内存与内存加 swap 的上限相同，要求宿主机支持
-swap 限额，入口检查容器根 memory.swap.max 为 0。此设置也排除 zram swap，
+swap 限额，运行时核对容器根 memory.swap.max 为 0。此设置也排除 zram swap，
 不修改宿主机。没有测量吞吐或磁盘开销。
 
 停止并移除容器用 `docker compose down`，绑定目录保留。升级需停止后替换二进制并重建容器。
