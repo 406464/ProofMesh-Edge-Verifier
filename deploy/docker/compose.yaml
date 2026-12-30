@@ -43,13 +43,15 @@ services:
     stop_grace_period: 2m
     entrypoint: ["/bin/sh", "/entry.sh"]
     command: ["start"]
-    secrets: [token]
+    secrets:
+      - source: token
+        mode: 0400
     volumes:
       - tools:/tools:ro
       - home:/home/worker
 secrets:
   token:
-    file: ./token
+    environment: PMEV_TOKEN
 volumes:
   tools:
   home:

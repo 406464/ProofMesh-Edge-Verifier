@@ -6,10 +6,9 @@ if [ "$(cat /proc/self/attr/current)" != "pmev-worker (enforce)" ]; then
     exit 1
 fi
 
-owner=$(stat -c %u /run/secrets/token)
-group=$(stat -c %g /run/secrets/token)
-uid=${PMEV_UID:-$owner}
-gid=${PMEV_GID:-$group}
+# Reuse the existing volume owner when migrating from file-based secrets.
+uid=${PMEV_UID:-$(stat -c %u "$HOME")}
+gid=${PMEV_GID:-$(stat -c %g "$HOME")}
 [ "$uid" != 0 ] || uid=1000
 [ "$gid" != 0 ] || gid=1000
 for id in "$uid" "$gid"; do
@@ -39,8 +38,8 @@ chown "$uid:$gid" . cgroup.procs cgroup.threads cgroup.subtree_control
 chown "$uid:$gid" "$HOME"
 cd "$HOME"
 if [ "$1" = start ]; then
-    PMEV_WORKER_TOKEN=$(setpriv --reuid="$owner" --regid="$group" --clear-groups cat /run/secrets/token)
-    [ -n "$PMEV_WORKER_TOKEN" ] || { echo "empty token" >&2; exit 1; }
+    PMEV_WORKER_TOKEN=$(cat /run/secrets/token)
+    [ -n "$PMEV_WORKER_TOKEN" ] || { echo "set PMEV_TOKEN in .env" >&2; exit 1; }
     export PMEV_WORKER_TOKEN
 fi
 umask 077

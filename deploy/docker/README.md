@@ -7,21 +7,27 @@ cgroup v2、Landlock 以及可用的非特权用户命名空间。仅支持本�
 ## 首次启动
 
 从[试点站](https://proofmesh.goldbach.tech/account/tokens)领取专用验证令牌，授权说明见
-[试点手册](../../docs/PILOT_ACCOUNT.md)。在 Bash 下填入令牌和内存上限。选值不超过总内存一半
+[试点手册](../../docs/PILOT_ACCOUNT.md)。在 `deploy/docker/.env` 填入令牌和内存上限。选值不超过总内存一半
 和当前可用内存六成中的较小值。worker 启动要求有效内存至少 7168 MiB，以下示例用 8 GiB。
 
+复制 `.env.example` 为 `.env`，填写以下两项。
+
+```dotenv
+PMEV_TOKEN=替换为你的令牌
+PMEV_MEMORY=8g
+```
+
+在 `deploy/docker` 目录执行
+
 ```bash
-cd deploy/docker
-umask 077
-read -rsp 'Token: ' token_value && printf '%s\n' "$token_value" > token
-unset token_value
-chmod 600 token
-printf 'PMEV_MEMORY=8g\n' > .env
+chmod 600 .env
 docker compose up -d
 docker compose logs -f lean worker
 ```
 
-令牌文件、.env 不进入 Git 或镜像构建上下文。不要将令牌放进命令行或提交给仓库。
+Compose 从 .env 读取 PMEV_TOKEN，作为 Secret 提供给 worker 的 /run/secrets/token。
+.env 不进入 Git 或镜像构建上下文。已导出的同名 shell 变量会覆盖文件值。
+从旧版迁移时将 token 文件内容移到 .env。轮换令牌后执行 `docker compose up -d --force-recreate worker`。
 使用专用节点身份，避免和原生 worker 同时使用同一令牌。
 首次启动会运行本仓库的 policy.sh，使用 sudo 加载 pmev-worker.apparmor，可能提示输入系统密码。
 请先审阅策略和脚本。不会给容器 Docker socket、privileged、CAP_SYS_ADMIN 或宿主机 cgroup 树。
@@ -36,7 +42,7 @@ worker 只读挂载 tools，home 卷持久化状态和 CAS。缺少证书导出�
 ## 启动与隔离
 
 入口只向非 root worker 委托私有 cgroup 子树，禁用容器 swap（含 zram）。
-默认沿用令牌文件的 UID、GID，零值回退为 1000。可在首次启动前通过 .env 的
+默认沿用 home 卷的 UID、GID，新卷默认使用 1000:1000。可在首次启动前通过 .env 的
 PMEV_UID 和 PMEV_GID 指定正整数。已有卷的所有权需与选定用户匹配。
 
 正常启动只运行 start 自带的沙箱及 Lean 版本探测。PMEV_REQUIRE_SANDBOX=1
