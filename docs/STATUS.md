@@ -1,9 +1,5 @@
 # 当前状态
 
-## Docker Compose 试点（2026-12-30）
-
-[部署与回退](../deploy/docker/README.md)。Docker 28.0.4、Compose 2.38.2 的首轮 Actions 已完成镜像构建、策略加载和 Lean 4.36.0 校验，首次沙箱降权被 AppArmor 拒绝，已补充子命名空间降权规则。CI 使用占位令牌，不连接试点中心。实际派单与 GHCR 发布待验收。
-
 ## PR-CAS-3　二轮审计修正（2026-12-30）
 
 - 本轮基于 `9a4477f`，Rust 命令全部在 Linux `a6000` 运行。格式、全工作区全目标 Clippy（警告视为错误）、`xtask check-layers`、独立 worker 构建均通过。普通和构建依赖中的 CAS 只启用默认特性。另跑 publisher 测试，183 通过、3 默认忽略。
@@ -27,6 +23,12 @@
 分支更新至 `2b84ae2`（#57）。在 `a6000` 上通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers`。五包测试采用 `-j 12`、8 个测试线程及 16384 个文件描述符上限，CAS 170、worker 243、server 359、store 198、xtask 39 项通过，合计 1009 项通过、30 项默认忽略、0 失败。本轮未重跑整个工作区。
 
 两套读端均验证了基座签名的 v1 快照 0 和 1，并拒绝扩展密钥签发的 0 号快照。单件原文、普通 Zstd、字典 Zstd、v2 回退和 PMOZ 组的限额回归测试通过。另用带 Lean 头、填充字节 7 的 17 MiB 模拟文件，签名并通过 Bao 校验后解包。19 级产物字节不变，窗口为 8 MiB。未限制的 21 级帧声明 17 MiB 窗口，被读端拒绝。修正后的 21 级发布端输出 16 MiB 窗口，逐字节还原成功。详见 D68。
+
+## 心跳基线与多槽解包回归（2026-12-30）
+
+在 `a6000` 上通过整仓格式检查和全目标 Clippy（`-D warnings`）。store、scheduler、server、worker、CAS 五包测试共 1102 项通过、0 失败、33 项默认忽略，含 SQLite 7→8→7 回退。重排测试位置后再次通过格式、Clippy 和服务端两项积分调度测试。
+
+模拟范围包括用同一 SQLite 库重建调度器、给定 16 GiB / 8 槽和 64 GiB / 64 槽的内存读数、对 256 MiB 结构化组申请解包额度。预热测试通过回环 HTTP 获取签名测试包，降低再恢复工作空间上限，验证同一包可重试成功。未测真实大包解码峰值或物理多机负载。
 
 ## PR-CAS-2　冷热缓存与双版本清单（2026-12-30）
 
@@ -294,3 +296,7 @@ WSL2 x86-64，Rust 1.101.0，临时使用与工具链清单摘要相符的目标
 - 同机计划文件在 Host 拿到旧结果后就会删除，新侧可能来不及读。这类任务记为“未比较”，不能算作一致。
 - 切流前排空旧队列：新服务不认识旧 `request_id`，会返回 404，使相关作业永久故障（D12）。
 - 反向代理放行 `/edge/v2/*`，并按 D9、D10 配置令牌、密钥、环境 ID 与各档位的独立地址。
+
+## Docker Compose 试点（2026-12-30）
+
+[部署与回退](../deploy/docker/README.md)。[Ubuntu 24.04 嵌套沙箱实测](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/actions/runs/52682907240/job/163041065475)已通过冷启动、Lean 4.36.0 benchmark、离线 worker 启停与五项隔离测试。仅支持草稿任务。CI 使用占位令牌，真实派单和 GHCR 标签发布尚未验证。

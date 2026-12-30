@@ -292,7 +292,7 @@ pub enum PrewarmOutcome {
     Downloaded,
     /// Interrupted because a job arrived, host became busy, update paused claims, or shutting down.
     Cancelled,
-    /// Transient network/server failure; caller may back off and retry later.
+    /// Temporary network, server or unpack workspace pressure. Retry after backoff.
     TransientError,
     /// Not applicable or permanently unusable (e.g., no trust root, mismatched toolchain, corrupt).
     Skipped,
@@ -1980,7 +1980,7 @@ impl CacheReporter {
             reported: HashSet::new(),
             packs: HashMap::new(),
             pending: None,
-            want_baseline: false,
+            want_baseline: true,
         }
     }
 
