@@ -180,6 +180,29 @@ fn interrupted_activation_and_rollback_are_reconciled() {
 }
 
 #[test]
+fn heartbeat_cannot_confirm_a_version_after_its_executable_was_replaced() {
+    let mut lab = Lab::new();
+    lab.publish(1, "1.1.0", fixture("1.1.0", "ok"));
+    drop(install(&lab.updater()).unwrap());
+    lab.running = "1.1.0";
+    let updater = lab.updater();
+    assert!(matches!(
+        updater.on_startup().unwrap(),
+        Startup::Probation { .. }
+    ));
+    // Simulate interruption after restoring the binary but before journaling rejection.
+    fs::write(lab.exe(), b"old").unwrap();
+    updater.confirm_startup().unwrap();
+    assert!(updater.load_state().unwrap().pending.is_some());
+    lab.running = "1.0.0";
+    assert_eq!(lab.updater().on_startup().unwrap(), Startup::Normal);
+    assert_eq!(
+        lab.updater().check().unwrap(),
+        Check::PreviouslyFailed(Version::new(1, 1, 0))
+    );
+}
+
+#[test]
 fn newer_manifest_or_other_updater_blocks_stale_activation() {
     let lab = Lab::new();
     lab.publish(1, "1.1.0", fixture("1.1.0", "ok"));
@@ -260,4 +283,130 @@ fn corrupt_state_is_reported_not_ignored() {
     )
     .unwrap();
     assert_err!(updater.on_startup(), UpdateError::TooLarge(_));
+}
+
+#[test]
+fn post_rename_sync_failure_keeps_claims_paused_and_rollback_intact() {
+    let mut lab = lab_with_export();
+    let old_export = installed_component(&lab.exe(), "kproof-export")
+        .unwrap()
+        .unwrap();
+    let new = fixture("1.1.0", "ok");
+    lab.publish_bundle(2, "1.1.0", new.clone(), b"new export");
+    let mut old = lab.updater();
+    old.sync_executable_dir = deny_directory_sync;
+    let activated = install(&old).unwrap();
+    assert_eq!(fs::read(lab.exe()).unwrap(), new);
+    assert!(matches!(
+        activated.durability,
+        Err(UpdateError::Io {
+            context: "sync directory",
+            ..
+        })
+    ));
+    assert!(old.gate.begin_task().unwrap().is_none());
+    let pending = old.load_state().unwrap().pending.unwrap();
+    assert_eq!(pending.starts, 0);
+    assert_eq!(pending.to_sha256, hash_file(&lab.exe()).unwrap());
+    assert_eq!(
+        pending.from_sha256,
+        hash_file(&old.sibling("previous")).unwrap()
+    );
+    assert_eq!(fs::read(old.sibling("previous")).unwrap(), b"old");
+    assert_eq!(fs::read(old_export.program).unwrap(), b"old export");
+    assert_eq!(lab.export().unwrap(), b"new export");
+    assert_eq!(lab.component_sets(), 2);
+    drop(activated);
+
+    lab.running = "1.1.0";
+    let restarted = lab.updater();
+    assert_eq!(
+        restarted.on_startup().unwrap(),
+        Startup::Probation {
+            version: Version::new(1, 1, 0),
+            starts: 1,
+        }
+    );
+    restarted.rollback().unwrap();
+    assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+    assert_eq!(lab.export().unwrap(), b"old export");
+}
+
+fn deny_directory_sync(_: &Path) -> Result<()> {
+    Err(io_err("sync directory")(
+        io::ErrorKind::PermissionDenied.into(),
+    ))
+}
+
+#[test]
+fn persistent_directory_sync_failure_still_exits_and_rejects_after_rollback() {
+    let mut lab = lab_with_export();
+    lab.publish_bundle(2, "1.1.0", fixture("1.1.0", "ok"), b"new export");
+    let mut old = lab.updater();
+    old.sync_executable_dir = deny_directory_sync;
+    let activated = install(&old).unwrap();
+    assert!(activated.durability.is_err());
+    drop(activated);
+
+    lab.running = "1.1.0";
+    let mut running = lab.updater();
+    running.sync_executable_dir = deny_directory_sync;
+    assert!(matches!(
+        running.on_startup().unwrap(),
+        Startup::Probation { .. }
+    ));
+    let rejected = hash_file(&lab.exe()).unwrap();
+    assert_eq!(
+        running.rollback().unwrap(),
+        Startup::RolledBack {
+            failed: Version::new(1, 1, 0),
+            restored: Version::new(1, 0, 0),
+        }
+    );
+    assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+    assert_eq!(lab.export().unwrap(), b"old export");
+    // Even an erroneous callback in the still-running process cannot confirm.
+    running.confirm_startup().unwrap();
+    let state = running.load_state().unwrap();
+    assert_eq!(state.pending.unwrap().to_sha256, rejected);
+    assert_eq!(state.rejected, [rejected]);
+    assert_eq!(lab.component_sets(), 2);
+
+    lab.running = "1.0.0";
+    let restored = lab.updater();
+    assert_eq!(restored.on_startup().unwrap(), Startup::Normal);
+    assert!(restored.load_state().unwrap().pending.is_none());
+    assert_eq!(
+        restored.check().unwrap(),
+        Check::PreviouslyFailed(Version::new(1, 1, 0))
+    );
+    assert_eq!(lab.component_sets(), 1);
+    assert_eq!(lab.export().unwrap(), b"old export");
+}
+
+#[test]
+fn startup_retries_a_rollback_if_the_unsynced_rename_was_lost() {
+    let mut lab = Lab::new();
+    let new = fixture("1.1.0", "ok");
+    lab.publish(1, "1.1.0", new.clone());
+    drop(install(&lab.updater()).unwrap());
+    lab.running = "1.1.0";
+    let mut running = lab.updater();
+    running.sync_executable_dir = deny_directory_sync;
+    running.on_startup().unwrap();
+    assert!(matches!(
+        running.rollback().unwrap(),
+        Startup::RolledBack { .. }
+    ));
+
+    // The journal survived a crash but the executable directory reverted.
+    fs::rename(lab.exe(), running.sibling("previous")).unwrap();
+    fs::write(lab.exe(), new).unwrap();
+    let restarted = lab.updater();
+    assert!(matches!(
+        restarted.on_startup().unwrap(),
+        Startup::RolledBack { .. }
+    ));
+    assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+    assert!(restarted.load_state().unwrap().pending.is_none());
 }
