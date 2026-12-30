@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-export PMEV_MEMORY=6g PMEV_VERSION=ci
+[[ ${GITHUB_ACTIONS:-} == true && ! -e token && ! -L token && ! -e ci.yaml && ! -L ci.yaml ]] || exit 2
+export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID" PMEV_MEMORY=6g PMEV_VERSION=ci
 printf '%s\n' 'offline-ci-placeholder' >token
 chmod 600 token
 echo 'services: {worker: {command: ["benchmark"]}}' >ci.yaml
@@ -9,7 +10,7 @@ export COMPOSE_FILE=compose.yaml:ci.yaml
 docker version
 docker compose version
 docker compose config -q
-trap 'docker compose logs --no-color; sudo journalctl -k --grep=apparmor -n 30; docker compose down -v' EXIT
+trap 'docker compose logs --no-color; sudo journalctl -k --grep=apparmor -n 30; docker compose down -v; rm -f token ci.yaml' EXIT
 docker compose build worker
 docker compose up -d --no-build --pull never
 id=$(docker compose ps -aq worker)
@@ -21,7 +22,7 @@ docker logs "$id" 2>&1 | grep -F 'leanprover/lean4:v4.36.0'
 
 # Use the existing ignored tests under the same non-root delegation, without
 # starting systemd or adding test binaries to the published worker image.
-docker build -f deploy/docker/Dockerfile --target suite --output "type=local,dest=$RUNNER_TEMP" ../..
+docker build -f "$PWD/Dockerfile" --target suite --output "type=local,dest=$RUNNER_TEMP" ../..
 cat > "$RUNNER_TEMP/suite.sh" <<'SH'
 #!/bin/sh
 export PMEV_TEST_WORKER_ENV=pmt_test_only_not_a_real_token
