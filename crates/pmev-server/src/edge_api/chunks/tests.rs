@@ -118,6 +118,37 @@ fn waiting_for_the_server_is_no_stall() {
 }
 
 #[test]
+fn a_slow_upload_gets_four_seconds_from_the_last_new_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let stall = Duration::from_secs(4);
+    let chunks = Chunks::open(dir.path().join("c"), u64::MAX, stall, 0).unwrap();
+    let proof = report('a');
+    let block = vec![1; KPROOF_CHUNK_BYTES as usize];
+    chunks
+        .begin("a", sender("w1"), &proof, 0, |_| true)
+        .unwrap();
+
+    // A transfer can outlive the initial deadline. Each chunk arrives before
+    // the preceding deadline, even the last one at 4.8 s.
+    for (index, now) in [(0, 1_600), (1, 3_200), (2, 4_800)] {
+        assert_eq!(chunks.time_left_ms("a", now), Some(2_400));
+        let bytes = &block[..proof.chunk_len(index).unwrap() as usize];
+        chunks
+            .put("a", &proof, index, part(dir.path(), bytes), now)
+            .unwrap();
+        assert_eq!(chunks.time_left_ms("a", now), Some(4_000));
+    }
+
+    // Repeating the last chunk with 1 ms left cannot move the deadline.
+    chunks
+        .put("a", &proof, 2, part(dir.path(), &block[..1]), 8_799)
+        .unwrap();
+    assert_eq!(chunks.time_left_ms("a", 8_799), Some(1));
+    assert_eq!(chunks.time_left_ms("a", 8_800), Some(0));
+    assert_eq!(chunks.time_left_ms("a", 8_801), Some(0));
+}
+
+#[test]
 fn only_new_chunks_give_an_upload_more_time() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
