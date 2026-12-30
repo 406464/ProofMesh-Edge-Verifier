@@ -1,7 +1,16 @@
 services:
   worker:
     image: debian:trixie-slim
-    runtime: sysbox-runc
+    runtime: runc
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges=true
+      - writable-cgroups=true
+      - seccomp=./worker-seccomp.json
+      # The child mounts its own procfs. Require the replacement path policy.
+      - apparmor=pmev-worker
+      - systempaths=unconfined
     cgroup: private
     environment:
       HOME: /home/worker
