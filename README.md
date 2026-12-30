@@ -33,3 +33,5 @@ cargo run -p xtask -- check-layers
 启用前确认 Points 以 Host 认证的 `member_id` 同时作为 `user_id` 和 `member_login`。从启用时开始采样，每个 UTC 整点和半点结算上一窗口。缺失的心跳按离线计。节点健康、工作量权重和重试规则见 [D67](docs/DECISIONS.md#d67-验证机半小时积分结算)。
 
 若日志持续出现 `Points settlement pending`，检查服务可用性、服务密钥、算力池余额和名单一致性。服务恢复后按原顺序补交。HTTP 409 或名单超过 2000 台需人工核对。请保留原 SQLite 库及 WAL，不要重置游标、拆分名单或更换幂等键。
+
+与 Host 代发交接时，同一账本的同一 UTC 半小时只能由一方申报。若已发生重叠，先按[积分交接与冲突恢复](docs/POINTS_HANDOFF.md)核对原流水和完整名单。`REJECTED_TARGET_ALREADY_SETTLED` 不能单独作为已付款证明。
