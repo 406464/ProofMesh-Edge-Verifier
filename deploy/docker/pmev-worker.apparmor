@@ -8,6 +8,8 @@ profile pmev-worker flags=(attach_disconnected,mediate_deleted) {
   capability chown,
   capability setgid,
   capability setuid,
+  # PR_CAPBSET_DROP inside the child user namespace, before exec.
+  capability setpcap,
   # Mounts and hostname changes require privileges in the new user namespace.
   capability sys_admin,
   capability sys_chroot,

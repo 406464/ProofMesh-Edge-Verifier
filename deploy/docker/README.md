@@ -1,50 +1,63 @@
-# Linux 边缘节点的 Compose 试验部署
+# 用 Compose 加入 PMEV 试点
 
-默认仍用原生 worker。此方案需要已注册 sysbox-runc 的 Docker Engine、Compose v2、
-统一 cgroup v2、可写的私有 cgroup 根、嵌套用户命名空间及原有 Linux 沙箱所需的内核能力。
-普通 Docker 默认的只读 cgroup 挂载无法用于接单。尚未在 Sysbox 上完成端到端验证。
-不要使用 privileged、宿主机 cgroup 树、Docker socket 或关闭沙箱来解决启动失败。
+在 Linux x86-64 宿主机上，从完整仓库进入 `deploy/docker`。需要 rootful Docker Engine 28+
+（runc，未开启 userns-remap）、支持本地 provider 的 Compose、AppArmor 4 和 apparmor_parser、
+cgroup v2、Landlock 以及可用的非特权用户命名空间。仅支持本机 Docker，远程 context 不适用。
 
-## 准备
+## 首次启动
 
-使用专用试点节点和独立目录。先从仓库根目录构建，或将 PMEV_BIN 指向已验签、
-与容器架构和 glibc 兼容的 Linux 发行二进制。示例内存值仅适用于总内存至少 16 GiB、
-可用内存至少 14 GiB 的机器。自行下调至不超过总量一半和可用量六成中的较小值。
+从[试点站](https://proofmesh.goldbach.tech/account/tokens)领取专用验证令牌，授权说明见
+[试点手册](../../docs/PILOT_ACCOUNT.md)。在 Bash 下填入令牌和内存上限。选值不超过总内存一半
+和当前可用内存六成中的较小值。以下示例用 6 GiB。
 
-```sh
-cargo build --locked --release -p pmev-worker
-export PMEV_BIN="$PWD/target/release/pmev-worker"
-export PMEV_HOME="$HOME/.local/share/pmev-compose"
-export PMEV_TOOLS="$HOME/.elan/toolchains"
-export PMEV_MEMORY=8g
-mkdir -p -m 700 "$PMEV_HOME"/config "$PMEV_HOME"/cache "$PMEV_HOME"/state
+```bash
 cd deploy/docker
+umask 077
+read -rsp 'Token: ' token_value && printf '%s\n' "$token_value" > token
+unset token_value
+chmod 600 token
+printf 'PMEV_MEMORY=6g\n' > .env
+docker compose up -d
+docker compose logs -f lean worker
 ```
 
-将已登记的专用节点的 config.json 和 token 放在 PMEV_HOME 下的 config 目录。
-token 权限设为 0600。配置中的 toolchains 保留原键，路径改为 /opt/toolchains 下的实际目录，
-不要使用指向挂载外的符号链接。省略 update_feed_url，关闭 P2P。确认在 Sysbox 的
-UID 映射下容器内 1000:1000 可以读取配置和工具链、写入 cache 和 state。
-只挂专用目录，不与正在运行的原生节点共享身份或可写缓存。
+令牌文件、.env 不进入 Git 或镜像构建上下文。不要将令牌放进命令行或提交给仓库。
+使用专用节点身份，避免和原生 worker 同时使用同一令牌。
+首次启动会运行本仓库的 policy.sh，使用 sudo 加载 pmev-worker.apparmor，可能提示输入系统密码。
+请先审阅策略和脚本。不会给容器 Docker socket、privileged、CAP_SYS_ADMIN 或宿主机 cgroup 树。
 
-## 验收与回退
+Compose 优先使用版本化镜像。镜像尚未发布或无法拉取时可从本仓库自动构建，
+首次编译需要联网、时间和额外磁盘空间。lean 初始化容器从 Lean 官方 GitHub Release
+下载 4.36.0 的 Linux 包，使用发布资产摘要校验，并按试点手册中的固定 SHA-256 校验配置。
+它核对中心为 https://proofmesh.goldbach.tech，保留发布配置中的信任根，移除自更新、
+外部导出器路径和 P2P 配置。安装完成后原子移动到 tools 卷，下次复用。
+worker 只读挂载 tools，home 卷持久化状态和 CAS。缺少证书导出器时只接可用的草稿任务。
 
-```sh
-docker compose config --quiet
-docker compose run --rm worker self-check
-docker compose run --rm worker benchmark
-docker compose up -d worker
-docker compose logs -f worker
+## 启动与隔离
+
+入口只向非 root worker 委托私有 cgroup 子树，禁用容器 swap（含 zram）。
+默认沿用令牌文件的 UID、GID，零值回退为 1000。可在首次启动前通过 .env 的
+PMEV_UID 和 PMEV_GID 指定正整数。已有卷的所有权需与选定用户匹配。
+
+正常启动只运行 start 自带的沙箱及 Lean 版本探测。PMEV_REQUIRE_SANDBOX=1
+让无可用能力的 Docker 节点直接退出，原生部署默认行为保持不变。
+每次执行由 PMEV 创建任务 cgroup 和独立命名空间，保留 Landlock、任务 seccomp、
+资源限制和整组取消。外层 worker-seccomp.json 允许建沙箱所需的系统调用。
+为了挂载私有 procfs，systempaths=unconfined 移除 Docker 默认路径遮罩与只读列表，
+改用专用 AppArmor 规则限制敏感路径。两者覆盖不同，入口检查策略必须处于 enforce 模式。
+遇到策略、内核或委托错误请检查日志，勿关闭安全检查。
+
+## 升级与回退
+
+发布者推送 worker-compose-v 开头的版本标签时，Actions 在嵌套验证通过后才把同一镜像发布到 GHCR。
+默认镜像版本见 compose.yaml。更新仓库，并在 .env 中按需指定 PMEV_VERSION（不含标签前缀）。
+先等现有任务结束，再执行以下命令。回滚时换回旧版本，保留数据卷。
+
+```bash
+docker compose pull worker
+docker compose up -d
 ```
 
-self-check 仅检查二进制。启动脚本在私有层级中创建子组，委托给非 root 用户，
-每次 start 前运行原生 benchmark。至少一个工具链成功才继续。核对输出覆盖所需版本，
-再在试点中心确认实际领取并交回一项已知任务。仅显示在线不足以通过验收。
-启动后的资源或工具链状态变化仍由原生 worker 处理。检查停止时租约回收及重建后的缓存复用。
-
-容器常驻，任务仍由原生沙箱隔离。内存与内存加 swap 的上限相同，要求宿主机支持
-swap 限额，运行时核对容器根 memory.swap.max 为 0。此设置也排除 zram swap，
-不修改宿主机。没有测量吞吐或磁盘开销。
-
-停止并移除容器用 `docker compose down`，绑定目录保留。升级需停止后替换二进制并重建容器。
-若委托、内核能力或权限不满足，停止容器后按原生方式运行，恢复宿主机工具链路径。
+本地源码试验可用 `docker compose up -d --build`。停止用 `docker compose down`，
+不加 -v。停止不会卸载宿主机策略。在确认没有其他节点使用它后，
+可运行 `sudo apparmor_parser -R ./pmev-worker.apparmor` 卸载。

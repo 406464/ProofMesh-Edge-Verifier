@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: bash deploy/docker/ci.sh
       - if: startsWith(github.ref, 'refs/tags/worker-compose-v')
         run: docker save ghcr.io/proofmesh-org/pmev-worker:ci > "${RUNNER_TEMP}/worker.tar"

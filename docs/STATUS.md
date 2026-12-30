@@ -1,5 +1,9 @@
 # 当前状态
 
+## Docker Compose 试点（2026-12-30）
+
+[部署与回退](../deploy/docker/README.md)。Docker 28.0.4、Compose 2.38.2 的首轮 Actions 已完成镜像构建、策略加载和 Lean 4.36.0 校验，首次沙箱降权被 AppArmor 拒绝，已补充子命名空间降权规则。CI 使用占位令牌，不连接试点中心。实际派单与 GHCR 发布待验收。
+
 ## PR-CAS-3　二轮审计修正（2026-12-30）
 
 - 本轮基于 `9a4477f`，Rust 命令全部在 Linux `a6000` 运行。格式、全工作区全目标 Clippy（警告视为错误）、`xtask check-layers`、独立 worker 构建均通过。普通和构建依赖中的 CAS 只启用默认特性。另跑 publisher 测试，183 通过、3 默认忽略。
