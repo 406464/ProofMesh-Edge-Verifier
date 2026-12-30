@@ -78,6 +78,7 @@ impl Store {
                         total_slots: busy_slots,
                         workers: Vec::new(),
                         capacity_workers: Vec::new(),
+                        reservations: Default::default(),
                     })
                 },
             )?;
@@ -106,11 +107,28 @@ impl Store {
                     active_jobs: uint(r.get("active_jobs")?),
                 });
             }
-            // Read evidence and penalties with the same snapshot as worker
-            // trust and leases. Do not issue a separate query for each row.
-            let mut progress = crate::DraftProgress::load_recent(conn, online)?;
-            let mut stmt = conn.prepare_cached(&format!(
-                "WITH pool AS ({HOST_WORKER_LOAD})
+            stats.capacity_workers =
+                capacity_workers(conn, lane_id, idle_lane, now, since, online)?;
+            stats.reservations = crate::admission::reservations(conn, now)?;
+            Ok(stats)
+        })
+    }
+}
+
+pub(crate) fn capacity_workers(
+    conn: &rusqlite::Connection,
+    lane_id: &str,
+    idle_lane: &str,
+    now: i64,
+    since: i64,
+    online: i64,
+) -> Result<Vec<HostCapacityWorker>> {
+    let mut workers = Vec::new();
+    // Read evidence and penalties with the same snapshot as worker
+    // trust and leases. Do not issue a separate query for each row.
+    let mut progress = crate::DraftProgress::load_recent(conn, online)?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH pool AS ({HOST_WORKER_LOAD})
                  SELECT w.worker_id, w.member_id, w.cpu_logical_cores, pool.active_lease_count,
                         w.trust_state, w.custody_failed, w.spot_audit_failed,
                         w.memory_tier, w.total_ram_mb, w.sandbox_cap_ram_mb,
@@ -145,41 +163,39 @@ impl Store {
                  FROM pool JOIN workers w ON w.rowid = pool.worker_rowid
                  WHERE pool.seen_at >= ?6
                  ORDER BY pool.seen_at DESC, pool.worker_rowid DESC"
-            ))?;
-            let mut rows = stmt.query(params![
-                lane_id,
-                now,
-                DAG_MODULE_CAPABILITY,
-                idle_lane,
-                since,
-                online,
-                // A superset of both one-hour claim limit windows.
-                int(now_ms.saturating_sub(86_400_000))?
-            ])?;
-            while let Some(r) = rows.next()? {
-                let worker_id: String = r.get("worker_id")?;
-                stats.capacity_workers.push(HostCapacityWorker {
-                    draft_progress: progress.remove(&worker_id).unwrap_or_default(),
-                    pending_draft_probe: r.get("pending_draft_probe")?,
-                    check_formal_limits: r.get("check_formal_limits")?,
-                    worker_id,
-                    member_id: r.get("member_id")?,
-                    trust_state: parse_enum(r.get("trust_state")?)?,
-                    custody_failed: small(r.get("custody_failed")?),
-                    spot_audit_failed: small(r.get("spot_audit_failed")?),
-                    memory_tier: super::MemoryTier::try_from(r.get::<_, u8>("memory_tier")?)
-                        .map_err(|_| StoreError::BadRecord("invalid memory tier".into()))?,
-                    total_ram_mb: small(r.get("total_ram_mb")?),
-                    sandbox_cap_ram_mb: small(r.get("sandbox_cap_ram_mb")?),
-                    cpu_logical_cores: u16::try_from(small(r.get("cpu_logical_cores")?))
-                        .unwrap_or(u16::MAX),
-                    active_lease_count: uint(r.get("active_lease_count")?),
-                    active_jobs: uint(r.get("active_jobs")?),
-                    ready: r.get("ready")?,
-                    owned: r.get("owned")?,
-                });
-            }
-            Ok(stats)
-        })
+    ))?;
+    let mut rows = stmt.query(params![
+        lane_id,
+        now,
+        DAG_MODULE_CAPABILITY,
+        idle_lane,
+        since,
+        online,
+        // A superset of both one-hour claim limit windows.
+        now.saturating_sub(86_400_000).max(0)
+    ])?;
+    while let Some(r) = rows.next()? {
+        let worker_id: String = r.get("worker_id")?;
+        workers.push(HostCapacityWorker {
+            draft_progress: progress.remove(&worker_id).unwrap_or_default(),
+            pending_draft_probe: r.get("pending_draft_probe")?,
+            check_formal_limits: r.get("check_formal_limits")?,
+            worker_id,
+            member_id: r.get("member_id")?,
+            trust_state: parse_enum(r.get("trust_state")?)?,
+            custody_failed: small(r.get("custody_failed")?),
+            spot_audit_failed: small(r.get("spot_audit_failed")?),
+            memory_tier: super::MemoryTier::try_from(r.get::<_, u8>("memory_tier")?)
+                .map_err(|_| StoreError::BadRecord("invalid memory tier".into()))?,
+            total_ram_mb: small(r.get("total_ram_mb")?),
+            sandbox_cap_ram_mb: small(r.get("sandbox_cap_ram_mb")?),
+            cpu_logical_cores: u16::try_from(small(r.get("cpu_logical_cores")?))
+                .unwrap_or(u16::MAX),
+            active_lease_count: uint(r.get("active_lease_count")?),
+            active_jobs: uint(r.get("active_jobs")?),
+            ready: r.get("ready")?,
+            owned: r.get("owned")?,
+        });
     }
+    Ok(workers)
 }

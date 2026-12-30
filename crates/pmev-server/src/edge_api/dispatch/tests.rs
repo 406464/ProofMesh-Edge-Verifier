@@ -89,6 +89,8 @@ fn enter_with_permissions(
     probe.negative = queue.turns.enter(&worker, &probe, now);
     let (reply, rx) = oneshot::channel();
     let demand = Arc::new(Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: worker.clone(),
         filters,
         trusted: false,

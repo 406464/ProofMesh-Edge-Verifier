@@ -1,6 +1,6 @@
 //! Bounded, demand-driven admission for the ordinary draft pool. Formal
 //! reputation and the signed-origin inventory never consume these samples.
-mod sample;
+pub(super) mod sample;
 mod verdict;
 
 use super::{
@@ -33,6 +33,8 @@ pub(super) struct Stock {
     reset: Notify,
     ready: Notify,
     ready_kinds: AtomicU8,
+    /// At most one background request per polarity, even across short polls.
+    formal_requests: AtomicU8,
 }
 
 impl Stock {
@@ -139,7 +141,7 @@ pub(in crate::edge_api) fn gate_drafts(
     })
 }
 
-fn scope(environment: &str, fingerprint: &str) -> String {
+pub(super) fn scope(environment: &str, fingerprint: &str) -> String {
     crate::edge_api::sha256_hex(format!("draft-v1\n{environment}\n{fingerprint}").as_bytes())
 }
 
@@ -161,6 +163,7 @@ impl CanaryDesk {
                 reset: Notify::new(),
                 ready: Notify::new(),
                 ready_kinds: AtomicU8::new(0),
+                formal_requests: AtomicU8::new(0),
             });
             self.publish_scope(&lock(&self.entries));
         }
@@ -179,6 +182,7 @@ impl CanaryDesk {
             entry.is_some_and(|e| !slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &e.slot)));
         if old != current {
             *lock(&draft.waiting) = Default::default();
+            draft.formal_requests.store(0, Ordering::Release);
             if let Some(current) = current {
                 self.capacity_reports.set_draft_scope(current);
             } else {
@@ -202,32 +206,48 @@ impl CanaryDesk {
             stopped(&mut stop).await;
             return;
         };
-        let mut retry = [None; 2];
-        let mut delay = [1u64; 2];
+        let mut retry = [None; 4];
+        let mut delay = [1u64; 4];
         loop {
             let next = retry.iter().flatten().copied().min();
             tokio::select! {
                 biased;
                 () = stopped(&mut stop) => return,
                 () = stock.reset.notified() => {
-                    retry = [None; 2];
-                    delay = [1; 2];
+                    retry = [None; 4];
+                    delay = [1; 4];
                 }
                 () = stock.refill.notified() => {}
                 () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
             }
-            for negative in [true, false] {
-                let index = usize::from(negative);
+            for index in [1, 0, 2, 3] {
+                let negative = index & 1 != 0;
+                let formal = index >= 2;
                 if retry[index].is_some_and(|at| at > Instant::now()) {
                     continue;
                 }
                 retry[index] = None;
-                if stock.target(negative) == 0 {
+                let wanted = if formal {
+                    stock
+                        .formal_requests
+                        .fetch_and(!(1 << index), Ordering::AcqRel)
+                        & (1 << index)
+                        != 0
+                } else {
+                    stock.target(negative) != 0
+                };
+                if !wanted {
                     delay[index] = 1;
                     continue;
                 }
                 let desk = self.clone();
-                let fill = tokio::task::spawn_blocking(move || desk.fill_draft(negative));
+                let fill = tokio::task::spawn_blocking(move || {
+                    if formal {
+                        desk.fill_formal_probe(negative)
+                    } else {
+                        desk.fill_draft(negative)
+                    }
+                });
                 let result = tokio::select! {
                     () = stopped(&mut stop) => return,
                     result = fill => result,
@@ -235,15 +255,20 @@ impl CanaryDesk {
                 match result {
                     Ok(Ok(Some(count))) => {
                         delay[index] = 1;
+                        if formal {
+                            continue;
+                        }
                         stock.signal(1 << index);
                         if stock.target(negative) > count {
                             stock.refill.notify_one();
                         }
                     }
                     _ => {
-                        self.metrics.draft_probes_deferred.add(1);
+                        if !formal {
+                            self.metrics.draft_probes_deferred.add(1);
+                        }
                         if delay[index] == 1 {
-                            tracing::warn!(environment = %stock.environment, "draft sample unavailable, will retry on demand");
+                            tracing::warn!(environment = %stock.environment, formal, "admission sample unavailable, will retry on demand");
                         }
                         retry[index] = Some(Instant::now() + Duration::from_secs(delay[index]));
                         delay[index] = (delay[index] * 2).min(60);
@@ -251,6 +276,58 @@ impl CanaryDesk {
                 }
             }
         }
+    }
+
+    pub(super) fn request_formal_probe(&self, negative: bool) {
+        if let Some(stock) = &self.draft {
+            let bit = 1 << (2 + usize::from(negative));
+            if stock.formal_requests.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                stock.refill.notify_one();
+            }
+        }
+    }
+
+    fn fill_formal_probe(&self, negative: bool) -> Result<Option<usize>, StoreError> {
+        let Some(stock) = &self.draft else {
+            return Ok(None);
+        };
+        let env = &stock.environment;
+        let Some(draft_scope) = self.capacity_reports.draft_scope() else {
+            return Ok(None);
+        };
+        let current = super::formal_scope(&draft_scope);
+        if self
+            .store
+            .formal_probe_sample(None, env, &current, negative)?
+            .is_some()
+        {
+            return Ok(Some(1));
+        }
+        let Some(slot) = lock(&stock.checker).clone() else {
+            return Ok(None);
+        };
+        let exercise = {
+            let mut checker = lock(&slot);
+            let exercise = sample::make_for(env, checker.as_mut(), negative, &current, true);
+            let fingerprint = checker.environment_fingerprint();
+            let mut entries = lock(&self.entries);
+            let Some(entry) = entries.get_mut(env).filter(|e| Arc::ptr_eq(&e.slot, &slot)) else {
+                return Ok(None);
+            };
+            if fingerprint != entry.fingerprint {
+                entry.fingerprint = fingerprint;
+                self.publish_scope(&entries);
+                return Ok(None);
+            }
+            exercise
+        };
+        let Some(exercise) = exercise else {
+            return Ok(None);
+        };
+        if self.capacity_reports.draft_scope().as_ref() != Some(&draft_scope) {
+            return Ok(None);
+        }
+        Ok(self.store.insert_canary(exercise, now_ms())?.then_some(1))
     }
 
     fn fill_draft(&self, negative: bool) -> Result<Option<usize>, StoreError> {

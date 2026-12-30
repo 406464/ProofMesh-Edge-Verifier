@@ -11,6 +11,7 @@ use super::{
 use crate::edge_api::{canary, EdgeLane};
 use crate::internal_api::{ReportedCapacity, ONLINE_WINDOW_MS};
 use crate::scheduling::{fault_rate_exceeded, FAULT_WINDOW_MS};
+use pmev_contract::tier::{home_sandbox_cap_mb, HOME_SMALL_LEAF_ESTIMATE_MB};
 use pmev_store::{ClaimedJob, DraftProgress, Store, StoreError, WorkerRecord};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub(super) struct Admission {
     pub limits: Limits,
     capacity: Option<ReportedCapacity>,
     pending_probe: bool,
+    restricted: bool,
+    draft_pending: bool,
 }
 
 impl Admission {
@@ -43,6 +46,7 @@ impl Admission {
         let reports = edge.metrics.capacity_reports();
         let central = edge.is_central(identity);
         let enrolled = !central && edge.config.draft_probation_for(&identity.member_id);
+        let restricted = edge.config.formal_compute && enrolled && !identity.trusted;
         let identity = identity.clone();
         blocking(&edge.reads, move || {
             let worker_id = &identity.worker_id;
@@ -60,14 +64,16 @@ impl Admission {
             // A probation poll may still queue for the next exam while its
             // preceding result is judged. Business delivery checks again.
             // A probe must not count its own newly assigned lease here.
-            let pending_probe = drafts
+            let check_pending = drafts
                 && !central
                 && phase != Phase::ProbeDelivery
                 && (phase == Phase::Delivery
                     || !enrolled
-                    || record.trust_state != TrustState::Probation)
-                && store.has_pending_draft_probe(worker_id)?;
-            let progress = (drafts && !central)
+                    || record.trust_state != TrustState::Probation);
+            let draft_pending =
+                (check_pending || restricted) && store.has_pending_draft_probe(worker_id)?;
+            let pending_probe = check_pending && draft_pending;
+            let progress = ((drafts || restricted) && !central)
                 .then(|| store.draft_progress(worker_id))
                 .transpose()?;
             let leases = store.active_leases(worker_id, now_ms())?;
@@ -89,7 +95,7 @@ impl Admission {
             } else {
                 Limits::read(&store, &identity.member_id, central, slots)?
             };
-            let scope = (drafts && enrolled)
+            let scope = ((drafts || restricted) && enrolled)
                 .then(|| reports.draft_scope())
                 .flatten();
             Ok(Self {
@@ -102,6 +108,8 @@ impl Admission {
                 limits,
                 capacity,
                 pending_probe,
+                restricted,
+                draft_pending,
             })
         })
         .await
@@ -120,7 +128,73 @@ impl Admission {
             .filter(|_| self.enrolled)
             .and_then(|c| c.free_ram_mb)
             .map_or(offered_free_mb, |free| free.min(offered_free_mb));
-        memory_cap_mb(&self.record.profile, free_mb)
+        let profile = &self.record.profile;
+        let cap = memory_cap_mb(profile, free_mb);
+        if self.restricted {
+            // A large self-reported tier cannot grant the dedicated-center exception.
+            cap.min(home_sandbox_cap_mb(profile.total_ram_mb, free_mb))
+        } else {
+            cap
+        }
+    }
+
+    /// Even a formal-only poll must pass the current draft exam. Neither
+    /// a capacity declaration nor a cached ready bit is authority to work.
+    pub fn candidate<'a>(&self, edge: &'a Edge, request: &ClaimRequest) -> Option<&'a EdgeLane> {
+        let now = now_ms();
+        if !self.restricted
+            || self.record.trust_state != TrustState::Probation
+            || self.record.client_version.is_none()
+            || self.limits.limited()
+            || self.draft_pending
+            || self.active >= self.slots
+            || self.memory_cap(request.free_ram_mb) < HOME_SMALL_LEAF_ESTIMATE_MB
+            || !request.capabilities.contains("lean4:l1")
+            || self.scope != edge.metrics.capacity_reports().draft_scope()
+            || !canary::draft_ready(
+                self.progress.as_ref()?,
+                self.record.custody_failed,
+                self.record.spot_audit_failed,
+                self.scope.as_deref(),
+                now,
+            )
+        {
+            return None;
+        }
+        let capacity = self.capacity.as_ref()?;
+        // A permit round trip or a read of member limits may have straddled
+        // a new heartbeat. Never publish or hand off under a superseded one.
+        let (latest, blocked) = edge
+            .metrics
+            .capacity_reports()
+            .for_claim(&request.worker_id, now);
+        if blocked
+            || latest.is_none_or(|c| {
+                c.expires_at_ms != capacity.expires_at_ms
+                    || c.report != capacity.report
+                    || c.free_ram_mb != capacity.free_ram_mb
+                    || c.trusted
+                    || c.central
+                    || !c.l1_draft
+                    || !c.probation_member
+            })
+        {
+            return None;
+        }
+        edge.lanes.iter().find(|lane| {
+            lane.id == "L1"
+                && lane.capability == "lean4:l1"
+                && !lane.private_packs
+                && !capacity.central
+                && !capacity.trusted
+                && self.allows_draft(edge, lane)
+                && supports(capacity, edge, lane, "lean4:l1")
+                && edge
+                    .config
+                    .environments
+                    .get(&lane.environment)
+                    .is_some_and(|e| request.toolchains.contains(&e.toolchain))
+        })
     }
 
     /// A legacy formal claim remains valid without a negotiated extension.
@@ -193,6 +267,19 @@ impl Admission {
             return false;
         };
         if job.request.capability != DRAFT_CAPABILITY {
+            if let Some(permit) = &demand.restricted {
+                return permit.expires_at_ms > now
+                    && (job.schedule.canary_kind.as_deref() == Some("formal_probe")
+                        || edge.ready_for_work(job.schedule.est_peak_ram_mb))
+                    && previous.scope == self.scope
+                    && self.record.trust_state == previous.record.trust_state
+                    && self.candidate(edge, request).is_some_and(|l| {
+                        l.id == job.lane_id
+                            && l.environment == job.request.environment_id
+                            && l.capability == job.request.capability
+                            && edge.formal_scope(&l.environment).as_ref() == Some(&permit.scope)
+                    });
+            }
             return !self.limits.limited() && self.allows_formal(edge, lane);
         }
         if !self.allows_draft(edge, lane) {

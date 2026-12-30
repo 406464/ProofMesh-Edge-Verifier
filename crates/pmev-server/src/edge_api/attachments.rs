@@ -21,6 +21,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError};
 use tokio::time::timeout;
 
+/// The body and its server-derived authorization must travel together.
+pub(super) struct SubmissionUpload {
+    pub(super) body: Upload,
+    pub(super) restricted: bool,
+}
+
 /// A member with many nodes must not take all of them.
 const MAX_MEMBER_UPLOADS: usize = 4;
 /// Slowest uplink that is given the time for a certificate, see decision D36.
@@ -89,6 +95,9 @@ pub(super) async fn kproof_chunk(
             let part = edge
                 .receive_part(&caller, &request.lease, upload, spec)
                 .await?;
+            if !caller.identity.trusted {
+                edge.confirm_upload(&caller, &request.lease).await?;
+            }
             let shared = edge.clone();
             missing = blocking(&edge.writes, move || {
                 let (kproof, now) = (&request.kproof, now_ms());
@@ -108,6 +117,20 @@ pub(super) async fn kproof_chunk(
 }
 
 impl Edge {
+    /// Receiving an attachment can take minutes. Recheck the current
+    /// identity and permit while bytes are still disposable staging files,
+    /// before publishing chunk progress, evidence or a probe answer.
+    async fn confirm_upload(&self, caller: &Caller, lease: &LeaseRef) -> Result<(), EdgeError> {
+        let current = self
+            .auth
+            .verify_within(&caller.token, std::time::Duration::ZERO)
+            .await?;
+        if current != caller.identity || !self.authorize_lease(caller, lease).await? {
+            return Err(EdgeError::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+
     /// Check the sender of a chunk and make room for the upload.
     async fn check_chunk(
         self: &Arc<Self>,
@@ -115,7 +138,9 @@ impl Edge {
         meta: &[u8],
     ) -> Result<(KproofChunkRequest, LeaseRef, Vec<u32>), EdgeError> {
         let request = KproofChunkRequest::decode(meta)?;
-        if request.worker_id != caller.identity.worker_id || !caller.identity.trusted {
+        if request.worker_id != caller.identity.worker_id
+            || !self.authorize_lease(caller, &request.lease).await?
+        {
             return Err(EdgeError::UNAUTHORIZED);
         }
         let member = caller.identity.member_id.to_ascii_lowercase();
@@ -163,10 +188,17 @@ impl Edge {
         self: &Arc<Self>,
         caller: &Caller,
         request: &SubmitResultRequest,
-        upload: Upload,
+        upload: SubmissionUpload,
     ) -> Result<Option<VaultHold>, EdgeError> {
+        let SubmissionUpload {
+            body: upload,
+            restricted,
+        } = upload;
         let EdgeResult::KproofUploaded(report) = &request.result else {
             upload.receive(Vec::new(), &self.staging).await?;
+            if restricted {
+                self.confirm_upload(caller, &request.lease).await?;
+            }
             return Ok(None);
         };
         let part = if report.is_chunked() {
@@ -181,6 +213,9 @@ impl Edge {
             self.receive_part(caller, &request.lease, upload, PartSpec::kproof(report))
                 .await?
         };
+        if restricted {
+            self.confirm_upload(caller, &request.lease).await?;
+        }
         self.keep_certificate(part, report).await.map(Some)
     }
 

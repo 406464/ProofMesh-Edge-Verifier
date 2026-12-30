@@ -40,6 +40,54 @@ impl JobLease {
 }
 
 impl Store {
+    /// Before recovery, release any pilot rerun held by an old reviewer
+    /// and return any pre-upgrade premature center claim to the ordinary queue.
+    /// A submitted lease with an uncertain host decision is never replaced.
+    pub fn reconcile_reviewer(&self, worker_id: &str, now_ms: u64) -> Result<u32> {
+        check(
+            pmev_contract::pm_v1::is_valid_worker_id(worker_id),
+            "invalid formal reviewer",
+        )?;
+        let now = int(now_ms)?;
+        let worker = worker_id.to_owned();
+        self.write(Durability::Full, move |conn, _| {
+            let ids = conn
+                .prepare_cached(
+                    "SELECT l.lease_id FROM job_leases l JOIN jobs j USING(job_id)
+                     WHERE l.released_at_ms IS NULL AND l.trusted
+                       AND (l.worker_id<>?1 OR NOT j.center_only)",
+                )?
+                .query_map([worker], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut released = 0;
+            for id in ids {
+                let held = Held::load(conn, &id)?.ok_or(StoreError::UnknownJob)?;
+                if !crate::formal_repo::is_pilot(conn, held.job_id)?
+                    || crate::formal_repo::frozen(conn, &held)?
+                {
+                    continue;
+                }
+                release_lease(
+                    conn,
+                    &held,
+                    LeaseState::Revoked,
+                    if held.center_only {
+                        Bar::Worker(NEVER)
+                    } else {
+                        Bar::Nobody
+                    },
+                    &Reported::default(),
+                    now,
+                )?;
+                // Preserve the prior fallback decision. Restart alone never
+                // authorizes the center to claim a normal order.
+                requeue(conn, &held, Charge::GiveBack, RequeueOrder::Preserve, now)?;
+                released += 1;
+            }
+            Ok(released)
+        })
+    }
+
     pub(crate) fn parse_payload(&self, sha256: &str) -> Result<LeanPayload> {
         serde_json::from_slice(&self.inner.payloads.load(sha256)?)
             .map_err(|_| StoreError::Corrupt("stored payload is invalid".into()))
@@ -71,6 +119,7 @@ impl Store {
         let sha256 = self.read(|conn| {
             let held = Held::fenced(conn, lease, worker_id)?;
             held.running(now)?;
+            crate::formal_repo::check_current(conn, &held, now)?;
             Ok(held.payload_sha256)
         })?;
         let mut payload = self.parse_payload(&sha256)?;
@@ -92,6 +141,7 @@ impl Store {
         let sha256 = self.read(|conn| {
             let held = Held::fenced(conn, lease, worker_id)?;
             held.running(now)?;
+            crate::formal_repo::check_current(conn, &held, now)?;
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
             }
@@ -118,6 +168,7 @@ impl Store {
         self.write(Durability::Normal, move |conn, ctx| {
             let mut held = Held::fenced(conn, &lease, &worker_id)?;
             held.running(now)?;
+            crate::formal_repo::check_current(conn, &held, now)?;
             if held.lease_state == LeaseState::Claimed {
                 let expires_at = expires_at.min(held.run_cap(now, ctx)?);
                 charge_start(conn, ctx, &mut held, expires_at, now)?;
@@ -144,6 +195,7 @@ impl Store {
         self.write(Durability::Normal, move |conn, ctx| {
             let mut held = Held::fenced(conn, &lease, &worker_id)?;
             held.running(now)?;
+            crate::formal_repo::check_current(conn, &held, now)?;
             let started_at = held.started_at_ms.ok_or(StoreError::NotStarted)?;
             if held.upload_extension_ms.is_none() {
                 conn.prepare_cached(
@@ -173,6 +225,7 @@ impl Store {
         self.write(Durability::Normal, move |conn, ctx| {
             let held = Held::fenced(conn, &lease, &worker_id)?;
             held.running(now)?;
+            crate::formal_repo::check_current(conn, &held, now)?;
             let expires_at = if held.lease_state == LeaseState::Claimed {
                 let cap = after(uint(held.acquired_at_ms), ctx.max_unstarted_ms)?;
                 wanted.min(cap.max(held.expires_at_ms))
@@ -318,9 +371,34 @@ pub(crate) fn take_back(conn: &Connection, job_id: i64, now: i64) -> Result<()> 
     requeue(conn, &held, Charge::GiveBack, RequeueOrder::Preserve, now).map(drop)
 }
 
+/// An order still waiting for host arbitration may already have won there.
+/// Only a durable denial allows us to replace such a lease.
+pub(crate) fn revoke_formal_lease(conn: &Connection, held: &Held, now: i64) -> Result<()> {
+    if held.released || crate::formal_repo::frozen(conn, held)? {
+        return Ok(());
+    }
+    release_lease(
+        conn,
+        held,
+        LeaseState::Revoked,
+        Bar::Member(NEVER),
+        &Reported::default(),
+        now,
+    )?;
+    if held.canary {
+        return end_canary(conn, held.job_id, now);
+    }
+    conn.execute(
+        "UPDATE jobs SET center_only=1 WHERE job_id=?1",
+        [held.job_id],
+    )?;
+    requeue(conn, held, Charge::GiveBack, RequeueOrder::Preserve, now).map(drop)
+}
+
 /// Take all running leases away from a worker. The jobs lose no attempt, so a
 /// quarantine can never exhaust them.
 pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64) -> Result<u32> {
+    crate::formal_repo::withdraw_worker(conn, worker_id)?;
     let ids: Vec<String> = conn
         .prepare_cached(
             "SELECT lease_id FROM job_leases WHERE worker_id = ?1 AND released_at_ms IS NULL",
@@ -332,6 +410,14 @@ pub(crate) fn revoke_worker_leases(conn: &Connection, worker_id: &str, now: i64)
         let Some(held) = Held::load(conn, &lease_id)? else {
             continue;
         };
+        if crate::formal_repo::frozen(conn, &held)? {
+            continue;
+        }
+        if crate::formal_repo::binding(conn, &lease_id)?.is_some() {
+            revoke_formal_lease(conn, &held, now)?;
+            revoked += 1;
+            continue;
+        }
         release_lease(
             conn,
             &held,

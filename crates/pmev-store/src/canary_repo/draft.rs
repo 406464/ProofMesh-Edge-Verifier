@@ -120,7 +120,7 @@ impl DraftProgress {
         })
     }
 
-    pub(super) fn load(conn: &Connection, worker: &str) -> Result<Self> {
+    pub(crate) fn load(conn: &Connection, worker: &str) -> Result<Self> {
         if !has_progress(conn)? {
             return Ok(Self::default());
         }
