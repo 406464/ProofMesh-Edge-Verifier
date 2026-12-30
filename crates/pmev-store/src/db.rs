@@ -59,6 +59,8 @@ const READER_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
+    /// First observation time on opt-in. An existing settlement cursor always wins.
+    pub uptime_from_ms: Option<u64>,
     pub reader_connections: usize,
     /// `enqueue` fails with `CapacityExceeded` beyond this many unfinished jobs.
     pub max_unsettled_jobs: u64,
@@ -102,6 +104,7 @@ pub struct StoreOptions {
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
+            uptime_from_ms: None,
             reader_connections: 8,
             max_unsettled_jobs: 200_000,
             retry_backoff_ms: 30_000,
@@ -134,6 +137,7 @@ pub(crate) struct ResourcePolicy {
 }
 
 pub(crate) struct Inner {
+    pub uptime: bool,
     pub resources: ResourcePolicy,
     readers: ReaderPool,
     pub payloads: PayloadStore,
@@ -157,6 +161,7 @@ const MAX_UNSTARTED_TIMESTAMPS_PER_MEMBER: usize = 64;
 
 /// State owned by the writer thread.
 pub(crate) struct WriterCtx {
+    pub uptime: bool,
     next_lease_seq: u64,
     lease_seq_reserved: u64,
     pub unsettled: u64,
@@ -274,6 +279,9 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", HYBRID_WAL_AUTOCHECKPOINT_PAGES)?;
         conn.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
         migrate(&mut conn)?;
+        if let Some(now) = options.uptime_from_ms {
+            crate::uptime::initialize(&mut conn, now)?;
+        }
 
         let reserved: i64 = conn.query_row(
             "SELECT value FROM meta WHERE key = 'lease_seq_reserved'",
@@ -293,6 +301,7 @@ impl Store {
             |row| row.get(0),
         )?;
         let ctx = WriterCtx {
+            uptime: options.uptime_from_ms.is_some(),
             next_lease_seq: reserved,
             lease_seq_reserved: reserved,
             unsettled: unsettled.unsigned_abs(),
@@ -316,6 +325,7 @@ impl Store {
         let writer = Writer::spawn(conn, lock, ctx, checkpointer.signal())?;
         Ok(Self {
             inner: Arc::new(Inner {
+                uptime: options.uptime_from_ms.is_some(),
                 resources: ResourcePolicy {
                     window_ms: options.resource_backoff_ms as i64,
                     runtime: options.resource_runtime,
@@ -493,7 +503,7 @@ fn validate_schema_eight(conn: &Connection, mixed: bool) -> Result<()> {
         rows.collect()
     }
 
-    let expected = Connection::open_in_memory()?;
+    let mut expected = Connection::open_in_memory()?;
     for sql in MIGRATIONS {
         expected.execute_batch(sql)?;
     }
@@ -502,8 +512,14 @@ fn validate_schema_eight(conn: &Connection, mixed: bool) -> Result<()> {
         expected.execute_batch(CLAIM_HISTORY_INDEX)?;
     }
     expected.execute_batch(include_str!("008_resource_backoff.sql"))?;
-    if schema(conn)? != schema(&expected)? {
-        return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
+    let actual = schema(conn)?;
+    if actual != schema(&expected)? {
+        // A legacy 008 rollback leaves the optional v7 Points tables intact.
+        // Compare their full DDL even when Points is disabled on re-upgrade.
+        crate::uptime::initialize(&mut expected, 0)?;
+        if actual != schema(&expected)? {
+            return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
+        }
     }
     if mixed
         && conn.query_row(
@@ -1213,6 +1229,22 @@ mod tests {
             schema_eight(dir.path(), mixed)
                 .execute_batch(change)
                 .unwrap();
+            assert_rejected_unchanged(dir.path(), "unrecognized schema 8");
+        }
+    }
+
+    #[test]
+    fn schema_eight_rejects_partial_or_modified_uptime_schema() {
+        for change in [
+            "DROP TABLE uptime_workers",
+            "ALTER TABLE uptime_cursor ADD COLUMN future BLOB",
+            "CREATE INDEX uptime_extra ON uptime_workers(member_id)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = schema_eight(dir.path(), true);
+            crate::uptime::initialize(&mut db, 0).unwrap();
+            db.execute_batch(change).unwrap();
+            drop(db);
             assert_rejected_unchanged(dir.path(), "unrecognized schema 8");
         }
     }
