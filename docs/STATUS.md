@@ -1,5 +1,23 @@
 # 当前状态
 
+## PR-CAS-2　第二轮审计修正（2026-12-30）
+
+分支更新至 `2b84ae2`（#57）。在 `a6000` 上通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers`。五包测试采用 `-j 12`、8 个测试线程及 16384 个文件描述符上限，CAS 170、worker 243、server 359、store 198、xtask 39 项通过，合计 1009 项通过、30 项默认忽略、0 失败。本轮未重跑整个工作区。
+
+两套读端均验证了基座签名的 v1 快照 0 和 1，并拒绝扩展密钥签发的 0 号快照。单件原文、普通 Zstd、字典 Zstd、v2 回退和 PMOZ 组的限额回归测试通过。另用带 Lean 头、填充字节 7 的 17 MiB 模拟文件，签名并通过 Bao 校验后解包。19 级产物字节不变，窗口为 8 MiB。未限制的 21 级帧声明 17 MiB 窗口，被读端拒绝。修正后的 21 级发布端输出 16 MiB 窗口，逐字节还原成功。详见 D68。
+
+## PR-CAS-2　冷热缓存与双版本清单（2026-12-30）
+
+从 `219b4e8`（#55）接入，后将分支更新至 `436c977`（#56）。Linux 上所有 Rust 命令通过 rsync 和 SSH 在 `a6000` 运行。格式、全目标 Clippy（警告视为错误）、`xtask check-layers`、独立 worker 构建和 Bash 密钥生成检查均通过。worker 正常依赖树只启用 CAS 默认特性。
+
+四包测试用 `-j 12`、`RUST_TEST_THREADS=8`、文件描述符上限 16384。共享构建目录首次复用产物时遇到 T4 调度断言，另一次重编期间两个自更新测试找不到运行中的测试文件。使用独立的工作区构建指纹顺序重跑，#55 上 951 项通过。更新至 #56 后重新运行格式、Clippy、分层检查和四包测试，CAS 168、worker 243、server 356、store 191 项通过，合计 958 项通过、30 项按默认设置忽略、0 失败。
+
+在 #55 上的完整工作区测试 `cargo test --locked --workspace --no-fail-fast -j 12` 未全绿。`pmev-sandbox` 的 `linux_sandbox::delegated_suite` 中，`memory_bomb_is_killed_quickly` 通过了内存限制终止检查，但第 316 行的峰值 ≥ 200 MiB 断言失败。单跑该测试目标，并在未修改的 `219b4e8` 快照中独立编译重跑，均复现同一断言。该机 Linux 5.15 缺少 `memory.peak`，`linux_ns.rs` 按原逻辑使用采样峰值。未改沙箱或跳过该测试。
+
+更新分支前另测 publisher 特性（168 项通过、3 项忽略，含 10,000 例 PMOZ/PMPL 对抗矩阵）、独立索引器（8 项通过）和可选 P2P 相关测试（31 项通过、1 项忽略）。模拟三件套经 `pmev-pack` 签名、解包和 `xtask index-modules` 索引，默认与 `--codec off` 的 v1 产物逐字节相同，S4、S11 与 S4 别名输出 v2。五次还原的三个文件均逐字节一致。回环 HTTP 验证了热层淘汰和重启后有完整冷缓存及元数据时不发请求，单帧损坏后重新取数。
+
+未运行真实 Lean 4.36 语料、6 GiB 边缘机 RSS 和回源流量测量、200 节点压测或 Windows 原生脚本。未切换线上发布格式。开关及回退见 D68。
+
 ## PR #57 二轮修正（2026-12-30）
 
 在 a6000 上，新增回归测试先在 `fb1e594` 复现 `unrecognized schema 8`。修复后，`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `ulimit -n 16384 && RUST_TEST_THREADS=8 cargo test -p pmev-store -p pmev-server -j 12` 通过，共 550 项通过、20 项默认忽略。缺表、增列或额外索引仍会拒绝开库，原库字节不变。
