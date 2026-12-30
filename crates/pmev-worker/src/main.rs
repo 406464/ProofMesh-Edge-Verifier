@@ -303,6 +303,9 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
             Err(error) => log!("cannot restore the old version: {error}"),
         }
     }
+    if idle && std::env::var("PMEV_REQUIRE_SANDBOX").as_deref() == Ok("1") {
+        return Err("no usable sandbox and toolchain".into());
+    }
     if idle {
         log!("no usable sandbox and toolchain: staying online without claiming work");
     }

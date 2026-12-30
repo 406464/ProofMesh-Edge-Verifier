@@ -333,3 +333,7 @@ WSL2 x86-64，Rust 1.101.0，临时使用与工具链清单摘要相符的目标
 - 同机计划文件在 Host 拿到旧结果后就会删除，新侧可能来不及读。这类任务记为“未比较”，不能算作一致。
 - 切流前排空旧队列：新服务不认识旧 `request_id`，会返回 404，使相关作业永久故障（D12）。
 - 反向代理放行 `/edge/v2/*`，并按 D9、D10 配置令牌、密钥、环境 ID 与各档位的独立地址。
+
+## Docker Compose 试点（2026-12-30）
+
+[部署与回退](../deploy/docker/README.md)。[Ubuntu 24.04 嵌套沙箱实测](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/actions/runs/52682907240/job/163041065475)已通过冷启动、Lean 4.36.0 benchmark、离线 worker 启停与五项隔离测试。仅支持草稿任务。CI 使用占位令牌，真实派单和 GHCR 标签发布尚未验证。
