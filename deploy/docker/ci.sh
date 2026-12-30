@@ -5,7 +5,14 @@ cd "$(dirname "$0")"
 export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID" PMEV_MEMORY=6g PMEV_VERSION=ci
 printf '%s\n' 'offline-ci-placeholder' >token
 chmod 600 token
-echo 'services: {worker: {command: ["benchmark"]}}' >ci.yaml
+cat >ci.yaml <<EOF
+services:
+  worker:
+    command: ["benchmark"]
+  lean:
+    environment:
+      PMEV_LEAN_DIGEST: "$(cat "$RUNNER_TEMP/digest")"
+EOF
 export COMPOSE_FILE=compose.yaml:ci.yaml
 docker version
 docker compose version
