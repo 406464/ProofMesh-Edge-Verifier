@@ -1,0 +1,19 @@
+services:
+  worker:
+    image: debian:trixie-slim
+    runtime: sysbox-runc
+    cgroup: private
+    environment:
+      HOME: /home/worker
+    mem_limit: ${PMEV_MEMORY:?set PMEV_MEMORY}
+    memswap_limit: ${PMEV_MEMORY:?set PMEV_MEMORY}
+    stop_grace_period: 2m
+    entrypoint: ["/bin/sh", "/entry.sh"]
+    command: ["start"]
+    volumes:
+      - ./entry.sh:/entry.sh:ro
+      - ${PMEV_BIN:?set PMEV_BIN}:/usr/local/bin/pmev-worker:ro
+      - ${PMEV_TOOLS:?set PMEV_TOOLS}:/opt/toolchains:ro
+      - ${PMEV_HOME:?set PMEV_HOME}/config:/home/worker/.config/pmev-worker:ro
+      - ${PMEV_HOME:?set PMEV_HOME}/state:/home/worker/.local/state/pmev-worker
+      - ${PMEV_HOME:?set PMEV_HOME}/cache:/home/worker/.cache/pmev-worker
