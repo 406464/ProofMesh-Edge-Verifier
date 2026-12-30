@@ -1,5 +1,9 @@
 # 当前状态
 
+## Docker Compose 试验部署（2026-12-30）
+
+[启动及回退说明](../deploy/docker/README.md)。通过 shell 语法、YAML 解析和只读 cgroup 退出检查。当前环境没有 Docker、Sysbox 或 Cargo，未验证 Compose 启动、子组委托、真实 Lean benchmark、接单和回收，未运行 Rust 工作区测试。
+
 ## PR-CAS-2　第二轮审计修正（2026-12-30）
 
 分支更新至 `2b84ae2`（#57）。在 `a6000` 上通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers`。五包测试采用 `-j 12`、8 个测试线程及 16384 个文件描述符上限，CAS 170、worker 243、server 359、store 198、xtask 39 项通过，合计 1009 项通过、30 项默认忽略、0 失败。本轮未重跑整个工作区。
