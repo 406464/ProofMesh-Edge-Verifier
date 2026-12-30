@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [[ ${GITHUB_ACTIONS:-} == true && ! -e token && ! -L token && ! -e ci.yaml && ! -L ci.yaml ]] || exit 2
-export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID" PMEV_MEMORY=6g PMEV_VERSION=ci
+export COMPOSE_PROJECT_NAME="pmev-ci-$GITHUB_RUN_ID" PMEV_MEMORY=8g PMEV_VERSION=ci
 printf '%s\n' 'offline-ci-placeholder' >token
 chmod 600 token
 echo 'services: {worker: {command: ["benchmark"], network_mode: none}}' >ci.yaml

@@ -8,7 +8,7 @@ cgroup v2、Landlock 以及可用的非特权用户命名空间。仅支持本�
 
 从[试点站](https://proofmesh.goldbach.tech/account/tokens)领取专用验证令牌，授权说明见
 [试点手册](../../docs/PILOT_ACCOUNT.md)。在 Bash 下填入令牌和内存上限。选值不超过总内存一半
-和当前可用内存六成中的较小值。以下示例用 6 GiB。
+和当前可用内存六成中的较小值。worker 启动要求有效内存至少 7168 MiB，以下示例用 8 GiB。
 
 ```bash
 cd deploy/docker
@@ -16,7 +16,7 @@ umask 077
 read -rsp 'Token: ' token_value && printf '%s\n' "$token_value" > token
 unset token_value
 chmod 600 token
-printf 'PMEV_MEMORY=6g\n' > .env
+printf 'PMEV_MEMORY=8g\n' > .env
 docker compose up -d
 docker compose logs -f lean worker
 ```
