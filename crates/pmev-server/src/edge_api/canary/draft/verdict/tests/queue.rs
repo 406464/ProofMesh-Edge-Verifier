@@ -5,14 +5,16 @@ use crate::metrics::Metrics;
 use crate::now_ms;
 use pmev_contract::{edge_v2::NatType, pm_v1::DRAFT_CAPABILITY, tier::MemoryTier};
 use pmev_scheduler::stealth_canary::{CheckVerdict, EdgeTask, TrustedChecker};
-use pmev_store::{ClaimFilter, Store, Submission, WorkerProfile, WorkerReport};
+use pmev_store::{ClaimFilter, NewCanary, Store, Submission, WorkerProfile, WorkerReport};
 use std::sync::Arc;
 
-struct Checker;
+mod scope_change;
+
+struct Checker(&'static str);
 
 impl TrustedChecker for Checker {
     fn environment_fingerprint(&self) -> String {
-        "checker-v1".into()
+        self.0.into()
     }
 
     fn check(&mut self, _: &EdgeTask) -> CheckVerdict {
@@ -21,6 +23,12 @@ impl TrustedChecker for Checker {
 }
 
 fn submit_probe(store: &Store, worker: &str, env: &str) {
+    let current = scope(env, "checker-v1");
+    let probe = sample::make(env, &mut Checker("checker-v1"), false, &current).unwrap();
+    submit_sample(store, worker, probe);
+}
+
+fn submit_sample(store: &Store, worker: &str, probe: NewCanary) {
     let profile = WorkerProfile {
         worker_id: worker.into(),
         member_id: format!("member-{worker}"),
@@ -36,8 +44,6 @@ fn submit_probe(store: &Store, worker: &str, env: &str) {
         iroh_node_id: None,
     };
     store.register_worker(profile, now_ms()).unwrap();
-    let current = scope(env, &Checker.environment_fingerprint());
-    let probe = sample::make(env, &mut Checker, false, &current).unwrap();
     let id = probe.canary_id.clone();
     let filter = ClaimFilter {
         worker_id: worker.into(),
@@ -48,7 +54,7 @@ fn submit_probe(store: &Store, worker: &str, env: &str) {
         trusted: false,
         memory_cap_mb: 8_192,
         request_id: Some(probe.job.payload.request.request_id.clone()),
-        environment_ids: vec![env.into()],
+        environment_ids: vec![probe.job.payload.request.environment_id.clone()],
     };
     let now = now_ms();
     assert!(store.insert_canary(probe, now).unwrap());
@@ -97,13 +103,13 @@ fn missing_checker_does_not_starve_report_257_and_reattach_drains_once() {
         metrics.capacity_reports(),
         Default::default(),
     );
-    desk.attach("online", Box::new(Checker));
+    desk.attach("online", Box::new(Checker("checker-v1")));
     for _ in 0..3 {
         desk.judge_all();
         assert_eq!(store.draft_progress("new").unwrap().positive, 1);
         assert_eq!(store.reported_canaries(300).unwrap().len(), 256);
     }
-    desk.attach("offline", Box::new(Checker));
+    desk.attach("offline", Box::new(Checker("checker-v1")));
     desk.judge_all();
     desk.judge_all();
     assert!(store.reported_canaries(300).unwrap().is_empty());

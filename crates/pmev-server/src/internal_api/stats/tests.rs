@@ -177,3 +177,28 @@ fn a_busy_single_slot_draft_worker_keeps_its_qualification() {
     assert!(idle.draft && idle.l1_draft());
     assert_eq!((idle.max, idle.free), (1, 1));
 }
+
+mod member_block {
+    use super::*;
+
+    #[test]
+    fn central_member_loses_only_the_draft_offer_without_a_checker() {
+        let (mut worker, mut cap) = newcomer();
+        cap.central = true;
+        cap.trusted = true;
+        cap.probation_member = false;
+        worker.trust_state = TrustState::Active;
+        worker.ready = true;
+        worker.draft_progress.blocked = true;
+        let draft = Offer::new(&worker, Some(&cap), None, 1_000, true, false);
+        assert_eq!(draft.reason, Some("draft_blocked"));
+        assert!(draft.draft_blocked && !draft.draft && !draft.l1_draft());
+        assert_eq!((draft.max, draft.free), (0, 0));
+
+        cap.effective_kinds.push(LeanLane::L1.name().into());
+        cap.report.capabilities.insert("lean4:l1".into());
+        let mixed = Offer::new(&worker, Some(&cap), None, 1_000, true, false);
+        assert!(mixed.formal && !mixed.draft && !mixed.l1_draft());
+        assert_eq!(mixed.free, 2);
+    }
+}

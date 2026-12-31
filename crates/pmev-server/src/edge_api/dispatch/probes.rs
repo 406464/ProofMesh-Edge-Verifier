@@ -89,7 +89,10 @@ impl Dispatcher {
                     offer = Some(claimed);
                 }
             }
-            Ok(Attempt::Recheck) => return,
+            // gate_drafts already removed every business draft. A mixed
+            // poll can keep waiting under its independent formal grant.
+            Ok(Attempt::Blocked) if !demand.filters.is_empty() => waiter.probe = None,
+            Ok(Attempt::Blocked | Attempt::Recheck) => return,
             Ok(Attempt::OutOfStock) => missing = true,
             Ok(Attempt::Wait) => {}
             Err(_) => tracing::warn!("draft probe claim deferred"),

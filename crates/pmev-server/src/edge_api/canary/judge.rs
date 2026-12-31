@@ -6,6 +6,11 @@ use std::time::{Duration, Instant};
 
 const JUDGED_PER_ROUND: u32 = 256;
 
+pub(super) enum Disposition {
+    Finished,
+    Deferred,
+}
+
 pub(crate) fn trust_record(trust: &WorkerTrust) -> TrustRecord {
     TrustRecord {
         state: trust.state,
@@ -89,13 +94,18 @@ impl CanaryDesk {
                 skipped += 1;
                 continue;
             };
-            if self.judge(canary, &fingerprint).is_err() {
-                skipped += 1;
-                tracing::error!(target: LOG_TARGET, "cannot judge a canary");
+            match self.judge(canary, &fingerprint) {
+                Ok(Disposition::Finished) => {}
+                Ok(Disposition::Deferred) => skipped += 1,
+                Err(_) => {
+                    skipped += 1;
+                    tracing::error!(target: LOG_TARGET, "cannot judge a canary");
+                }
             }
         }
-        // Settled rows disappear. Step past errors left in the queue to avoid
-        // head-of-line blocking. Never busy-loop on an entirely failed page.
+        // Settled rows disappear. Skip errors and reports waiting for their
+        // original checker. A full page with no progress waits for the next
+        // tick or an external wake before advancing to the following page.
         // Return to the oldest row after a clean page. A permanently nonzero
         // offset could starve a recovered row under sustained high load.
         let next_cursor = if skipped == 0 {
@@ -109,7 +119,11 @@ impl CanaryDesk {
         }
     }
 
-    fn judge(&self, reported: ReportedCanary, fingerprint: &str) -> Result<(), StoreError> {
+    fn judge(
+        &self,
+        reported: ReportedCanary,
+        fingerprint: &str,
+    ) -> Result<Disposition, StoreError> {
         // Use the job kind, never a parse failure, to choose the ledger.
         if reported.is_draft_probe {
             return self.judge_probe(reported, fingerprint);
@@ -133,7 +147,8 @@ impl CanaryDesk {
             .and_then(|record| DispatchedCanary::resume(record, worker_id.clone(), member_id))
         else {
             tracing::error!(target: LOG_TARGET, "a reported canary is damaged and withdrawn");
-            return self.store.conclude_canary(&canary_id, now_ms()).map(drop);
+            self.store.conclude_canary(&canary_id, now_ms())?;
+            return Ok(Disposition::Finished);
         };
         let judgement = canary.judge(outcome, fingerprint, now_ms());
         let counter = match &judgement {
@@ -143,7 +158,7 @@ impl CanaryDesk {
                 if self.store.conclude_canary(&canary_id, now_ms())? {
                     self.metrics.canaries_void.add(1);
                 }
-                return Ok(());
+                return Ok(Disposition::Finished);
             }
         };
         let is_false_pass = matches!(&judgement, CanaryJudgement::FalsePass(_));
@@ -171,7 +186,7 @@ impl CanaryDesk {
                 p2p.remove(&worker_id);
             }
         }
-        Ok(())
+        Ok(Disposition::Finished)
     }
 }
 

@@ -243,10 +243,10 @@ impl<'a> Offer<'a> {
         offer.formal = formal && !limited && worker.ready;
         offer.probation = formal && !limited && worker.trust_state == TrustState::Probation;
         let draft_kind = pool_accepts_drafts && cap.effective_kinds.iter().any(|k| k == kind);
-        let draft_reason = if !draft_kind {
-            Some("no_effective_kind")
-        } else if !cap.central && p.blocked {
+        let draft_reason = if p.blocked {
             Some("draft_blocked")
+        } else if !draft_kind {
+            Some("no_effective_kind")
         } else if !cap.central && worker.pending_draft_probe {
             Some("pending_draft_probe")
         } else if !cap.central && p.cooldown_until_ms > now {
@@ -405,7 +405,10 @@ fn stats_answer(
     for worker in stats.workers {
         let offer = details
             .remove(worker.record.profile.worker_id.as_str())
-            .unwrap_or_default();
+            .unwrap_or_else(|| Offer {
+                draft_blocked: worker.draft_blocked,
+                ..Default::default()
+            });
         rows.push(worker_row(
             lane,
             worker.record,

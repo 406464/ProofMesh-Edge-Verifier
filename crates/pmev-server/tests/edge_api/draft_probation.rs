@@ -34,10 +34,14 @@ impl TrustedChecker for Checker {
 }
 
 fn with_checker() -> EdgeHooks {
+    with_checker_version("v1")
+}
+
+fn with_checker_version(version: &'static str) -> EdgeHooks {
     let mut hooks = EdgeHooks::default();
     hooks
         .checkers
-        .insert(ENVIRONMENT.into(), Box::new(Checker("v1")));
+        .insert(ENVIRONMENT.into(), Box::new(Checker(version)));
     hooks
 }
 
@@ -132,6 +136,17 @@ async fn complete_probe(node: &Node<'_>) {
         pass()
     };
     answer(node, &lease, result).await;
+}
+
+// Wait for the judge to process a later report in the same environment
+// before checking that an earlier, mismatched report is still pending.
+async fn judge_peer(rig: &Rig, number: u8) -> String {
+    let peer = rig.stranger(number, "draft_verifier");
+    advertise(&peer, &capacity()).await;
+    complete_probe(&peer).await;
+    let progress = rig.store.draft_progress(&peer.worker_id).unwrap();
+    assert_eq!((progress.passed, progress.positive), (1, 0));
+    progress.scope
 }
 
 fn draft(rig: &Rig, id: &str) {
@@ -337,8 +352,9 @@ async fn no_checker_capacity_or_compatible_environment_no_probe() {
 }
 
 #[tokio::test]
-async fn concurrent_claims_have_one_lease_and_inflight_scope_change_voids_evidence() {
+async fn concurrent_claims_have_one_lease_and_only_the_original_checker_judges_it() {
     let rig = fresh().await;
+    let dir = rig.dir.clone();
     let a = rig.stranger(5, "draft_verifier");
     let b = rig.stranger(6, "draft_verifier");
     for worker in [&a, &b] {
@@ -354,17 +370,56 @@ async fn concurrent_claims_have_one_lease_and_inflight_scope_change_voids_eviden
     let answer_a = if one.0 == 200 { one } else { two };
     let lease = lease_of(&ClaimAssignment::decode(&answer_a.1).unwrap());
     assert_eq!(a.start(&lease).await.0, 200);
+    let other_lease = lease_of(&ClaimAssignment::decode(&other.1).unwrap());
+    assert_eq!(b.start(&other_lease).await.0, 200);
+    answer(&b, &other_lease, failed("type mismatch")).await;
+    let original = rig.store.draft_progress(&b.worker_id).unwrap();
+    assert_eq!(original.passed, 1);
+
     rig.canaries.attach(ENVIRONMENT, Box::new(Checker("v2")));
-    assert_eq!(a.submit(&lease, pass(), &[]).await.0, 200);
-    rig.eventually("stale sample withdrawn", |r| {
-        r.store
-            .outstanding_canary(&a.worker_id, "L1", DRAFT_CAPABILITY, ENVIRONMENT)
-            .unwrap()
-            .is_none()
-    })
-    .await;
+    let reply = a.submit(&lease, pass(), &[]).await;
+    assert_eq!(reply.0, 200, "{:?}", code(&reply));
+    let pending = rig.store.reported_canaries(2).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].lease.lease_id, lease.lease_id);
+    assert_eq!(pending[0].outcome, Outcome::Passed);
+    let current = judge_peer(&rig, 7).await;
+    assert_ne!(current, original.scope);
+    assert_eq!(a.submit(&lease, pass(), &[]).await, reply);
+    assert_eq!(rig.store.reported_canaries(2).unwrap(), pending);
     assert_eq!(
         rig.store.draft_progress(&a.worker_id).unwrap(),
         Default::default()
     );
+    rig.shutdown().await;
+
+    let hooks = with_checker_version("v2");
+    let rig = rig_in(dir, hooks, |c| c.draft_probation = true).await;
+    let a = rig.stranger(5, "draft_verifier");
+    advertise(&a, &capacity()).await;
+    draft(&rig, "queued");
+    assert_eq!(judge_peer(&rig, 8).await, current);
+    assert_eq!(a.claim_for(1, DRAFT_CAPABILITY).await.0, 204);
+    assert_eq!(rig.state("queued"), InternalJobState::Queued);
+    assert_eq!(rig.store.reported_canaries(2).unwrap(), pending);
+    assert_eq!(
+        rig.store.draft_progress(&a.worker_id).unwrap(),
+        Default::default()
+    );
+
+    rig.canaries.attach(ENVIRONMENT, Box::new(Checker("v1")));
+    rig.eventually("original checker judged the false pass", |r| {
+        r.store.draft_progress(&a.worker_id).unwrap().blocked
+    })
+    .await;
+    let judged = rig.store.draft_progress(&a.worker_id).unwrap();
+    assert_eq!(judged.scope, original.scope);
+    assert_eq!((judged.failed, judged.ready), (1, false));
+    assert_eq!(a.submit(&lease, pass(), &[]).await, reply);
+    assert_eq!(judge_peer(&rig, 9).await, original.scope);
+    assert!(rig.store.reported_canaries(2).unwrap().is_empty());
+    assert_eq!(rig.store.draft_progress(&a.worker_id).unwrap(), judged);
+    assert!(rig
+        .rendered()
+        .contains("pmev_draft_probes_blocked_total 1\n"));
 }

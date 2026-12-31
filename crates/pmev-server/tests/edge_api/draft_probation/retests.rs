@@ -142,8 +142,30 @@ async fn restarting_between_controls_cannot_skip_the_remaining_positive() {
     advertise(&node, &capacity()).await;
     let (lease, negative) = next(&node).await;
     assert!(!negative);
-    answer(&node, &lease, failed("rejected a good proof")).await;
+    // A positive control has no rejection record. The sample's original
+    // scope must still protect it from being credited or penalized by v2.
+    let before = progress(&node);
+    let result = failed("rejected a good proof");
+    rig.canaries.attach(ENVIRONMENT, Box::new(Checker("v2")));
+    let reply = node.submit(&lease, result.clone(), &[]).await;
+    assert_eq!(reply.0, 200, "{:?}", code(&reply));
+    assert_ne!(judge_peer(&rig, 2).await, before.scope);
+    assert_eq!(node.claim_for(1, DRAFT_CAPABILITY).await.0, 204);
+    assert_eq!(rig.state("new-job"), InternalJobState::Queued);
+    let reports = rig.store.reported_canaries(2).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].lease.lease_id, lease.lease_id);
+    assert_eq!(reports[0].outcome, Outcome::Failed);
+    assert_eq!(progress(&node), before);
+    rig.canaries.attach(ENVIRONMENT, Box::new(Checker("v1")));
+    rig.eventually("original checker judged the positive control", |_| {
+        progress(&node).missed == 1
+    })
+    .await;
+    assert_eq!(node.submit(&lease, result, &[]).await, reply);
+    assert!(rig.store.reported_canaries(2).unwrap().is_empty());
     let p = progress(&node);
+    assert_eq!(p.scope, before.scope);
     assert_eq!((p.passed, p.positive, p.missed), (0, 0, 1));
     assert!(!p.ready && !p.blocked && p.cooldown_until_ms > now_ms());
     assert_eq!(node.claim_for(1, DRAFT_CAPABILITY).await.0, 204);

@@ -3,7 +3,9 @@ use super::super::{OsRandom, RandomSource, TrustedChecker, MAX_AGE_MS};
 use crate::edge_api::sha256_hex;
 use crate::now_ms;
 use pmev_arbiter::guard_v2::{guard, GuardInput};
-use pmev_contract::pm_v1::{LeanPayload, Request, DRAFT_CAPABILITY, SCHEMA_VERSION};
+use pmev_contract::pm_v1::{
+    is_valid_sha256_hex, LeanPayload, Request, DRAFT_CAPABILITY, SCHEMA_VERSION,
+};
 use pmev_contract::tier::HOME_SMALL_LEAF_ESTIMATE_MB;
 use pmev_scheduler::stealth_canary::{
     forge, verify_baseline, CanaryRecord, ConfirmedCanary, EdgeTask, TaskSnapshot,
@@ -67,10 +69,16 @@ impl Sample {
         scope: &str,
         at_ms: u64,
     ) -> Option<Self> {
+        Self::read_issued(text, id, request_id, at_ms).filter(|sample| sample.scope == scope)
+    }
+
+    // Validate the original scope independently of the currently attached
+    // checker. Only an intact report may wait for a different fingerprint.
+    pub(super) fn read_issued(text: &str, id: &str, request_id: &str, at_ms: u64) -> Option<Self> {
         let sample: Self = serde_json::from_str(text).ok()?;
         if sample.id != id
             || sample.request_id != request_id
-            || sample.scope != scope
+            || !is_valid_sha256_hex(&sample.scope)
             || sample.digest != sample.digest()?
             || at_ms.checked_sub(sample.confirmed_ms)? > MAX_AGE_MS
         {
@@ -81,10 +89,11 @@ impl Sample {
                 || record.task.request.request_id != request_id
                 || record.task.request.capability != DRAFT_CAPABILITY
                 || record.confirmed_at_ms != sample.confirmed_ms
+                || record.environment_fingerprint.trim().is_empty()
                 || super::scope(
                     &record.task.request.environment_id,
                     &record.environment_fingerprint,
-                ) != scope
+                ) != sample.scope
             {
                 return None;
             }
@@ -339,6 +348,68 @@ mod tests {
         assert!(Sample::read_at(&text, id, request, &current, deadline).is_some());
         assert!(Sample::read_at(&text, id, request, &current, deadline + 1).is_none());
         assert!(Sample::read_at(&text, id, request, &current, sample.confirmed_ms - 1).is_none());
+    }
+
+    mod scope_change {
+        use super::*;
+
+        fn valid(sample: &mut Sample) -> bool {
+            // Keep the outer digest consistent to exercise the inner checks.
+            sample.digest = sample.digest().unwrap();
+            Sample::read_issued(
+                &serde_json::to_string(sample).unwrap(),
+                &sample.id,
+                &sample.request_id,
+                sample.confirmed_ms,
+            )
+            .is_some()
+        }
+
+        #[test]
+        fn only_canonical_scopes_can_wait() {
+            let original = scope(ENV, "v1");
+            let probe = make(ENV, &mut Accept("v1", false), false, &original).unwrap();
+            let mut sample: Sample = serde_json::from_str(&probe.record).unwrap();
+            assert!(valid(&mut sample));
+            for malformed in [
+                String::new(),
+                "0".repeat(63),
+                "A".repeat(64),
+                "g".repeat(64),
+            ] {
+                sample.scope = malformed;
+                assert!(!valid(&mut sample));
+            }
+        }
+
+        #[test]
+        fn rejection_must_match_the_original_scope_and_seal() {
+            struct RejectMutation(bool);
+            impl TrustedChecker for RejectMutation {
+                fn environment_fingerprint(&self) -> String {
+                    "v1".into()
+                }
+
+                fn check(&mut self, _: &EdgeTask) -> CheckVerdict {
+                    if std::mem::take(&mut self.0) {
+                        CheckVerdict::Accepted
+                    } else {
+                        CheckVerdict::Rejected {
+                            errors: vec!["type mismatch".into()],
+                        }
+                    }
+                }
+            }
+            let original = scope(ENV, "v1");
+            let probe = make(ENV, &mut RejectMutation(true), true, &original).unwrap();
+            let mut sample: Sample = serde_json::from_str(&probe.record).unwrap();
+            assert!(valid(&mut sample));
+            sample.scope = scope(ENV, "v2");
+            assert!(!valid(&mut sample));
+            sample.scope = original;
+            sample.rejection.as_mut().unwrap().seal.clear();
+            assert!(!valid(&mut sample));
+        }
     }
 
     #[test]
