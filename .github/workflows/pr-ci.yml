@@ -36,6 +36,8 @@ jobs:
           key: pmev-pr-workspace
       - run: cargo fmt --all -- --check
       - run: cargo run --locked -p xtask -- check-layers
+      - name: Test offline Phase-2 rollback and worker coverage
+        run: python3 -B deploy/scripts/test_phase2_audit.py -v
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Allow user namespaces for sandbox tests on Ubuntu
         shell: bash
