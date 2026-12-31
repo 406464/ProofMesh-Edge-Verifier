@@ -7,6 +7,7 @@ fn two_slots_queue_large_certificates_through_repair_and_final_submit() {
     let submit = Arc::new(AtomicBool::new(false));
     center.with(|s| {
         s.hold_first_chunk = Some(Arc::clone(&first));
+        s.advertise_queued = true;
         s.hold_chunk_submit = Some(Arc::clone(&submit));
         s.lose_at_submit = 1;
         s.jobs.push_back(upload_job(1));
@@ -29,6 +30,10 @@ fn two_slots_queue_large_certificates_through_repair_and_final_submit() {
         center.with(|s| s.jobs.push_back(upload_job(2)));
         wait_until("second session queued", PATIENCE, || {
             client.chunk_session_depth() == 2
+        });
+
+        center.wait("size on a waiting renewal", |s| {
+            !s.queued_reports.is_empty()
         });
 
         // 首块回包前和补块后的最终确认前，第二单都只能在本地等。
@@ -67,6 +72,12 @@ fn two_slots_queue_large_certificates_through_repair_and_final_submit() {
                 panic!("expected a certificate for {:?}", meta.lease);
             };
             assert_eq!(report.kproof_size_bytes, (LARGE + index) as u64);
+            if index == 1 {
+                assert!(s
+                    .queued_reports
+                    .iter()
+                    .all(|(lease, hint)| { lease == &meta.lease && hint == report }));
+            }
             let stored = &s.chunks[&meta.lease.lease_id];
             assert_eq!(stored[&2].len(), index + 1);
             let mut digest = sha2::Sha256::new();

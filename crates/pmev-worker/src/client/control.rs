@@ -111,11 +111,31 @@ impl EdgeClient {
             zram_used_mb: 0,
             psi_some_avg10,
         };
-        let reply = self.message(
+        // No extra request, no change to the renew body, and no hint for
+        // legacy centers, the active sender or jobs farther back in the queue.
+        let queued = if request.phase == ExecutionPhase::ExportingKproof
+            && self.accepts_queued_kproof.load(Ordering::Relaxed)
+        {
+            self.queued_kproof(lease)
+                .and_then(|report| serde_json::to_string(&report).ok())
+                .filter(|value| value.len() <= MAX_QUEUED_KPROOF_BYTES)
+        } else {
+            None
+        };
+        let body = encode(&request)?;
+        let reply = self.post_reader(
+            &self.control_agent,
             PATH_RENEW,
-            &request,
+            "application/json",
+            body.len(),
+            &mut Abortable {
+                bytes: &body,
+                abort: &AtomicBool::new(false),
+            },
+            RENEW_TIMEOUT,
             RENEW_TIMEOUT,
             RenewResponse::MAX_BYTES,
+            queued.as_deref().map(|value| (HEADER_QUEUED_KPROOF, value)),
         )?;
         let response: RenewResponse = decode(&reply)?;
         Ok(Renewed {

@@ -113,10 +113,10 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut chunks = ChunkedUpload::take(&mut submission);
         // Register once, before allocating the first chunk. Keep the same turn
         // over probes, repairs, and retries of the final (metadata-only) POST.
-        let session = if chunks.is_some() {
+        let session = if let Some(upload) = &chunks {
             control.set_phase(ExecutionPhase::ExportingKproof);
             let halt = || control.lease_over() || self.stopping_upload();
-            match self.client.chunk_session(lease, &halt) {
+            match self.client.chunk_session(lease, &upload.report, &halt) {
                 Ok(session) => Some(session),
                 Err(_) if control.lease_over() => return,
                 Err(_) => {

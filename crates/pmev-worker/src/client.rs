@@ -212,6 +212,7 @@ pub struct EdgeClient {
     /// Shared by this worker's slots and client clones, never by unrelated clients.
     uploads: Arc<upload::UploadQueue>,
     chunk_sessions: Arc<upload::UploadQueue>,
+    accepts_queued_kproof: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for EdgeClient {
@@ -273,6 +274,7 @@ impl EdgeClient {
             worker_id: edge_worker_id(token.expose()),
             uploads: upload::UploadQueue::new("attachment slot"),
             chunk_sessions: upload::UploadQueue::new("chunk session"),
+            accepts_queued_kproof: Arc::new(AtomicBool::new(false)),
         })
     }
 

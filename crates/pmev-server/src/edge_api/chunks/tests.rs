@@ -222,3 +222,99 @@ fn a_reopened_directory_continues_and_drops_what_makes_no_sense() {
         [0, 1, 2]
     );
 }
+
+#[test]
+fn queued_upload_reserves_only_metadata_and_keeps_its_original_stall_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let budget = 2 * (MAX_DIRECT_KPROOF_BYTES + 1);
+    let chunks = Chunks::open(root.clone(), budget, STALL, 0).unwrap();
+    let a = report('a');
+    let b = report('b');
+    let reserve = |lease, at| {
+        chunks
+            .reserve_next(lease, sender("w"), &b, at, |_| true)
+            .unwrap()
+    };
+    assert!(!reserve("b", 0));
+    chunks.begin("a", sender("w"), &a, 1, |_| true).unwrap();
+    assert!(!chunks
+        .reserve_next("b", sender("w"), &b, 2, |_| false)
+        .unwrap());
+    assert!(!chunks
+        .reserve_next("b", sender("x"), &b, 2, |_| true)
+        .unwrap());
+    assert!(reserve("b", 10));
+    assert!(reserve("b", 40));
+    assert!(!reserve("c", 40));
+    assert_eq!(chunks.time_left_ms("b", 60), Some(50));
+    assert!(is_busy(chunks.begin("b", sender("w"), &b, 60, |_| true)));
+    assert!(is_busy(chunks.begin("x", sender("x"), &a, 60, |_| true)));
+    assert_eq!(chunks.lock().held.len(), 1);
+    assert_eq!(chunks.lock().queued.len(), 1);
+    drop(chunks);
+
+    let restored = Chunks::open(root.clone(), budget, STALL, 1000).unwrap();
+    assert!(is_busy(
+        restored.begin("b", sender("w"), &b, 1010, |_| true)
+    ));
+    restored.forget("a");
+    assert!(is_busy(
+        restored.begin("c", sender("w"), &a, 1020, |_| true)
+    ));
+    assert!(restored
+        .begin("b", sender("w"), &a, 1030, |_| true)
+        .is_err());
+    assert_eq!(
+        restored
+            .begin("b", sender("w"), &b, 1040, |_| true)
+            .unwrap(),
+        [0, 1, 2]
+    );
+    assert_eq!(restored.time_left_ms("b", 1050), Some(50));
+    assert!(restored.lock().queued.is_empty());
+    assert!(root.join("b").join(ANNOUNCED).is_file());
+    assert!(!root.join("b").join(QUEUED).exists());
+    assert_eq!(restored.time_left_ms("b", 1101), Some(0));
+}
+
+#[test]
+fn queued_upload_obeys_member_and_disk_limits_and_sweeps_expired_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = report('a');
+    let sender = |worker: &str| Sender {
+        worker_id: worker.into(),
+        member_id: "m".into(),
+    };
+    let full = Chunks::open(dir.path().join("full"), report.encoded_size_bytes, STALL, 0).unwrap();
+    full.begin("a", sender("w"), &report, 0, |_| true).unwrap();
+    assert!(!full
+        .reserve_next("b", sender("w"), &report, 1, |_| true)
+        .unwrap());
+    assert_eq!(full.time_left_ms("b", 1), None);
+    let chunks = Chunks::open(dir.path().join("c"), u64::MAX, STALL, 0).unwrap();
+    for i in 0..MAX_MEMBER_UPLOADS {
+        let id = format!("w{i}");
+        chunks
+            .begin(&id, sender(&id), &report, 0, |_| true)
+            .unwrap();
+    }
+    let reserve = |id| {
+        chunks
+            .reserve_next(id, sender("w0"), &report, 1, |_| true)
+            .unwrap()
+    };
+    assert!(!reserve("b"));
+    chunks.forget("w1");
+    assert!(reserve("b"));
+    assert!(is_busy(chunks.begin(
+        "w1",
+        sender("w1"),
+        &report,
+        1,
+        |_| true
+    )));
+    chunks.sweep(|id| id != "b");
+    assert_eq!(chunks.time_left_ms("b", 2), None);
+    assert!(reserve("c"));
+}

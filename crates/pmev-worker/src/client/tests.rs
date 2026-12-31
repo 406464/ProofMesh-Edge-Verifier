@@ -101,7 +101,7 @@ fn capacity_report_header_is_negotiated_and_revoked_per_heartbeat() {
             .encode()
             .unwrap();
             let accept = if index == 0 {
-                format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
+                format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n{HEADER_ACCEPT_QUEUED_KPROOF}: {ACCEPT_QUEUED_KPROOF_VALUE}\r\n")
             } else {
                 String::new()
             };
@@ -148,7 +148,11 @@ fn capacity_report_header_is_negotiated_and_revoked_per_heartbeat() {
         private_packs: false,
         capacity_reason: "ok".into(),
     };
-    for _ in 0..3 {
+    for accepted in [false, true, false] {
+        assert_eq!(
+            client.accepts_queued_kproof.load(Ordering::Relaxed),
+            accepted
+        );
         client.heartbeat(&request, &capacity).unwrap();
     }
     assert_eq!(server.join().unwrap(), vec![false, true, false]);
@@ -252,7 +256,7 @@ fn a_stalled_upload_can_be_abandoned() {
     // 对端收下连接却从不读取，发送会一直卡在缓冲区里。
     let began = Instant::now();
     let abort = || began.elapsed() > Duration::from_millis(500);
-    let session = client.chunk_session(&lease, &abort).unwrap();
+    let session = client.chunk_session(&lease, &report, &abort).unwrap();
     let error = client
         .kproof_chunk(&mut session.burst(), &report, Some((0, &chunk)), &abort)
         .unwrap_err();

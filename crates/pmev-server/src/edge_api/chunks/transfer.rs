@@ -1,4 +1,6 @@
-use super::{disk, Announced, Chunks, Progress, Sender, State, ANNOUNCED, MAX_MEMBER_UPLOADS};
+use super::{
+    disk, Announced, Chunks, Progress, Sender, State, ANNOUNCED, MAX_MEMBER_UPLOADS, QUEUED,
+};
 use crate::edge_api::upload::{self, PartSpec, StoredPart, UploadError};
 use crate::edge_api::vault::open_regular;
 use crate::edge_api::EdgeError;
@@ -24,35 +26,47 @@ impl Chunks {
             kproof: kproof.clone(),
         };
         let mut state = self.lock();
-        let State { held, progress } = &mut *state;
+        let State {
+            held,
+            queued,
+            progress,
+        } = &mut *state;
         if held.get(lease_id) == Some(&wanted) {
             return Ok(self.missing(lease_id, kproof));
         }
+        if queued.get(lease_id).is_some_and(|entry| entry != &wanted) {
+            return Err(EdgeError::INVALID);
+        }
         progress.retain(|id, _| id == lease_id || alive(id));
         self.drop_dead(held, |id| id != lease_id && alive(id));
+        self.drop_dead(queued, |id| id == lease_id || alive(id));
         if held.contains_key(lease_id) {
             return Err(EdgeError::busy(5));
         }
-        let reserved: u64 = held.values().map(|a| a.kproof.encoded_size_bytes).sum();
-        let mut senders = held.values().map(|a| &a.sender);
-        let of_member = |of: &&Sender| of.member_id == wanted.sender.member_id;
-        if senders.clone().filter(of_member).count() >= MAX_MEMBER_UPLOADS
-            || senders.any(|of| of.worker_id == wanted.sender.worker_id)
-            || reserved.saturating_add(kproof.encoded_size_bytes) > self.budget
+        if held
+            .values()
+            .any(|a| a.sender.worker_id == wanted.sender.worker_id)
         {
             return Err(EdgeError::busy(30));
         }
-        let directory = self.dir.join(lease_id);
-        let text = serde_json::to_vec(&wanted).map_err(|_| EdgeError::INTERNAL)?;
-        let temp_announced = directory.join(".announced.tmp");
-        let final_announced = directory.join(ANNOUNCED);
-        let persisted = fs::create_dir_all(&directory)
-            .and_then(|()| fs::write(&temp_announced, text))
-            .and_then(|()| fs::rename(&temp_announced, &final_announced));
-        if let Err(error) = persisted {
-            // Avoid leaking an orphan upload directory or half-written `announced.json` on ENOSPC.
-            let _ = fs::remove_dir_all(&directory);
-            return Err(disk(error));
+        if queued.contains_key(lease_id) {
+            // Promotion neither consumes a second reservation nor resets the
+            // stall clock. A queued entry alone never authorizes a data write.
+            let dir = self.dir.join(lease_id);
+            fs::rename(dir.join(QUEUED), dir.join(ANNOUNCED)).map_err(disk)?;
+            queued.remove(lease_id);
+        } else {
+            // Do not let another client using this worker jump the queue
+            // between completion and promotion. The current upload can restart.
+            if (!progress.contains_key(lease_id)
+                && queued
+                    .values()
+                    .any(|a| a.sender.worker_id == wanted.sender.worker_id))
+                || !self.fits(held, queued, &wanted)
+            {
+                return Err(EdgeError::busy(30));
+            }
+            self.persist(lease_id, &wanted, ANNOUNCED)?;
         }
         held.insert(lease_id.to_owned(), wanted);
         progress.entry(lease_id.to_owned()).or_insert(Progress {
@@ -60,6 +74,84 @@ impl Chunks {
             at_ms: now_ms,
         });
         Ok(self.missing(lease_id, kproof))
+    }
+
+    /// Reserve only the next certificate behind a live upload by the very
+    /// same sender. Lack of room leaves the ordinary renewal unchanged.
+    pub fn reserve_next(
+        &self,
+        lease_id: &str,
+        sender: Sender,
+        kproof: &KproofReport,
+        now_ms: u64,
+        alive: impl Fn(&str) -> bool,
+    ) -> Result<bool, EdgeError> {
+        let wanted = Announced {
+            sender,
+            kproof: kproof.clone(),
+        };
+        let mut state = self.lock();
+        let State {
+            held,
+            queued,
+            progress,
+        } = &mut *state;
+        if let Some(old) = queued.get(lease_id) {
+            return Ok(old == &wanted);
+        }
+        if progress.contains_key(lease_id)
+            || !held
+                .iter()
+                .any(|(id, a)| a.sender == wanted.sender && alive(id))
+            || queued
+                .values()
+                .any(|a| a.sender.worker_id == wanted.sender.worker_id)
+            || !self.fits(held, queued, &wanted)
+        {
+            return Ok(false);
+        }
+        self.persist(lease_id, &wanted, QUEUED)?;
+        queued.insert(lease_id.to_owned(), wanted);
+        progress.insert(
+            lease_id.to_owned(),
+            Progress {
+                most: 0,
+                at_ms: now_ms,
+            },
+        );
+        Ok(true)
+    }
+
+    fn fits(
+        &self,
+        held: &std::collections::HashMap<String, Announced>,
+        queued: &std::collections::HashMap<String, Announced>,
+        wanted: &Announced,
+    ) -> bool {
+        let all = held.values().chain(queued.values());
+        let reserved = all.clone().fold(0u64, |sum, a| {
+            sum.saturating_add(a.kproof.encoded_size_bytes)
+        });
+        all.filter(|a| a.sender.member_id == wanted.sender.member_id)
+            .count()
+            < MAX_MEMBER_UPLOADS
+            && reserved.saturating_add(wanted.kproof.encoded_size_bytes) <= self.budget
+    }
+
+    fn persist(&self, lease_id: &str, wanted: &Announced, name: &str) -> Result<(), EdgeError> {
+        let directory = self.dir.join(lease_id);
+        let text = serde_json::to_vec(wanted).map_err(|_| EdgeError::INTERNAL)?;
+        let temp_announced = directory.join(".announced.tmp");
+        let final_announced = directory.join(name);
+        let persisted = fs::create_dir_all(&directory)
+            .and_then(|()| fs::write(&temp_announced, text))
+            .and_then(|()| fs::rename(&temp_announced, &final_announced));
+        if let Err(error) = persisted {
+            // Never leave a partially written announcement behind.
+            let _ = fs::remove_dir_all(&directory);
+            return Err(disk(error));
+        }
+        Ok(())
     }
 
     /// Keep a chunk whose size and digest were checked. A repeated one replaces the first.

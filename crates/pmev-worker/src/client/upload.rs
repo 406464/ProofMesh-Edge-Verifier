@@ -13,14 +13,20 @@ const ABORT_POLL: Duration = Duration::from_millis(100);
 #[derive(Debug, Default)]
 pub(super) struct UploadQueue {
     name: &'static str,
-    turns: Mutex<VecDeque<Arc<()>>>,
+    turns: Mutex<VecDeque<Arc<UploadTicket>>>,
     changed: Condvar,
+}
+
+#[derive(Debug)]
+struct UploadTicket {
+    // The queue holds only metadata while this task waits, never a chunk buffer.
+    chunk: Option<(LeaseRef, KproofReport)>,
 }
 
 #[derive(Debug)]
 struct UploadTurn {
     queue: Arc<UploadQueue>,
-    ticket: Arc<()>,
+    ticket: Arc<UploadTicket>,
 }
 
 impl UploadQueue {
@@ -34,11 +40,12 @@ impl UploadQueue {
     fn enter(
         self: &Arc<Self>,
         lease_id: &str,
+        chunk: Option<(LeaseRef, KproofReport)>,
         abort: &dyn Fn() -> bool,
     ) -> Result<UploadTurn, CallError> {
         let turn = UploadTurn {
             queue: Arc::clone(self),
-            ticket: Arc::new(()),
+            ticket: Arc::new(UploadTicket { chunk }),
         };
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         turns.push_back(Arc::clone(&turn.ticket));
@@ -244,12 +251,29 @@ impl ChunkSession {
 }
 
 impl EdgeClient {
+    /// Only the immediate successor may announce its size. Clone under the
+    /// lock, then release it before serialization or any network operation.
+    pub(super) fn queued_kproof(&self, lease: &LeaseRef) -> Option<KproofReport> {
+        let turns = self
+            .chunk_sessions
+            .turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (waiting, report) = turns.get(1)?.chunk.as_ref()?;
+        (waiting == lease).then(|| report.clone())
+    }
+
     pub(crate) fn chunk_session(
         &self,
         lease: &LeaseRef,
+        report: &KproofReport,
         abort: &dyn Fn() -> bool,
     ) -> Result<Arc<ChunkSession>, CallError> {
-        let turn = self.chunk_sessions.enter(&lease.lease_id, abort)?;
+        let turn = self.chunk_sessions.enter(
+            &lease.lease_id,
+            Some((lease.clone(), report.clone())),
+            abort,
+        )?;
         Ok(Arc::new(ChunkSession {
             lease: lease.clone(),
             _turn: turn,
@@ -330,7 +354,7 @@ impl EdgeClient {
         reserved: &mut Option<Arc<UploadTurn>>,
     ) -> Result<Reply, CallError> {
         if let (Some(lease), None) = (encoded.slot_lease.as_deref(), reserved.as_ref()) {
-            *reserved = Some(Arc::new(self.uploads.enter(lease, abort)?));
+            *reserved = Some(Arc::new(self.uploads.enter(lease, None, abort)?));
         }
         let turn = reserved.clone();
         let sending = Duration::from_secs(encoded.total_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);

@@ -166,7 +166,7 @@ fn cancelled_sender_keeps_its_turn_until_http_returns_and_waiters_can_expire() {
             blocked.lease_over()
         };
         let session = client
-            .chunk_session(&job(2).lease.lease_ref(), &abort)
+            .chunk_session(&job(2).lease.lease_ref(), &report, &abort)
             .unwrap();
         let error = client
             .kproof_chunk(&mut session.burst(), &report, Some((2, &[7])), &abort)

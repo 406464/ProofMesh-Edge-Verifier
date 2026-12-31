@@ -12,7 +12,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use pmev_contract::edge_v2::{
-    EdgeMessage, EdgeResult, KproofChunkRequest, KproofChunkResponse, LeaseRef,
+    EdgeMessage, EdgeResult, KproofChunkRequest, KproofChunkResponse, KproofReport, LeaseRef,
     SubmitResultRequest, EDGE_PROTOCOL_VERSION,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES};
@@ -122,20 +122,7 @@ impl Edge {
         let edge = self.clone();
         blocking(&self.writes, move || {
             let lease = edge.resolve(&request.lease)?;
-            let payload = edge
-                .store
-                .leased_payload(&lease, &request.worker_id, now_ms())?;
-            let result = EdgeResult::KproofUploaded(request.kproof.clone());
-            if !result.fits_capability(&payload.request.capability) {
-                return Err(EdgeError::INVALID);
-            }
-            edge.check_size(&result)?;
-            if !may_upload(&edge.store, &lease.lease_id)? {
-                // It may also have ended since the check above.
-                edge.store
-                    .leased_payload(&lease, &request.worker_id, now_ms())?;
-                return Err(StoreError::NotStarted.into());
-            }
+            edge.check_chunk_lease(&lease, &request.worker_id, &request.kproof)?;
             let (worker_id, now) = (&request.worker_id, now_ms());
             let sender = Sender {
                 worker_id: worker_id.clone(),
@@ -146,11 +133,7 @@ impl Edge {
                     .begin(&lease.lease_id, sender, &request.kproof, now, |id| {
                         may_upload(&edge.store, id).unwrap_or(true)
                     })?;
-            // Only the first size announced for a lease counts.
-            let size = request.kproof.encoded_size_bytes;
-            let more_ms = size.saturating_mul(1000).div_ceil(UPLOAD_BYTES_PER_SEC);
-            edge.store
-                .extend_for_upload(&lease, worker_id, more_ms, now)?;
+            edge.credit_upload(&lease, worker_id, &request.kproof, now)?;
             edge.extend(&lease, worker_id, now)?;
             Ok((request, lease, missing))
         })
@@ -228,5 +211,71 @@ impl Edge {
         }
         let mut parts = upload.receive(vec![spec], &self.staging).await?;
         parts.pop().ok_or(EdgeError::INVALID)
+    }
+}
+
+impl Edge {
+    // Both data uploads and reservations must belong to a live started job
+    // that can actually deliver the announced certificate.
+    fn check_chunk_lease(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        report: &KproofReport,
+    ) -> Result<(), EdgeError> {
+        let payload = self.store.leased_payload(lease, worker_id, now_ms())?;
+        let result = EdgeResult::KproofUploaded(report.clone());
+        if !result.fits_capability(&payload.request.capability) {
+            return Err(EdgeError::INVALID);
+        }
+        self.check_size(&result)?;
+        if !may_upload(&self.store, &lease.lease_id)? {
+            // It may also have ended since the check above.
+            self.store.leased_payload(lease, worker_id, now_ms())?;
+            return Err(StoreError::NotStarted.into());
+        }
+        Ok(())
+    }
+
+    fn credit_upload(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        report: &KproofReport,
+        now: u64,
+    ) -> Result<(), EdgeError> {
+        // The store counts the first size only, including after a restart.
+        let more_ms = report
+            .encoded_size_bytes
+            .saturating_mul(1000)
+            .div_ceil(UPLOAD_BYTES_PER_SEC);
+        self.store
+            .extend_for_upload(lease, worker_id, more_ms, now)?;
+        Ok(())
+    }
+
+    pub(super) fn reserve_queued_upload(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        member: String,
+        report: &KproofReport,
+    ) -> Result<bool, EdgeError> {
+        self.check_chunk_lease(lease, worker_id, report)?;
+        let sender = Sender {
+            worker_id: worker_id.to_owned(),
+            member_id: member,
+        };
+        let now = now_ms();
+        if self
+            .chunks
+            .reserve_next(&lease.lease_id, sender, report, now, |id| {
+                may_upload(&self.store, id).unwrap_or(false)
+            })?
+        {
+            self.credit_upload(lease, worker_id, report, now)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

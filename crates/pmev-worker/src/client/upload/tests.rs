@@ -9,14 +9,14 @@ fn cancelling_the_middle_waiter_preserves_the_active_turn() {
     }
 
     let queue = Arc::new(UploadQueue::default());
-    let a = queue.enter("A", &|| false).unwrap();
+    let a = queue.enter("A", None, &|| false).unwrap();
     let enqueue = |id: &'static str| {
         let queue = Arc::clone(&queue);
         let (reply, abort) = mpsc::channel();
         let (report, events) = mpsc::channel();
         thread::spawn(move || {
             // enter checks cancellation after enqueueing, outside the queue lock.
-            let result = queue.enter(id, &|| {
+            let result = queue.enter(id, None, &|| {
                 report.send(Event::Waiting).is_err() || abort.recv_timeout(LIMIT).unwrap()
             });
             let _ = report.send(Event::Finished(result));

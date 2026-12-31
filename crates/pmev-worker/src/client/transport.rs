@@ -107,6 +107,12 @@ impl EdgeClient {
             self.accepts_kproof_z2.store(negotiated, Ordering::Relaxed);
         }
         if path == PATH_HEARTBEAT {
+            let queued = status == 200
+                && response
+                    .headers()
+                    .get(HEADER_ACCEPT_QUEUED_KPROOF)
+                    .is_some_and(|v| v == ACCEPT_QUEUED_KPROOF_VALUE);
+            self.accepts_queued_kproof.store(queued, Ordering::Relaxed);
             let negotiated = response
                 .headers()
                 .get(HEADER_ACCEPT_CAPACITY_REPORT)

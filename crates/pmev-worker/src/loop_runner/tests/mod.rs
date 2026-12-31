@@ -69,6 +69,8 @@ pub(crate) struct Inner {
     pub chunk_requests: Vec<Option<u32>>,
     chunk_owner: Option<String>,
     chunk_conflicts: usize,
+    advertise_queued: bool,
+    queued_reports: Vec<(LeaseRef, KproofReport)>,
     hold_first_chunk: Option<Arc<AtomicBool>>,
     hold_chunk_submit: Option<Arc<AtomicBool>>,
     chunk_finalizing: bool,

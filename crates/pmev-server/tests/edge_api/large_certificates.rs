@@ -342,3 +342,151 @@ async fn one_member_cannot_take_all_upload_slots() {
         stream.abort();
     }
 }
+
+#[tokio::test]
+async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() {
+    // Keep the real 30 s cancellation threshold, but put the second lease
+    // inside it at start instead of waiting out the ten-minute run grace.
+    let rig = rig_with_store(
+        Arc::new(TempDir::new().unwrap()),
+        EdgeHooks::default(),
+        |_| {},
+        |s| s.run_grace_ms = 0,
+    )
+    .await;
+    let node = rig.node(1).await;
+    let mut beat = heartbeat(&node.worker_id, true);
+    beat.sandbox_slots_free = 2;
+    let response = node
+        .post(PATH_HEARTBEAT)
+        .header("content-type", "application/json")
+        .body(beat.encode().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()[HEADER_ACCEPT_QUEUED_KPROOF],
+        ACCEPT_QUEUED_KPROOF_VALUE
+    );
+    rig.enqueue("first");
+    let first = node.begin().await;
+    let seconds = u32::from(RENEW_INTERVAL_SECS) - 1;
+    rig.enqueue_as(
+        lean_payload("next", "lean4:l1", GOOD),
+        JobSchedule {
+            timeout_secs: seconds,
+            ..JobSchedule::default()
+        },
+    );
+    let next = node.begin().await;
+    let mut bytes = large_kproof();
+    let a = report_of(&bytes);
+    let mut b = a.clone();
+    bytes[32] ^= 1;
+    b.kproof_sha256 = sha(&bytes);
+    bytes[32] ^= 1;
+
+    let mut request = renew_request(&node.worker_id, &next);
+    request.phase = ExecutionPhase::ExportingKproof;
+    let renew = |report: &KproofReport| {
+        node.post(PATH_RENEW)
+            .header("content-type", "application/json")
+            .header(HEADER_QUEUED_KPROOF, serde_json::to_string(report).unwrap())
+            .body(request.encode().unwrap())
+    };
+    assert_eq!(chunk_directories(&rig), 0);
+    assert_eq!(
+        missing(&node.chunk(&first, &a, piece(&bytes, 0)).await),
+        [1, 2]
+    );
+    let small = report_of(&bytes[..128]);
+    assert_eq!(renew(&small).send().await.unwrap().status(), 400);
+    assert_eq!(chunk_directories(&rig), 1);
+    for _ in 0..2 {
+        let response = renew(&b).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            !RenewResponse::decode(&response.bytes().await.unwrap())
+                .unwrap()
+                .cancel
+        );
+    }
+    let began = rig
+        .store
+        .job("L1", "next")
+        .unwrap()
+        .unwrap()
+        .first_started_at_ms
+        .unwrap();
+    let cap = began + u64::from(seconds) * 1000 + (bytes.len() as u64 * 1000).div_ceil(128 * 1024);
+    assert_eq!(latest_end(&rig, &node, &next), cap);
+    assert_eq!(node.chunk(&next, &b, None).await.0, 503);
+    for i in 1..3 {
+        assert_eq!(node.chunk(&first, &a, piece(&bytes, i)).await.0, 200);
+    }
+    assert_eq!(
+        node.submit(&first, EdgeResult::KproofUploaded(a), &[])
+            .await
+            .0,
+        200
+    );
+    bytes[32] ^= 1;
+    for i in 0..3 {
+        assert_eq!(node.chunk(&next, &b, piece(&bytes, i)).await.0, 200);
+    }
+    assert_eq!(latest_end(&rig, &node, &next), cap);
+    assert_eq!(
+        node.submit(&next, EdgeResult::KproofUploaded(b), &[])
+            .await
+            .0,
+        200
+    );
+    let pending = rig.store.pending_verifications(None, 10).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_ne!(pending[0].lease.lease_id, pending[1].lease.lease_id);
+    assert_eq!(chunk_directories(&rig), 0);
+}
+
+#[tokio::test]
+async fn queued_notice_does_not_start_a_stall_window_for_a_healthy_lease() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let mut beat = heartbeat(&node.worker_id, false);
+    beat.sandbox_slots_free = 2;
+    assert_eq!(node.json(PATH_HEARTBEAT, &beat).await.0, 200);
+    rig.enqueue("first");
+    let first = node.begin().await;
+    rig.enqueue("next");
+    let next = node.begin().await;
+    let size = 17 << 20;
+    let report = KproofReport {
+        kproof_sha256: "ab".repeat(32),
+        kproof_size_bytes: size,
+        encoded_size_bytes: size,
+        encoding: BlobEncoding::Identity,
+    };
+    assert_eq!(node.chunk(&first, &report, None).await.0, 200);
+    let mut request = renew_request(&node.worker_id, &next);
+    request.phase = ExecutionPhase::ExportingKproof;
+    let response = node
+        .post(PATH_RENEW)
+        .header("content-type", "application/json")
+        .header(
+            HEADER_QUEUED_KPROOF,
+            serde_json::to_string(&report).unwrap(),
+        )
+        .body(request.encode().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(chunk_directories(&rig), 1);
+    let started = rig
+        .store
+        .job("L1", "next")
+        .unwrap()
+        .unwrap()
+        .first_started_at_ms
+        .unwrap();
+    assert_eq!(latest_end(&rig, &node, &next), started + longest_run(0));
+}

@@ -86,6 +86,8 @@ pub(super) fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
             "Retry-After: 1\r\n".to_owned()
         } else if path == PATH_CLAIM && lock(inner).r2.advertise {
             format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
+        } else if path == PATH_HEARTBEAT && lock(inner).advertise_queued {
+            format!("{HEADER_ACCEPT_QUEUED_KPROOF}: {ACCEPT_QUEUED_KPROOF_VALUE}\r\n")
         } else if path == PATH_HEARTBEAT && lock(inner).advertise_capacity {
             format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
         } else {
@@ -200,6 +202,14 @@ fn answer(
             let started = state.started.contains(&request.lease.lease_id);
             if !started && request.phase != ExecutionPhase::FetchingDeps {
                 return Err(EdgeErrorCode::NotStarted);
+            }
+            if let Some(value) = header(headers, HEADER_QUEUED_KPROOF) {
+                assert!(state.advertise_queued);
+                assert_eq!(request.phase, ExecutionPhase::ExportingKproof);
+                assert!(value.len() <= MAX_QUEUED_KPROOF_BYTES);
+                state
+                    .queued_reports
+                    .push((request.lease.clone(), serde_json::from_str(value).unwrap()));
             }
             state.renews.push(request.phase);
             if let Some(probe) = &mut state.upload_probe {

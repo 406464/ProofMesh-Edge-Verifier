@@ -60,6 +60,15 @@ async fn rig_with(hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig
 
 /// On a state directory that may have been used before.
 async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig {
+    rig_with_store(dir, hooks, change, |_| {}).await
+}
+
+async fn rig_with_store(
+    dir: Arc<TempDir>,
+    hooks: EdgeHooks,
+    change: impl FnOnce(&mut EdgeConfig),
+    configure: impl FnOnce(&mut StoreOptions),
+) -> Rig {
     let mut tasks = JoinSet::new();
     let (stop, shutdown) = watch::channel(false);
     let members = Arc::new(Members::default());
@@ -117,11 +126,12 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     change(&mut edge);
     let lanes = config(&vars(dir.path())).lanes;
     // Members that faulted on a job get it back soon.
-    let options = StoreOptions {
+    let mut options = StoreOptions {
         retry_backoff_ms: 500,
         max_transient_failures: 2,
         ..StoreOptions::default()
     };
+    configure(&mut options);
     let store = Store::open(&dir.path().join("store"), options).unwrap();
     let wake = Arc::new(Notify::new());
     let limits = edge.connection_limits();
