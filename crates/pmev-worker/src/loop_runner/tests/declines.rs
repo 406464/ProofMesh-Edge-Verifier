@@ -105,3 +105,39 @@ fn a_job_outside_the_declared_capabilities_is_declined() {
     });
     center.with(|inner| assert_eq!(inner.declines, [DeclineReason::UnsupportedEnvironment]));
 }
+
+#[test]
+fn only_no_content_confirms_a_decline() {
+    for prompt in [false, true] {
+        for (status, body) in [("204 No Content", ""), ("200 OK", ""), ("200 OK", "ok")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = EdgeClient::new(&url, &Token::parse(TOKEN).unwrap()).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(PATIENCE)).unwrap();
+                let (path, _, _) = read_request(&mut stream).unwrap();
+                assert_eq!(path, PATH_DECLINE);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let lease = job(1).lease.lease_ref();
+            let reason = DeclineReason::ShuttingDown;
+            let result = if prompt {
+                client.decline_promptly(&lease, reason)
+            } else {
+                client.decline(&lease, reason)
+            };
+            server.join().unwrap();
+            if status == "204 No Content" {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(CallError::Protocol(_))));
+            }
+        }
+    }
+}
