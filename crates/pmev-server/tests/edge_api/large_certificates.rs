@@ -611,6 +611,8 @@ async fn queued_notice_does_not_start_a_stall_window_for_a_healthy_lease() {
         .unwrap()
         .first_started_at_ms
         .unwrap();
+    // latest_end records a zero extension if the credit has not been used.
+    assert_eq!(upload_extension_ms(&rig, &next), None);
     assert_eq!(latest_end(&rig, &node, &next), started + longest_run(0));
 }
 

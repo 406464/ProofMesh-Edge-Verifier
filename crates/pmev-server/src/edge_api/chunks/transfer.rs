@@ -84,7 +84,7 @@ impl Chunks {
         sender: Sender,
         kproof: &KproofReport,
         now_ms: u64,
-        alive: impl Fn(&str) -> bool,
+        alive: impl Fn(&str) -> Result<bool, EdgeError>,
     ) -> Result<bool, EdgeError> {
         let wanted = Announced {
             sender,
@@ -100,15 +100,26 @@ impl Chunks {
             return Ok(old == &wanted);
         }
         if progress.contains_key(lease_id)
-            || !held
-                .iter()
-                .any(|(id, a)| a.sender == wanted.sender && alive(id))
             || queued
                 .values()
                 .any(|a| a.sender.worker_id == wanted.sender.worker_id)
             || !self.fits(held, queued, &wanted)
         {
             return Ok(false);
+        }
+        let mut has_predecessor = false;
+        for (id, entry) in held.iter() {
+            if entry.sender == wanted.sender && alive(id)? {
+                has_predecessor = true;
+                break;
+            }
+        }
+        if !has_predecessor {
+            return Ok(false);
+        }
+        // Waiting for the lock or checking the predecessor can outlast this lease.
+        if !alive(lease_id)? {
+            return Err(EdgeError::STALE);
         }
         self.persist(lease_id, &wanted, QUEUED)?;
         queued.insert(lease_id.to_owned(), wanted);

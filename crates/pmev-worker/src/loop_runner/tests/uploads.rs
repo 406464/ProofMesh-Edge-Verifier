@@ -221,7 +221,10 @@ fn plain_renewal_413_still_loses_the_lease() {
 }
 
 /// A 只占队首，不占上传线程。B 确实入队后，模拟续租线程发布预约超限。
-fn queued_refusal_before_send(first: Option<Stop>, intervene: impl FnOnce(&JobControl)) -> Center {
+fn queued_refusal_before_send(
+    first: Option<Stop>,
+    intervene: impl FnOnce(&JobControl, &Center),
+) -> Center {
     use std::io::Seek as _;
 
     let center = Center::new();
@@ -264,10 +267,10 @@ fn queued_refusal_before_send(first: Option<Stop>, intervene: impl FnOnce(&JobCo
         wait_until("second session queued", PATIENCE, || {
             runner.client.chunk_session_depth() == 2
         });
-        // 提交线程看到 TooLarge 前，取消、失租或本地到期已经生效。
+        // Finish setting up the scenario before the sender can observe TooLarge.
         let mut renewal = lock(&control.queued_renewal);
         *renewal = QueuedRenewal::TooLarge;
-        intervene(&control);
+        intervene(&control, &center);
         drop(renewal);
         sender.join().unwrap();
         assert_eq!(runner.client.chunk_session_depth(), 1);
@@ -284,7 +287,7 @@ fn queued_refusal_before_send(first: Option<Stop>, intervene: impl FnOnce(&JobCo
 fn queued_413_cannot_override_cancellation_lease_loss_or_local_expiry() {
     for first in [None, Some(Stop::Shutdown), Some(Stop::LowBattery)] {
         for loss in [Some(Stop::Cancelled), Some(Stop::LeaseLost), None] {
-            let center = queued_refusal_before_send(first, |control| {
+            let center = queued_refusal_before_send(first, |control, _| {
                 if let Some(reason) = loss {
                     control.stop(reason);
                 } else {
@@ -300,12 +303,56 @@ fn queued_413_cannot_override_cancellation_lease_loss_or_local_expiry() {
 
 #[test]
 fn queued_413_can_still_report_during_shutdown_with_a_live_lease() {
-    let center = queued_refusal_before_send(Some(Stop::Shutdown), |_| {});
+    let center = queued_refusal_before_send(Some(Stop::Shutdown), |_, _| {});
     center.with(|s| assert_eq!(s.submitted_leases, [job(2).lease.lease_ref()]));
     assert!(matches!(
         center.results().as_slice(),
         [EdgeResult::InfraFault(fault)] if fault.failure_class == FailureClass::ResourceLimit
     ));
+}
+
+#[test]
+fn queued_413_retries_the_same_fault_with_compile_header() {
+    use pmev_contract::metrics::{CompileSample, CompileStop};
+
+    let sample = CompileSample {
+        wall_ms: 0,
+        peak_bytes: 99 * MIB,
+        limit_bytes: 100 * MIB,
+        stop: CompileStop::Other,
+    };
+    let center = queued_refusal_before_send(Some(Stop::LowBattery), |control, center| {
+        control.compile.set(sample).unwrap();
+        center.with(|s| {
+            s.lost_replies.insert(PATH_SUBMIT_RESULT, 1);
+        });
+    });
+    center.with(|s| {
+        let b = job(2).lease.lease_ref();
+        assert_eq!(s.progress, 3, "one start and two submission attempts");
+        assert_eq!(s.submitted_leases, [b.clone(), b]);
+        let [(body, meta), (retry, _)] = s.submissions.as_slice() else {
+            panic!("expected the original submission and its retry");
+        };
+        assert_eq!(body, retry);
+        assert!(matches!(
+            &meta.result,
+            EdgeResult::InfraFault(fault) if fault.failure_class == FailureClass::ResourceLimit
+        ));
+        // Only the closing boundary follows the metadata, with no attachments.
+        let multipart = std::str::from_utf8(body).unwrap();
+        assert_eq!(multipart.matches("\r\n--").count(), 1);
+
+        let expected = serde_json::to_string(&sample).unwrap();
+        assert_eq!(s.compile_headers.len(), 2);
+        for header in &s.compile_headers {
+            assert_eq!(header, &expected);
+            let metrics = CompileSample::from_header(header.as_bytes(), meta.elapsed_ms).unwrap();
+            assert_eq!(metrics.compile_ms, Some(sample.wall_ms));
+            assert_eq!(metrics.peak_bytes, Some(sample.peak_bytes));
+            assert_eq!(metrics.memory_signal, None);
+        }
+    });
 }
 
 #[test]

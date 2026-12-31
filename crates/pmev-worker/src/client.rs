@@ -167,6 +167,7 @@ pub struct EncodedSubmission {
     slot_lease: Option<String>,
     content_type: String,
     segments: Arc<Vec<Vec<u8>>>,
+    pub(crate) compile_header: Option<String>,
     total_len: usize,
 }
 

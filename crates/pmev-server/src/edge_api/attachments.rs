@@ -270,10 +270,11 @@ impl Edge {
         if self
             .chunks
             .reserve_next(&lease.lease_id, sender, report, now, |id| {
-                may_upload(&self.store, id).unwrap_or(false)
+                may_upload(&self.store, id).map_err(EdgeError::from)
             })?
         {
-            self.credit_upload(lease, worker_id, report, now)?;
+            // Waiting for the chunk lock or the store can outlast the lease.
+            self.credit_upload(lease, worker_id, report, now_ms())?;
             return Ok(true);
         }
         Ok(false)

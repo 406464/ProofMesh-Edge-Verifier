@@ -86,10 +86,8 @@ pub(super) fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
             "Retry-After: 1\r\n".to_owned()
         } else if path == PATH_CLAIM && lock(inner).r2.advertise {
             format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
-        } else if path == PATH_HEARTBEAT && lock(inner).advertise_queued {
-            format!("{HEADER_ACCEPT_QUEUED_KPROOF}: {ACCEPT_QUEUED_KPROOF_VALUE}\r\n")
-        } else if path == PATH_HEARTBEAT && lock(inner).advertise_capacity {
-            format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
+        } else if path == PATH_HEARTBEAT {
+            heartbeat_offer(&lock(inner))
         } else {
             String::new()
         };
@@ -101,6 +99,21 @@ pub(super) fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
     let _ = stream.write_all(&[head.as_bytes(), &reply].concat());
 }
 
+fn heartbeat_offer(state: &Inner) -> String {
+    let mut offer = String::new();
+    if state.advertise_queued {
+        offer.push_str(&format!(
+            "{HEADER_ACCEPT_QUEUED_KPROOF}: {ACCEPT_QUEUED_KPROOF_VALUE}\r\n"
+        ));
+    }
+    if state.advertise_capacity {
+        offer.push_str(&format!(
+            "{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n"
+        ));
+    }
+    offer
+}
+
 fn answer(
     path: &str,
     headers: &str,
@@ -108,6 +121,14 @@ fn answer(
     inner: &Mutex<Inner>,
 ) -> Result<Option<Vec<u8>>, EdgeErrorCode> {
     let mut state = lock(inner);
+    if let Some(value) = header(headers, pmev_contract::metrics::COMPILE_HEADER) {
+        // 记录每次收到的头，包括拒收和丢回包后的重试。
+        state.compile_headers.push(value.to_owned());
+        assert!(matches!(
+            path,
+            PATH_SUBMIT_RESULT | PATH_KPROOF_UPLOAD_COMPLETE
+        ));
+    }
     let refusal = state.refuse.get(path).copied().map_or(Ok(()), Err);
     if !matches!(path, PATH_KPROOF_CHUNK | PATH_SUBMIT_RESULT | PATH_RENEW) {
         refusal?;
@@ -396,4 +417,23 @@ fn answer(
         _ => panic!("unexpected path {path}"),
     };
     Ok(Some(encoded.unwrap()))
+}
+
+#[test]
+fn heartbeat_advertises_queued_and_capacity_independently() {
+    let queued = format!("{HEADER_ACCEPT_QUEUED_KPROOF}: {ACCEPT_QUEUED_KPROOF_VALUE}\r\n");
+    let capacity = format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n");
+    for (advertise_queued, advertise_capacity, expected) in [
+        (false, false, String::new()),
+        (true, false, queued.clone()),
+        (false, true, capacity.clone()),
+        (true, true, format!("{queued}{capacity}")),
+    ] {
+        let state = Inner {
+            advertise_queued,
+            advertise_capacity,
+            ..Inner::default()
+        };
+        assert_eq!(heartbeat_offer(&state), expected);
+    }
 }

@@ -124,8 +124,20 @@ async fn put_and_completion_expire_before_the_lease_and_can_be_renewed() {
         put(&rig, &first, &bytes, &request.encoded_sha256).await,
         200
     );
-    let delay = (first.expires_at_ms + 50).saturating_sub(now_ms());
-    tokio::time::sleep(Duration::from_millis(delay)).await;
+    // Expiry uses wall time, but Tokio sleeps on a monotonic clock. A backward
+    // step during sleep can leave the first ticket valid when we wake up.
+    let after_expiry = first.expires_at_ms + 50;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let remaining = after_expiry.saturating_sub(now_ms());
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(remaining)).await;
+        }
+    })
+    .await
+    .expect("wall clock did not reach the upload expiry");
     assert_eq!(
         put(&rig, &first, &bytes, &request.encoded_sha256).await,
         403

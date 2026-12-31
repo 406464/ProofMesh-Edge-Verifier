@@ -1,6 +1,7 @@
 use super::*;
 use crate::edge_api::upload::StoredPart;
 use pmev_contract::edge_v2::{BlobEncoding, KPROOF_CHUNK_BYTES, MAX_DIRECT_KPROOF_BYTES};
+use pmev_store::StoreError;
 use std::io::Write;
 use std::path::Path;
 
@@ -233,16 +234,16 @@ fn queued_upload_reserves_only_metadata_and_keeps_its_original_stall_clock() {
     let b = report('b');
     let reserve = |lease, at| {
         chunks
-            .reserve_next(lease, sender("w"), &b, at, |_| true)
+            .reserve_next(lease, sender("w"), &b, at, |_| Ok(true))
             .unwrap()
     };
     assert!(!reserve("b", 0));
     chunks.begin("a", sender("w"), &a, 1, |_| true).unwrap();
     assert!(!chunks
-        .reserve_next("b", sender("w"), &b, 2, |_| false)
+        .reserve_next("b", sender("w"), &b, 2, |_| Ok(false))
         .unwrap());
     assert!(!chunks
-        .reserve_next("b", sender("x"), &b, 2, |_| true)
+        .reserve_next("b", sender("x"), &b, 2, |_| Ok(true))
         .unwrap());
     assert!(reserve("b", 10));
     assert!(reserve("b", 40));
@@ -279,6 +280,85 @@ fn queued_upload_reserves_only_metadata_and_keeps_its_original_stall_clock() {
 }
 
 #[test]
+fn queued_upload_reserves_space_and_starts_its_clock_only_after_a_successful_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let b = report('b');
+    let chunks = Chunks::open(root.clone(), 2 * b.encoded_size_bytes, STALL, 0).unwrap();
+    let reserve = |at, predecessor| {
+        chunks.reserve_next("b", sender("w"), &b, at, |id| match id {
+            "a" => predecessor,
+            "b" => Ok(true),
+            _ => panic!("unexpected lease"),
+        })
+    };
+    assert_eq!(reserve(0, Err(StoreError::Busy.into())), Ok(false));
+    chunks
+        .begin("a", sender("w"), &report('a'), 0, |_| true)
+        .unwrap();
+    for error in [StoreError::Busy, StoreError::ReadTimeout] {
+        assert_eq!(reserve(5, Err(error.into())), Err(EdgeError::busy(2)));
+        assert!(chunks.lock().queued.is_empty());
+        assert!(!root.join("b").exists());
+        assert_eq!(chunks.time_left_ms("b", 5), None);
+        assert_eq!(chunks.time_left_ms("a", 5), Some(95));
+    }
+    assert_eq!(reserve(6, Ok(false)), Ok(false));
+    assert_eq!(reserve(10, Ok(true)), Ok(true));
+    assert_eq!(chunks.time_left_ms("b", 10), Some(100));
+
+    // A matching retry needs no lookup here. Neither retry nor promotion resets the clock.
+    chunks.forget("a");
+    assert_eq!(
+        chunks.reserve_next("b", sender("w"), &b, 40, |_| panic!("already reserved")),
+        Ok(true)
+    );
+    chunks.begin("b", sender("w"), &b, 60, |_| true).unwrap();
+    assert_eq!(chunks.time_left_ms("b", 109), Some(1));
+    assert_eq!(chunks.time_left_ms("b", 110), Some(0));
+    assert_eq!(chunks.time_left_ms("b", 111), Some(0));
+}
+
+#[test]
+fn queued_upload_rechecks_the_waiting_lease_after_its_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let b = report('b');
+    let chunks = Chunks::open(root.clone(), 2 * b.encoded_size_bytes, STALL, 0).unwrap();
+    chunks
+        .begin("a", sender("w"), &report('a'), 0, |_| true)
+        .unwrap();
+    let reserve = |at, waiting| {
+        let checked = std::cell::RefCell::new(Vec::new());
+        let result = chunks.reserve_next("b", sender("w"), &b, at, |id| {
+            assert!(chunks.state.try_lock().is_err());
+            checked.borrow_mut().push(id.to_owned());
+            if id == "a" {
+                Ok(true)
+            } else {
+                waiting
+            }
+        });
+        assert_eq!(checked.into_inner(), ["a", "b"]);
+        result
+    };
+    for (waiting, expected) in [
+        (Ok(false), EdgeError::STALE),
+        (Err(StoreError::Busy.into()), EdgeError::busy(2)),
+        (Err(StoreError::ReadTimeout.into()), EdgeError::busy(2)),
+    ] {
+        assert_eq!(reserve(5, waiting), Err(expected));
+        assert!(chunks.lock().queued.is_empty());
+        assert!(!root.join("b").try_exists().unwrap());
+        assert_eq!(chunks.time_left_ms("b", 5), None);
+        assert_eq!(chunks.time_left_ms("a", 5), Some(95));
+    }
+    assert_eq!(reserve(10, Ok(true)), Ok(true));
+    assert!(root.join("b").join(QUEUED).is_file());
+    assert_eq!(chunks.time_left_ms("b", 10), Some(100));
+}
+
+#[test]
 fn queued_upload_obeys_member_and_disk_limits_and_sweeps_expired_reservations() {
     let dir = tempfile::tempdir().unwrap();
     let report = report('a');
@@ -289,7 +369,7 @@ fn queued_upload_obeys_member_and_disk_limits_and_sweeps_expired_reservations() 
     let full = Chunks::open(dir.path().join("full"), report.encoded_size_bytes, STALL, 0).unwrap();
     full.begin("a", sender("w"), &report, 0, |_| true).unwrap();
     assert!(!full
-        .reserve_next("b", sender("w"), &report, 1, |_| true)
+        .reserve_next("b", sender("w"), &report, 1, |_| Ok(true))
         .unwrap());
     assert_eq!(full.time_left_ms("b", 1), None);
     let chunks = Chunks::open(dir.path().join("c"), u64::MAX, STALL, 0).unwrap();
@@ -301,7 +381,7 @@ fn queued_upload_obeys_member_and_disk_limits_and_sweeps_expired_reservations() 
     }
     let reserve = |id| {
         chunks
-            .reserve_next(id, sender("w0"), &report, 1, |_| true)
+            .reserve_next(id, sender("w0"), &report, 1, |_| Ok(true))
             .unwrap()
     };
     assert!(!reserve("b"));
