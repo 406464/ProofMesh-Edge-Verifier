@@ -17,7 +17,7 @@ impl JobControl {
     pub fn new(deadline: Instant) -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
-            stop: Mutex::new(None),
+            stop: Mutex::default(),
             phase: Mutex::new(ExecutionPhase::FetchingDeps),
             deadline: Mutex::new(deadline),
             started: AtomicBool::new(false),
@@ -34,9 +34,9 @@ impl JobControl {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// 只记第一个原因。
+    /// 保留首因，同时记住随后可能到达的取消或失租。
     pub fn stop(&self, reason: Stop) {
-        lock(&self.stop).get_or_insert(reason);
+        lock(&self.stop).record(reason);
         self.cancel.store(true, Ordering::SeqCst);
     }
 
@@ -44,7 +44,7 @@ impl JobControl {
     fn stop_before_start(&self, reason: Stop) {
         let mut stop = lock(&self.stop);
         if !self.started.load(Ordering::SeqCst) {
-            stop.get_or_insert(reason);
+            stop.record(reason);
             self.cancel.store(true, Ordering::SeqCst);
         }
     }
@@ -53,14 +53,21 @@ impl JobControl {
     fn begin_start(&self) -> bool {
         // 与 `stop_before_start` 共用一把锁，两者只有一个生效。
         let stop = lock(&self.stop);
-        if stop.is_none() {
+        if stop.first.is_none() {
             self.started.store(true, Ordering::SeqCst);
         }
-        stop.is_none()
+        stop.first.is_none()
     }
 
+    #[cfg(test)]
     pub fn stop_reason(&self) -> Option<Stop> {
-        *lock(&self.stop)
+        lock(&self.stop).first
+    }
+
+    /// 只在交卷和退单时优先看租约是否失效，诊断仍使用首因。
+    fn delivery_stop(&self) -> Option<Stop> {
+        let stop = lock(&self.stop);
+        stop.terminal.or(stop.first)
     }
 
     pub fn set_phase(&self, phase: ExecutionPhase) {
@@ -76,8 +83,7 @@ impl JobControl {
     }
 
     pub(super) fn lease_over(&self) -> bool {
-        Instant::now() >= self.deadline()
-            || matches!(self.stop_reason(), Some(Stop::LeaseLost | Stop::Cancelled))
+        Instant::now() >= self.deadline() || lock(&self.stop).terminal.is_some()
     }
 
     fn set_deadline(&self, deadline: Instant) {
@@ -140,7 +146,7 @@ impl<E: JobEngine> Runner<'_, E> {
             self.engine.execute(prepared, job, control)
         }))
         .unwrap_or_else(|_| infra_fault(FailureClass::Environment, "internal worker error"));
-        if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.stop_reason() {
+        if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.delivery_stop() {
             log!("{}: {}; result discarded", lease.lease_id, stop.as_str());
             return Ok(());
         }
@@ -248,7 +254,7 @@ impl<E: JobEngine> Runner<'_, E> {
 
     /// 开工前放弃任务。
     fn give_back(&self, lease: &LeaseRef, control: &JobControl, reason: DeclineReason) {
-        let reason = match control.stop_reason() {
+        let reason = match control.delivery_stop() {
             Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) => {
                 log!("{}: {}", lease.lease_id, stop.as_str());
                 return;

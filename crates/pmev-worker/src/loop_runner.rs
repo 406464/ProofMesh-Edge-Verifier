@@ -88,11 +88,27 @@ impl Stop {
     }
 }
 
+/// 本机停止计算时，租约仍可能允许上报。
+#[derive(Debug, Default)]
+struct StopState {
+    first: Option<Stop>,
+    terminal: Option<Stop>,
+}
+
+impl StopState {
+    fn record(&mut self, reason: Stop) {
+        self.first.get_or_insert(reason);
+        if matches!(reason, Stop::Cancelled | Stop::LeaseLost) {
+            self.terminal.get_or_insert(reason);
+        }
+    }
+}
+
 /// 一个任务的共享状态。
 #[derive(Debug)]
 pub struct JobControl {
     cancel: Arc<AtomicBool>,
-    stop: Mutex<Option<Stop>>,
+    stop: Mutex<StopState>,
     phase: Mutex<ExecutionPhase>,
     deadline: Mutex<Instant>,
     started: AtomicBool,
