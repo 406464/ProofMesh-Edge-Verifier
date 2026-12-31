@@ -78,6 +78,7 @@ impl Store {
                         total_slots: busy_slots,
                         workers: Vec::new(),
                         capacity_workers: Vec::new(),
+                        eligible_formal: Default::default(),
                         reservations: Default::default(),
                     })
                 },
@@ -108,9 +109,18 @@ impl Store {
                     active_jobs: uint(r.get("active_jobs")?),
                 });
             }
-            stats.capacity_workers =
-                capacity_workers(conn, lane_id, idle_lane, now, since, online, &mut stats.workers)?;
+            stats.capacity_workers = capacity_workers(
+                conn,
+                lane_id,
+                idle_lane,
+                now,
+                since,
+                online,
+                &mut stats.workers,
+            )?;
             stats.reservations = crate::admission::reservations(conn, now)?;
+            stats.eligible_formal =
+                crate::formal_repo::eligible_offers(conn, &stats.capacity_workers, now, online)?;
             Ok(stats)
         })
     }
@@ -129,7 +139,9 @@ pub(crate) fn capacity_workers(
     // Read evidence and penalties with the same snapshot as worker
     // trust and leases. Do not issue a separate query for each row.
     // Include offline siblings in the bounded detail view, newest first.
-    let progress_since = details.last().map_or(online, |w| online.min(w.record.last_seen_at_ms as i64));
+    let progress_since = details
+        .last()
+        .map_or(online, |w| online.min(w.record.last_seen_at_ms as i64));
     let mut progress = crate::DraftProgress::load_recent(conn, progress_since)?;
     for worker in details {
         worker.draft_blocked = progress

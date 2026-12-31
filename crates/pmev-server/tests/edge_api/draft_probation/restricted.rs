@@ -1,5 +1,6 @@
 //! HTTP and SQLite integration. The host, kernel and worker are test doubles.
 //! No qualification, reservation or lease is injected into the database.
+mod member_block;
 mod progress;
 use super::*;
 use pmev_server::config::{CallbackConfig, Secret};

@@ -8,6 +8,8 @@ use pmev_contract::pm_v1::{LeanPayload, Request};
 use pmev_contract::tier::MemoryTier;
 use std::sync::{Arc, Barrier};
 
+mod member_block;
+
 fn add(store: &Store, id: &str, member: &str) -> FormalPermit {
     store
         .register_worker(

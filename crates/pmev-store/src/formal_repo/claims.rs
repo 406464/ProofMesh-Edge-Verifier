@@ -3,18 +3,28 @@ use crate::convert::{enum_text, uint};
 use crate::ClaimFilter;
 use pmev_contract::edge_v2::LeaseRef;
 
-fn permitted(conn: &Connection, p: &FormalPermit, now: i64) -> Result<bool> {
+fn permitted(
+    conn: &Connection,
+    p: &FormalPermit,
+    now: i64,
+    snapshot: Option<&crate::DraftProgress>,
+) -> Result<bool> {
     if p.expires_at_ms <= uint(now)
         || !current_permit(conn, &p.worker_id, now)?.is_some_and(|old| old.same_grant(p))
     {
         return Ok(false);
     }
-    crate::canary_repo::draft_allows_formal(conn, &p.worker_id, &p.scope, uint(now))
+    crate::canary_repo::draft_allows_formal(conn, &p.worker_id, &p.scope, uint(now), snapshot)
 }
 
 // Submitted holds count here even though they no longer consume a CPU slot.
-fn available(conn: &Connection, p: &FormalPermit, now: i64) -> Result<bool> {
-    Ok(permitted(conn, p, now)? && conn.prepare_cached(
+fn available(
+    conn: &Connection,
+    p: &FormalPermit,
+    now: i64,
+    snapshot: Option<&crate::DraftProgress>,
+) -> Result<bool> {
+    Ok(permitted(conn, p, now, snapshot)? && conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM workers WHERE worker_id=?1 AND length(client_version)>0)
          AND NOT EXISTS(SELECT 1 FROM job_leases l JOIN formal_leases f USING(lease_id)
           WHERE l.member_id=?2 COLLATE NOCASE AND l.released_at_ms IS NULL)")?
@@ -22,12 +32,28 @@ fn available(conn: &Connection, p: &FormalPermit, now: i64) -> Result<bool> {
 }
 
 pub(crate) fn eligible(conn: &Connection, p: &FormalPermit, now: i64) -> Result<bool> {
-    Ok(available(conn, p, now)? && progress::read(conn, p)?.negative > 0)
+    Ok(available(conn, p, now, None)? && progress::read(conn, p)?.negative > 0)
+}
+
+impl crate::HostCapacityWorker {
+    /// Use only inside the transaction that loaded this worker. Live
+    /// claims and deliveries always load fresh evidence.
+    pub(crate) fn eligible_offer(
+        &self,
+        conn: &Connection,
+        p: &FormalPermit,
+        now: i64,
+    ) -> Result<bool> {
+        Ok(self.worker_id == p.worker_id
+            && self.member_id.eq_ignore_ascii_case(&p.member_id)
+            && available(conn, p, now, Some(&self.draft_progress))?
+            && progress::read(conn, p)?.negative > 0)
+    }
 }
 
 fn allowed_job(conn: &Connection, job: i64, f: &FormalBinding, now: i64) -> Result<bool> {
     let p = &f.permit;
-    if !available(conn, p, now)? {
+    if !available(conn, p, now, None)? {
         return Ok(false);
     }
     let fits: bool = conn.prepare_cached(
@@ -237,6 +263,15 @@ fn same_version(conn: &Connection, lease_id: &str) -> Result<bool> {
         .query_row([lease_id], |r| r.get(0))?)
 }
 
+// Only restricted leases have a binding. A member block fences these leases
+// without withdrawing the host permit or re-testing the worker's draft score.
+pub(super) fn ensure_member_unblocked(conn: &Connection, binding: &FormalBinding) -> Result<()> {
+    if crate::DraftProgress::member_blocked(conn, &binding.permit.member_id)? {
+        return Err(StoreError::StaleLease("restricted formal lease blocked"));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_current(conn: &Connection, held: &Held, now: i64) -> Result<()> {
     let Some(f) = binding(conn, &held.lease.lease_id)? else {
         if !held.trusted && is_pilot(conn, held.job_id)? {
@@ -249,12 +284,12 @@ pub(crate) fn check_current(conn: &Connection, held: &Held, now: i64) -> Result<
     {
         return Err(StoreError::StaleLease("formal permit changed"));
     }
-    Ok(())
+    ensure_member_unblocked(conn, &f)
 }
 
 impl Store {
     pub fn formal_eligible(&self, p: &FormalPermit, now_ms: u64) -> Result<bool> {
-        self.read(|conn| eligible(conn, p, int(now_ms)?))
+        self.read(|conn| super::eligible(conn, p, int(now_ms)?))
     }
 
     pub fn formal_live(&self, lease: &LeaseRef, p: &FormalPermit, now_ms: u64) -> Result<bool> {
@@ -268,7 +303,7 @@ impl Store {
                 && held.running(now).is_ok()
                 && binding(conn, &lease.lease_id)?.is_some_and(|f| f.permit.same_grant(p))
                 && same_version(conn, &lease.lease_id)?
-                && permitted(conn, p, now)?)
+                && permitted(conn, p, now, None)?)
         })
     }
 }

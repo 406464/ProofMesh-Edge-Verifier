@@ -158,6 +158,37 @@ fn permit_row(r: &Row<'_>) -> rusqlite::Result<FormalPermit> {
     })
 }
 
+/// Join the small active-grant set to online workers. All capacity checks
+/// share the host-stats snapshot, including its batch of member blocks.
+pub(crate) fn eligible_offers(
+    conn: &Connection,
+    workers: &[crate::HostCapacityWorker],
+    now: i64,
+    online: i64,
+) -> Result<std::collections::HashMap<String, FormalPermit>> {
+    let mut eligible = std::collections::HashMap::new();
+    if workers.is_empty() || !enabled(conn)? {
+        return Ok(eligible);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.worker_id,generation,permit_id,p.member_id,scope,environment_id,expires_at_ms
+         FROM formal_permits p INDEXED BY idx_formal_active_grant CROSS JOIN workers w USING(worker_id)
+         WHERE p.revoked=0 AND p.expires_at_ms>?1 AND w.last_seen_at_ms>=?2"
+    )?;
+    let mut grants = stmt
+        .query_map([now, online], permit_row)?
+        .map(|p| p.map(|p| (p.worker_id.clone(), p)))
+        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+    for worker in workers {
+        if let Some((id, p)) = grants.remove_entry(&worker.worker_id) {
+            if worker.eligible_offer(conn, &p, now)? {
+                eligible.insert(id, p);
+            }
+        }
+    }
+    Ok(eligible)
+}
+
 pub(crate) fn current_permit(
     conn: &Connection,
     worker_id: &str,
@@ -204,10 +235,53 @@ pub(crate) fn withdraw_worker(conn: &Connection, worker_id: &str) -> Result<()> 
     Ok(())
 }
 
+/// Called in the writer transaction that records a block or reopens the store.
+/// Reservations are disposable. The admission decision and host grant survive.
+pub(crate) fn reclaim_blocked(conn: &Connection, member: Option<&str>, now: i64) -> Result<()> {
+    const BLOCKED: &str = "SELECT w.member_id
+        FROM draft_restrictions r INDEXED BY idx_draft_blocked JOIN workers w USING(worker_id)
+        WHERE r.blocked=1 AND (?1 IS NULL OR w.member_id=?1 COLLATE NOCASE)";
+    let admission = crate::admission::enabled(conn)?;
+    let formal = enabled(conn)?;
+    if !conn.table_exists(None, "draft_restrictions")? {
+        return Ok(());
+    }
+    if admission {
+        conn.prepare_cached(&format!(
+            "DELETE FROM admission_reservations WHERE member_id COLLATE NOCASE IN ({BLOCKED})"
+        ))?
+        .execute([member])?;
+    }
+    if formal {
+        // Submitted probes and audits still need a verdict. For work,
+        // revoke_formal_lease preserves freezes and returns the attempt to the center.
+        let ids = conn
+            .prepare_cached(&format!(
+                "SELECT l.lease_id FROM job_leases l JOIN formal_leases f USING(lease_id)
+                 WHERE l.released_at_ms IS NULL AND NOT l.trusted
+                   AND (f.purpose='work' OR l.lease_state<>'submitted')
+                   AND l.member_id COLLATE NOCASE IN ({BLOCKED})"
+            ))?
+            .query_map([member], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let held = Held::load(conn, &id)?.ok_or(StoreError::UnknownJob)?;
+            revoke_formal_lease(conn, &held, now)?;
+        }
+    }
+    Ok(())
+}
+
 fn withdraw_leases(conn: &Connection, worker_id: &str, now: i64) -> Result<()> {
-    let ids = conn.prepare_cached(
-        "SELECT l.lease_id FROM job_leases l JOIN formal_leases f USING(lease_id)
-        JOIN formal_permits p USING(permit_id) WHERE l.worker_id=?1 AND p.revoked AND l.released_at_ms IS NULL")?
+    // A submitted probe or audit belongs to the judge. Revocation can
+    // race a block in either order and must never discard that evidence.
+    let ids = conn
+        .prepare_cached(
+            "SELECT l.lease_id FROM job_leases l JOIN formal_leases f USING(lease_id)
+        JOIN formal_permits p USING(permit_id)
+        WHERE l.worker_id=?1 AND p.revoked AND l.released_at_ms IS NULL
+          AND (f.purpose='work' OR l.lease_state<>'submitted')",
+        )?
         .query_map([worker_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
@@ -253,7 +327,9 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM workers
                 WHERE worker_id=?1 AND member_id=?2 COLLATE NOCASE AND (?3 OR trust_state<>'quarantined'))",
                 params![p.worker_id, p.member_id, revoke], |r| r.get(0))?;
-            if !matches {
+            // A grant may arrive after the draft judge committed a block.
+            // Keep explicit withdrawals available even then.
+            if !matches || (!revoke && crate::DraftProgress::member_blocked(conn, &p.member_id)?) {
                 return Ok(false);
             }
             ensure_storage(conn)?;

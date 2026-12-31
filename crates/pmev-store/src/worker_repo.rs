@@ -69,6 +69,9 @@ pub struct HostStats {
     /// Complete online-worker load used to aggregate leased capacity before
     /// the bounded worker-detail sample is truncated.
     pub capacity_workers: Vec<HostCapacityWorker>,
+    /// Grants verified in this read snapshot, keyed by the same worker ID.
+    /// Reporting only. Every live admission still rechecks its own grant.
+    pub eligible_formal: std::collections::HashMap<String, crate::FormalPermit>,
     /// In the same read snapshot as the leases, so conversion is counted once.
     pub reservations: crate::admission::Reservations,
 }

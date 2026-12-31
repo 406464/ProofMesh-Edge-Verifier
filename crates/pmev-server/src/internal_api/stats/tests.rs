@@ -178,6 +178,60 @@ fn a_busy_single_slot_draft_worker_keeps_its_qualification() {
     assert_eq!((idle.max, idle.free), (1, 1));
 }
 
+impl LaneState {
+    // Exercise both admission and reporting on the same SQLite worker snapshot.
+    pub(crate) fn assert_member_pool(
+        &self,
+        permit: &pmev_store::FormalPermit,
+        review: &dyn crate::edge_api::FinalReview,
+        eligible: bool,
+    ) {
+        let now = now_ms();
+        let reports = self.metrics.capacity_reports();
+        let id = permit.worker_id.as_str();
+        let limit = HOME_SMALL_LEAF_ESTIMATE_MB;
+        assert_eq!(reports.permit(id, now, limit).as_ref(), Some(permit));
+        let stored = self.store.formal_permit(id, now).unwrap();
+        assert_eq!(stored.as_ref(), Some(permit));
+        assert_eq!(self.store.formal_eligible(permit, now).unwrap(), eligible);
+        let online = now.saturating_sub(ONLINE_WINDOW_MS);
+        let stats = self
+            .store
+            .host_stats(&self.id, &self.idle_lane, now, 0, online, 10)
+            .unwrap();
+        let worker = stats
+            .capacity_workers
+            .iter()
+            .find(|w| w.worker_id == id)
+            .unwrap();
+        assert_eq!(worker.draft_progress.blocked, !eligible);
+        assert_eq!(stats.eligible_formal.get(id), eligible.then_some(permit));
+        for public in [false, true] {
+            let slot = admission_offer(&reports, worker, now, limit, public);
+            assert_eq!(slot.map(|s| s.free), eligible.then_some(2));
+        }
+        let pool = pool::Totals::for_pool(
+            "test",
+            Some(&self.environment),
+            Some("review"),
+            || review.formal_ready(&self.environment) && review.decisions_healthy(),
+            &reports,
+            now,
+        );
+        let answer = stats_answer(self, stats, now, vec![], Some(pool)).unwrap();
+        let members = u64::from(eligible);
+        assert_eq!(answer.draft_workers, members);
+        assert_eq!(answer.available_l1_draft_slots, Some(2 * members));
+        let pool = serde_json::to_value(answer.pool_v2.unwrap()).unwrap();
+        assert_eq!(pool["review_ready"], true);
+        assert_eq!(pool["shared_free"], 2 * members);
+        assert_eq!(pool["l1"]["members"], members);
+        assert_eq!(pool["l1"]["free"], 2 * members);
+        assert_eq!(pool["formal_compute"]["members"], members);
+        assert_eq!(pool["formal_compute"]["free"], members);
+    }
+}
+
 #[test]
 fn formal_offer_needs_a_live_poll_and_fresh_heartbeat_with_enough_memory() {
     let (mut worker, mut cap) = newcomer();

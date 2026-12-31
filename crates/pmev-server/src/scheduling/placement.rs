@@ -272,10 +272,11 @@ impl Scheduler {
         let candidates: Vec<_> = seekers
             .iter()
             .filter(|s| {
-                s.demand
-                    .filters
-                    .iter()
-                    .any(|f| f.capabilities.iter().any(|c| c == DRAFT_CAPABILITY))
+                s.demand.restricted.is_some()
+                    || s.demand
+                        .filters
+                        .iter()
+                        .any(|f| f.capabilities.iter().any(|c| c == DRAFT_CAPABILITY))
             })
             .map(|s| s.demand.worker_id.as_str())
             .collect();
@@ -318,7 +319,9 @@ impl Scheduler {
                         offer.environments |= environment_bit(id);
                     }
                     for capability in &filter.capabilities {
-                        if capability == DRAFT_CAPABILITY && blocked.contains(id) {
+                        if (capability == DRAFT_CAPABILITY || seeker.demand.restricted.is_some())
+                            && blocked.contains(id)
+                        {
                             continue;
                         }
                         offer.classes |= class_bit(&filter.lane_id, capability);

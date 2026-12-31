@@ -76,7 +76,9 @@ impl Store {
     pub fn set_formal_audit_due(&self, permit: &FormalPermit, due: bool) -> Result<()> {
         let p = permit.clone();
         self.write(Durability::Full, move |conn, _| {
-            if !current_permit(conn, &p.worker_id, 0)?.is_some_and(|old| old.same_grant(&p)) {
+            if !current_permit(conn, &p.worker_id, 0)?.is_some_and(|old| old.same_grant(&p))
+                || crate::DraftProgress::member_blocked(conn, &p.member_id)?
+            {
                 return Err(StoreError::RevisionConflict);
             }
             initialize(conn, &p)?;

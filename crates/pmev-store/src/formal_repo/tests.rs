@@ -1,6 +1,7 @@
 //! SQLite tests for the claim and arbitration boundaries. The fixture
 //! represents a worker after the separate canary suite has qualified it.
 use super::*;
+mod member_block;
 mod verdicts;
 
 pub(crate) fn qualify(
@@ -546,8 +547,7 @@ fn reserve(store: &Store, p: &FormalPermit, expiry: u64) -> String {
     id
 }
 
-#[test]
-fn audit_substitution_survives_restart_without_a_center_takeover() {
+fn audit_stock() -> (TempDir, Store, FormalPermit, String) {
     let (dir, store) = open();
     let a = qualify(&store, "edge", "Ada", "env");
     let mut profile = store.worker("edge").unwrap().unwrap().profile;
@@ -579,11 +579,15 @@ fn audit_substitution_survives_restart_without_a_center_takeover() {
         job: sample,
     };
     assert!(store.stock_formal_canary(test, "origin", None, 8).unwrap());
+    (dir, store, b, id)
+}
+
+fn submit_audit(store: &Store, b: &FormalPermit, id: &str) {
     assert!(store
-        .assign_formal_canary_if_fits("audit", "auditor", 4096, 9)
+        .assign_restricted_canary_if_fits("audit", "auditor", 4096, 9)
         .unwrap());
     let l = store
-        .claim_audit(filter("auditor", "audit"), 1, &b, &id, 10)
+        .claim_audit(filter("auditor", "audit"), 1, b, id, 10)
         .unwrap()
         .unwrap()
         .lease;
@@ -603,6 +607,12 @@ fn audit_substitution_survives_restart_without_a_center_takeover() {
             12,
         )
         .unwrap();
+}
+
+#[test]
+fn audit_substitution_survives_restart_without_a_center_takeover() {
+    let (dir, store, b, id) = audit_stock();
+    submit_audit(&store, &b, &id);
     drop(store);
     let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
     assert!(store

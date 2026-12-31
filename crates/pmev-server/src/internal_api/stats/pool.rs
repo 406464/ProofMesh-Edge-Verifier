@@ -1,11 +1,9 @@
 //! One physical offer per worker across all lanes. Formal compute is a
 //! subset of the L1 pool, with an additional one-per-member constraint.
-use super::{
-    draft_ready, store_error, ApiError, HostCapacityWorker, LaneState, Offer, ReportedCapacity,
-};
+use super::{draft_ready, HostCapacityWorker, LaneState, Offer, ReportedCapacity};
 use crate::internal_api::{AdmissionPool, CapacityReports};
-use pmev_store::admission::{Reservations, SlotOffer};
-use pmev_store::FormalPermit;
+use pmev_store::admission::SlotOffer;
+use pmev_store::{FormalPermit, HostStats};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -31,7 +29,8 @@ struct Capacity {
 }
 
 pub(super) struct Totals<'a> {
-    pool: &'a AdmissionPool,
+    pool_id: &'a str,
+    environment: Option<&'a str>,
     now: u64,
     valid_until_ms: u64,
     review_ready: bool,
@@ -43,16 +42,35 @@ pub(super) struct Totals<'a> {
 
 impl<'a> Totals<'a> {
     pub(super) fn new(pool: &'a AdmissionPool, reports: &CapacityReports, now: u64) -> Self {
-        let reviewer_until = pool.reviewer_worker.as_deref().and_then(|worker| {
+        Self::for_pool(
+            &pool.id,
+            pool.l1_environment.as_deref(),
+            pool.reviewer_worker.as_deref(),
+            || pool.review_ready(),
+            reports,
+            now,
+        )
+    }
+
+    pub(super) fn for_pool(
+        pool_id: &'a str,
+        environment: Option<&'a str>,
+        reviewer: Option<&str>,
+        review_ready: impl FnOnce() -> bool,
+        reports: &CapacityReports,
+        now: u64,
+    ) -> Self {
+        let reviewer_until = reviewer.and_then(|worker| {
             reports.reviewer_until(worker, now, super::HOME_SMALL_LEAF_ESTIMATE_MB, None)
         });
         let deadline = now.saturating_add(10_000);
         Self {
-            pool,
+            pool_id,
+            environment,
             now,
             valid_until_ms: deadline.min(reviewer_until.unwrap_or(deadline)),
             review_ready: reviewer_until.is_some()
-                && pool.review_ready()
+                && review_ready()
                 && !reports.audit_unavailable(),
             members: BTreeSet::new(),
             free: 0,
@@ -66,14 +84,14 @@ impl<'a> Totals<'a> {
         lane: &LaneState,
         worker: &HostCapacityWorker,
         offer: &Offer<'_>,
-        held: &Reservations,
+        snapshot: &HostStats,
         scope: Option<&str>,
-    ) -> Result<(), ApiError> {
-        let Some(env) = self.pool.l1_environment.as_deref() else {
-            return Ok(());
+    ) {
+        let Some(env) = self.environment else {
+            return;
         };
         let Some(cap) = qualified(worker, offer, scope, self.now) else {
-            return Ok(());
+            return;
         };
         let member = worker.member_id.to_ascii_lowercase();
         self.members.insert(member.clone());
@@ -88,24 +106,23 @@ impl<'a> Totals<'a> {
                 self.now,
                 super::HOME_SMALL_LEAF_ESTIMATE_MB,
             ) {
-                if permit.environment_id == env
-                    && lane
-                        .store
-                        .formal_eligible(&permit, self.now)
-                        .map_err(store_error)?
-                {
+                if let Some(stored) = snapshot.eligible_formal.get(&worker.worker_id).filter(|p| {
+                    permit.environment_id == env
+                        && permit.expires_at_ms > self.now
+                        && p.same_grant(&permit)
+                }) {
                     self.valid_until_ms = self
                         .valid_until_ms
+                        .min(stored.expires_at_ms)
                         .min(permit.expires_at_ms)
                         .min(poll_until);
                     self.formal_members.insert(member.clone());
-                    if offer.free > 0 && !held.formal_members.contains(&member) {
+                    if offer.free > 0 && !snapshot.reservations.formal_members.contains(&member) {
                         self.formal_free.insert(member);
                     }
                 }
             }
         }
-        Ok(())
     }
 
     pub(super) fn summary(self) -> Summary {
@@ -116,8 +133,8 @@ impl<'a> Totals<'a> {
             hash.update(member.as_bytes());
         }
         Summary {
-            l1_environment: self.pool.l1_environment.clone(),
-            pool_id: self.pool.id.clone(),
+            l1_environment: self.environment.map(str::to_owned),
+            pool_id: self.pool_id.to_owned(),
             as_of_ms: self.now,
             valid_until_ms: self.valid_until_ms,
             cohort: hex::encode(hash.finalize()),

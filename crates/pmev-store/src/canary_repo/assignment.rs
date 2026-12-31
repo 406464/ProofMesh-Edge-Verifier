@@ -37,6 +37,13 @@ pub(super) const FORMAL_SOURCE_PRESENT: &str = "EXISTS (SELECT 1 FROM jobs origi
                AND origin.canary_kind IS NULL AND origin.trusted
                AND origin.signed_payload IS NOT NULL AND origin.signed_mac IS NOT NULL)";
 
+enum Assignment {
+    Ordinary,
+    Formal,
+    Restricted,
+    Draft(DraftProgress),
+}
+
 // Both reservation and claim must reject an effective member block, even
 // when the caller has supplied a matching, already blocked snapshot.
 fn probe_progress_allows(
@@ -180,7 +187,13 @@ impl Store {
         memory_cap_mb: u32,
         now_ms: u64,
     ) -> Result<bool> {
-        self.assign_checked(canary_id, worker_id, memory_cap_mb, now_ms, None, false)
+        self.assign_checked(
+            canary_id,
+            worker_id,
+            memory_cap_mb,
+            now_ms,
+            Assignment::Ordinary,
+        )
     }
 
     /// Formal dispatch additionally requires a retained, signed origin. Check
@@ -192,7 +205,31 @@ impl Store {
         memory_cap_mb: u32,
         now_ms: u64,
     ) -> Result<bool> {
-        self.assign_checked(canary_id, worker_id, memory_cap_mb, now_ms, None, true)
+        self.assign_checked(
+            canary_id,
+            worker_id,
+            memory_cap_mb,
+            now_ms,
+            Assignment::Formal,
+        )
+    }
+
+    /// Restricted audits depend on draft eligibility. Recheck member blocks
+    /// before permanently reserving stock. Independent trusted audits do not.
+    pub fn assign_restricted_canary_if_fits(
+        &self,
+        canary_id: &str,
+        worker_id: &str,
+        memory_cap_mb: u32,
+        now_ms: u64,
+    ) -> Result<bool> {
+        self.assign_checked(
+            canary_id,
+            worker_id,
+            memory_cap_mb,
+            now_ms,
+            Assignment::Restricted,
+        )
     }
 
     /// Reserve a draft probe only while the same worker still needs it.
@@ -211,8 +248,7 @@ impl Store {
             worker_id,
             memory_cap_mb,
             now_ms,
-            Some(expected.cloned().unwrap_or_default()),
-            false,
+            Assignment::Draft(expected.cloned().unwrap_or_default()),
         )
     }
 
@@ -222,14 +258,15 @@ impl Store {
         worker_id: &str,
         memory_cap_mb: u32,
         now_ms: u64,
-        probe: Option<DraftProgress>,
-        formal: bool,
+        assignment: Assignment,
     ) -> Result<bool> {
         let now = int(now_ms)?;
         let (canary_id, worker_id) = (canary_id.to_owned(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, _| {
-            if probe.is_some() {
-                if !probe_progress_allows(conn, &worker_id, probe.as_ref(), now_ms)? {
+            let formal = matches!(assignment, Assignment::Formal | Assignment::Restricted);
+            let probe = matches!(assignment, Assignment::Draft(_));
+            if let Assignment::Draft(expected) = &assignment {
+                if !probe_progress_allows(conn, &worker_id, Some(expected), now_ms)? {
                     return Ok(false);
                 }
             } else {
@@ -242,7 +279,9 @@ impl Store {
                          WHERE c.canary_id = ?1 AND j.capability = ?2)",
                     )?
                     .query_row(params![canary_id, DRAFT_CAPABILITY], |r| r.get(0))?;
-                if draft && DraftProgress::load(conn, &worker_id)?.blocked {
+                if (draft || matches!(assignment, Assignment::Restricted))
+                    && DraftProgress::load(conn, &worker_id)?.blocked
+                {
                     return Ok(false);
                 }
             }
@@ -272,7 +311,7 @@ impl Store {
                                  AND active.state NOT IN ('completed', 'exhausted')))",
                     saw = MEMBER_SAW_WORK,
                 ))?
-                .execute(params![canary_id, worker_id, now, memory_cap_mb, probe.is_some(), formal])?;
+                .execute(params![canary_id, worker_id, now, memory_cap_mb, probe, formal])?;
             Ok(changed == 1)
         })
     }

@@ -40,6 +40,7 @@ pub(super) async fn me(
         return Err(EdgeError::INVALID);
     }
     let id = caller.identity;
+    let authenticated_member = id.member_id.clone();
     let enrolled = !edge.is_central(&id) && edge.config.draft_probation_for(&id.member_id);
     let pilot = enrolled && !id.trusted && edge.config.formal_compute;
     let listener = edge.clone();
@@ -85,7 +86,10 @@ pub(super) async fn me(
                         })
                 })
         });
-        let draft_state = if draft.blocked || draft.cooldown_until_ms > now {
+        let draft_state = if draft.blocked
+            || draft.cooldown_until_ms > now
+            || (record.is_none() && store.draft_member_blocked(&authenticated_member)?)
+        {
             Blocked
         } else if pending {
             Pending

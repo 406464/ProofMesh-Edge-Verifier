@@ -373,3 +373,5 @@ async fn background_exercises_need_only_a_poll_and_fresh_checker() {
     stop.send(true).unwrap();
     task.await.unwrap();
 }
+
+mod member_pool;

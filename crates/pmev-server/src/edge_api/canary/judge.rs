@@ -129,7 +129,9 @@ impl CanaryDesk {
             return self.judge_probe(reported, fingerprint);
         }
         if reported.is_formal_probe {
-            return self.judge_formal_probe(reported, fingerprint).map(|()| Disposition::Finished);
+            return self
+                .judge_formal_probe(reported, fingerprint)
+                .map(|()| Disposition::Finished);
         }
         let ReportedCanary {
             canary_id,

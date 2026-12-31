@@ -313,6 +313,7 @@ impl Store {
         if !self
             .formal_permit(&permit.worker_id, now_ms)?
             .is_some_and(|p| p.same_grant(permit))
+            || self.draft_member_blocked(&permit.member_id)?
             || !self.formal_progress(permit)?.audit_due
         {
             return Ok((Vec::new(), 0));

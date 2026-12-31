@@ -22,8 +22,15 @@ pub(crate) fn draft_allows_formal(
     worker_id: &str,
     formal_scope: &str,
     now_ms: u64,
+    snapshot: Option<&DraftProgress>,
 ) -> Result<bool> {
-    let p = DraftProgress::load(conn, worker_id)?;
+    let loaded;
+    let p = if let Some(known) = snapshot {
+        known
+    } else {
+        loaded = DraftProgress::load(conn, worker_id)?;
+        &loaded
+    };
     let trust = WorkerTrust::load(conn, worker_id)?;
     let bad = 3 * u64::from(trust.custody_failed) + 10 * u64::from(trust.spot_audit_failed);
     let expired = if p.retest_due_ms == 0 {
@@ -149,6 +156,11 @@ impl Store {
         negative: bool,
     ) -> Result<Option<StoredCanary>> {
         self.read(|conn| {
+            if let Some(worker) = worker_id {
+                if DraftProgress::load(conn, worker)?.blocked {
+                    return Ok(None);
+                }
+            }
             let mut stmt = conn.prepare_cached(
                 "SELECT c.canary_id, c.record, j.request_id, j.state, c.worker_id
                  FROM canaries c JOIN jobs j USING(job_id)

@@ -152,6 +152,11 @@ impl Store {
         self.write(Durability::Full, move |conn, _| {
             let held = Held::awaiting_verdict(conn, &lease, &worker)?;
             let grant = verify(conn, &held, digest.as_deref())?;
+            if let Some(binding) = &grant {
+                if !frozen(conn, &held)? {
+                    claims::ensure_member_unblocked(conn, binding)?;
+                }
+            }
             ensure_storage(conn)?;
             conn.execute(
                 "INSERT INTO formal_decisions(lease_id,digest) VALUES(?1,?2)

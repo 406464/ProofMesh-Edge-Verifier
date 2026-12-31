@@ -48,7 +48,7 @@ pub(crate) fn ensure_storage(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn enabled(conn: &Connection) -> Result<bool> {
+pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     // Read through SQL. Metadata lookups alone can miss DDL committed by
     // another connection since this pooled reader's previous transaction.
     let (tables, version): (i64, Option<i64>) = conn
@@ -339,6 +339,7 @@ impl Store {
                 )?;
                 for worker in workers {
                     if worker.member_id.eq_ignore_ascii_case(&submitter)
+                        || worker.draft_progress.blocked
                         || worker.memory_tier < min_tier
                         || worker.trust_state == pmev_contract::edge_v2::TrustState::Quarantined
                         || (public_l1
@@ -360,10 +361,8 @@ impl Store {
                     let mut expires = int(slot.expires_ms)?;
                     if public_l1 {
                         let Some(permit) = slot.permit else { continue };
-                        if permit.worker_id != worker.worker_id
-                            || !permit.member_id.eq_ignore_ascii_case(&worker.member_id)
-                            || permit.environment_id != request.environment_id
-                            || !crate::formal_repo::eligible(conn, &permit, int(clock())?)?
+                        if permit.environment_id != request.environment_id
+                            || !worker.eligible_offer(conn, &permit, int(clock())?)?
                         {
                             continue;
                         }

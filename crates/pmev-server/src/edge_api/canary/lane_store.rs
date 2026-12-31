@@ -137,12 +137,12 @@ impl CanaryStore for LaneCanaries<'_> {
         _member_id: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let assigned = self.store.assign_formal_canary_if_fits(
-            canary_id,
-            worker_id,
-            self.memory_cap_mb,
-            now_ms,
-        )?;
+        let reserve = if self.restricted.is_some() {
+            pmev_store::Store::assign_restricted_canary_if_fits
+        } else {
+            pmev_store::Store::assign_formal_canary_if_fits
+        };
+        let assigned = reserve(self.store, canary_id, worker_id, self.memory_cap_mb, now_ms)?;
         self.assigned |= assigned;
         if self.restricted.is_some() && !assigned {
             // A reservation race or a lost origin never falls through to

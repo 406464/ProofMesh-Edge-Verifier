@@ -161,7 +161,11 @@ pub(super) async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError
                     active_jobs: lane_stats.active_by_worker.values().sum(),
                 });
             }
-            encode_stats(stats_answer(&reader, stats, now, lanes)?)
+            let pool = reader
+                .pool
+                .as_ref()
+                .map(|pool| pool::Totals::new(pool, &reader.metrics.capacity_reports(), now));
+            encode_stats(stats_answer(&reader, stats, now, lanes, pool)?)
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
@@ -308,6 +312,7 @@ fn stats_answer(
     stats: HostStats,
     now: u64,
     lanes: Vec<LaneSummary>,
+    mut pool: Option<pool::Totals<'_>>,
 ) -> Result<StatsAnswer, ApiError> {
     let reports = lane.metrics.capacity_reports();
     let capacities = reports.snapshot(now);
@@ -333,10 +338,6 @@ fn stats_answer(
         .collect();
     let mut details = HashMap::with_capacity(listed.len());
     let mut limits = HashMap::new();
-    let mut pool = lane
-        .pool
-        .as_ref()
-        .map(|pool| pool::Totals::new(pool, &reports, now));
     for worker in &stats.capacity_workers {
         let cap = capacities.get(&worker.worker_id);
         // A center restart clears metrics, not pending certificates or
@@ -383,7 +384,7 @@ fn stats_answer(
             .unwrap_or_default();
         offer.free = offer.free.saturating_sub(reserved);
         if let Some(pool) = &mut pool {
-            pool.include(lane, worker, &offer, &stats.reservations, scope.as_deref())?;
+            pool.include(lane, worker, &offer, &stats, scope.as_deref());
         }
         capacity_known |= cap.is_some();
         if worker.trust_state != TrustState::Quarantined {
