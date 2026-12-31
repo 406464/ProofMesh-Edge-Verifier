@@ -36,6 +36,20 @@ fn the_token_does_not_leak_through_debug() {
 }
 
 #[test]
+fn only_clones_of_the_same_client_share_upload_turns() {
+    let first = EdgeClient::new("http://127.0.0.1:1", &token()).unwrap();
+    let other = EdgeClient::new("http://127.0.0.1:2", &token()).unwrap();
+    assert!(Arc::ptr_eq(&first.uploads, &first.clone().uploads));
+    assert!(!Arc::ptr_eq(&first.uploads, &other.uploads));
+    assert!(Arc::ptr_eq(
+        &first.chunk_sessions,
+        &first.clone().chunk_sessions
+    ));
+    assert!(!Arc::ptr_eq(&first.chunk_sessions, &other.chunk_sessions));
+    assert!(!Arc::ptr_eq(&first.uploads, &first.chunk_sessions));
+}
+
+#[test]
 fn capacity_report_header_is_negotiated_and_revoked_per_heartbeat() {
     use std::collections::BTreeSet;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -238,8 +252,9 @@ fn a_stalled_upload_can_be_abandoned() {
     // 对端收下连接却从不读取，发送会一直卡在缓冲区里。
     let began = Instant::now();
     let abort = || began.elapsed() > Duration::from_millis(500);
+    let session = client.chunk_session(&lease, &abort).unwrap();
     let error = client
-        .kproof_chunk(&lease, &report, Some((0, &chunk)), &abort)
+        .kproof_chunk(&mut session.burst(), &report, Some((0, &chunk)), &abort)
         .unwrap_err();
     assert!(error.is_transient(), "{error}");
     assert!(began.elapsed() > Duration::from_millis(500), "{error}");

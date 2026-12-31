@@ -81,13 +81,16 @@ pub(super) fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
             return;
         }
     }
-    let offer = if path == PATH_CLAIM && lock(inner).r2.advertise {
-        format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
-    } else if path == PATH_HEARTBEAT && lock(inner).advertise_capacity {
-        format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
-    } else {
-        String::new()
-    };
+    let offer =
+        if status == 503 && path == PATH_SUBMIT_RESULT && !lock(inner).submit_attempts.is_empty() {
+            "Retry-After: 1\r\n".to_owned()
+        } else if path == PATH_CLAIM && lock(inner).r2.advertise {
+            format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
+        } else if path == PATH_HEARTBEAT && lock(inner).advertise_capacity {
+            format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
+        } else {
+            String::new()
+        };
     let head = format!(
         "HTTP/1.1 {status} X\r\n{offer}Date: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         httpdate::fmt_http_date(SystemTime::now()),
@@ -199,6 +202,11 @@ fn answer(
                 return Err(EdgeErrorCode::NotStarted);
             }
             state.renews.push(request.phase);
+            if let Some(probe) = &mut state.upload_probe {
+                if probe.busy {
+                    *probe.renewed.entry(request.lease.lease_id).or_default() += 1;
+                }
+            }
             RenewResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 expires_at_ms,
@@ -229,7 +237,13 @@ fn answer(
             let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
             let request = KproofChunkRequest::decode(&body[at..at + len]).unwrap();
-            assert!(state.started.contains(&request.lease.lease_id));
+            let id = request.lease.lease_id;
+            assert!(state.started.contains(&id));
+            if state.chunk_owner.as_ref().is_some_and(|owner| owner != &id) {
+                state.chunk_conflicts += 1;
+                return Err(EdgeErrorCode::ServerBusy);
+            }
+            state.chunk_owner = Some(id.clone());
             state
                 .chunk_requests
                 .push(request.chunk.as_ref().map(|chunk| chunk.index));
@@ -244,12 +258,23 @@ fn answer(
                 );
                 assert_eq!(chunk.sha256, hex::encode(sha2::Sha256::digest(bytes)));
                 if !state.drop_chunks {
-                    state.chunks.insert(chunk.index, bytes.to_vec());
+                    state
+                        .chunks
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(chunk.index, bytes.to_vec());
+                }
+                if let Some(release) = state.hold_first_chunk.take() {
+                    drop(state);
+                    wait_until("release first chunk", PATIENCE, || {
+                        release.load(Ordering::SeqCst)
+                    });
+                    state = lock(inner);
                 }
             }
             KproofChunkResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
-                missing: state.missing(&request.kproof),
+                missing: state.missing(&id, &request.kproof),
             }
             .encode()
         }
@@ -266,22 +291,61 @@ fn answer(
                 _ => SubmitDisposition::Accepted,
             };
             if let EdgeResult::KproofUploaded(report) = &meta.result {
+                let id = &meta.lease.lease_id;
+                if !report.is_chunked()
+                    && (state.busy_submits > 0 || !state.submit_attempts.is_empty())
+                {
+                    state
+                        .submit_attempts
+                        .push((id.clone(), Instant::now(), body.to_vec()));
+                    if state.busy_submits > 0 {
+                        state.busy_submits -= 1;
+                        return Err(EdgeErrorCode::ServerBusy);
+                    }
+                }
+                if let Some(probe) = state.upload_probe.as_mut().filter(|_| !report.is_chunked()) {
+                    probe.requests += 1;
+                    if probe.busy {
+                        probe.collisions += 1;
+                        return Err(EdgeErrorCode::ServerBusy);
+                    }
+                    probe.busy = true;
+                    let release = Arc::clone(&probe.release);
+                    drop(state);
+                    wait_until("release upload slot", PATIENCE, || {
+                        release.load(Ordering::SeqCst)
+                    });
+                    state = lock(inner);
+                    state.upload_probe.as_mut().unwrap().busy = false;
+                }
                 if state.too_large_at_submit {
                     return Err(EdgeErrorCode::PayloadTooLarge);
                 }
                 if report.is_chunked() {
                     if state.lose_at_submit > 0 {
                         state.lose_at_submit -= 1;
-                        state.chunks.remove(&0);
+                        state.chunks.get_mut(id).unwrap().remove(&0);
                     }
-                    if !state.missing(report).is_empty() {
+                    if !state.missing(id, report).is_empty() {
                         return Err(EdgeErrorCode::IncompleteUpload);
                     }
                     if state.reject_whole {
-                        state.chunks.clear();
+                        state.chunks.remove(id);
                         return Err(EdgeErrorCode::InvalidRequest);
                     }
+                    if let Some(release) = state.hold_chunk_submit.clone() {
+                        state.chunk_finalizing = true;
+                        drop(state);
+                        wait_until("release chunk submit", PATIENCE, || {
+                            release.load(Ordering::SeqCst)
+                        });
+                        state = lock(inner);
+                        state.chunk_finalizing = false;
+                    }
                 }
+            }
+            if state.chunk_owner.as_ref() == Some(&meta.lease.lease_id) {
+                state.chunk_owner = None;
             }
             state.submissions.push((body.to_vec(), meta));
             SubmitResultResponse {

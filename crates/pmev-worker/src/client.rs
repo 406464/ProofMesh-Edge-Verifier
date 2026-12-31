@@ -22,6 +22,7 @@ mod transport;
 mod upload;
 
 use transport::{decode, describe, encode, retry_after};
+pub(crate) use upload::ChunkSession;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
@@ -142,6 +143,10 @@ pub struct Renewed {
 #[derive(Debug, Clone)]
 pub struct EncodedSubmission {
     path: &'static str,
+    /// Also retained by in-flight progress probes and the final metadata POST.
+    pub(crate) chunk_session: Option<Arc<ChunkSession>>,
+    /// Only requests that take the center's per-node UploadSlot need a turn.
+    slot_lease: Option<String>,
     content_type: String,
     segments: Arc<Vec<Vec<u8>>>,
     total_len: usize,
@@ -204,6 +209,9 @@ pub struct EdgeClient {
     base: String,
     authorization: String,
     worker_id: String,
+    /// Shared by this worker's slots and client clones, never by unrelated clients.
+    uploads: Arc<upload::UploadQueue>,
+    chunk_sessions: Arc<upload::UploadQueue>,
 }
 
 impl fmt::Debug for EdgeClient {
@@ -263,6 +271,8 @@ impl EdgeClient {
             base: url.as_str().trim_end_matches('/').to_owned(),
             authorization: format!("Bearer {}", token.expose()),
             worker_id: edge_worker_id(token.expose()),
+            uploads: upload::UploadQueue::new("attachment slot"),
+            chunk_sessions: upload::UploadQueue::new("chunk session"),
         })
     }
 
