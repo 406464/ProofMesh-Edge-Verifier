@@ -86,6 +86,20 @@ impl JobControl {
         Instant::now() >= self.deadline() || lock(&self.stop).terminal.is_some()
     }
 
+    // A local stop still needs a decline. Only a terminal signal or expiry
+    // interrupts the backoff, including jobs with no watch thread.
+    fn wait_to_retry_decline(&self, delay: Duration) -> bool {
+        let until = Instant::now() + delay;
+        while !self.lease_over() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            thread::sleep(left.min(TICK));
+        }
+        false
+    }
+
     fn set_deadline(&self, deadline: Instant) {
         *lock(&self.deadline) = deadline;
     }
@@ -265,19 +279,19 @@ impl<E: JobEngine> Runner<'_, E> {
         };
         log!("{}: declining: {reason:?}", lease.lease_id);
         let mut backoff = self.backoff();
-        for _ in 0..3 {
+        for attempt in 1..=3 {
             let prompt = reason == DeclineReason::ShuttingDown || self.check_admission().is_err();
+            if control.lease_over() {
+                log!("{}: lease is over, skipping decline", lease.lease_id);
+                return;
+            }
             let reply = if prompt {
                 self.client.decline_promptly(lease, reason)
             } else {
                 self.client.decline(lease, reason)
             };
             match reply {
-                Err(error)
-                    if !prompt && error.is_transient() && Instant::now() < control.deadline() =>
-                {
-                    thread::sleep(backoff.next().min(Duration::from_secs(2)));
-                }
+                Ok(()) => return,
                 // `start` 其实成功了，只是响应丢失；此时只能如实报故障。
                 Err(CallError::Edge(EdgeErrorCode::AlreadyStarted)) => {
                     let fault = infra_fault(
@@ -287,11 +301,17 @@ impl<E: JobEngine> Runner<'_, E> {
                     self.submit(lease, control, Instant::now(), fault, false);
                     return;
                 }
-                Err(error) if prompt => {
+                Err(error) => {
+                    if !prompt
+                        && attempt < 3
+                        && error.is_transient()
+                        && control.wait_to_retry_decline(backoff.next().min(Duration::from_secs(2)))
+                    {
+                        continue;
+                    }
                     super::claim::warn_return(lease, &error);
                     return;
                 }
-                _ => return,
             }
         }
     }

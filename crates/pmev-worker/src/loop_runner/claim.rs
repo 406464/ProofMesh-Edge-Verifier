@@ -18,7 +18,7 @@ const SPLIT_CLAIM_WAIT_SECS: u8 = 2;
 /// 关停时只等一个短窗口，涵盖迟到响应和退租。更晚的租约由中心到期回收。
 const CLAIM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// 快速退租只试一次。收不到确认时，不能推断中心是否已经收回租约。
+/// 退租明确被拒时保留原因。收不到确认时，不能推断中心是否已经收回租约。
 pub(super) fn warn_return(lease: &LeaseRef, error: &CallError) {
     match error {
         CallError::Edge(code) => log!("{}: assignment return refused: {code:?}", lease.lease_id),
