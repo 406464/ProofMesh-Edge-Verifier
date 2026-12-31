@@ -7,6 +7,7 @@ use crate::{
     error::Result,
     job_repo::claimant,
 };
+use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 /// The member of worker w has touched the work of job j, in any lane, on any
@@ -36,6 +37,20 @@ pub(super) const FORMAL_SOURCE_PRESENT: &str = "EXISTS (SELECT 1 FROM jobs origi
                AND origin.canary_kind IS NULL AND origin.trusted
                AND origin.signed_payload IS NOT NULL AND origin.signed_mac IS NOT NULL)";
 
+// Both reservation and claim must reject an effective member block, even
+// when the caller has supplied a matching, already blocked snapshot.
+fn probe_progress_allows(
+    conn: &Connection,
+    worker: &str,
+    expected: Option<&DraftProgress>,
+    now_ms: u64,
+) -> Result<bool> {
+    let current = DraftProgress::load(conn, worker)?;
+    Ok(!current.blocked
+        && current.cooldown_until_ms <= now_ms
+        && expected.is_none_or(|p| p == &current))
+}
+
 /// Check even an existing reservation again in the lease transaction. A
 /// promotion, another environment's judgement or a cooldown can intervene.
 pub(crate) fn probe_claim_allowed(
@@ -45,11 +60,7 @@ pub(crate) fn probe_claim_allowed(
     expected: Option<&DraftProgress>,
     now: i64,
 ) -> Result<bool> {
-    let current = DraftProgress::load(conn, worker)?;
-    if current.blocked
-        || current.cooldown_until_ms > uint(now)
-        || expected.is_some_and(|p| p != &current)
-    {
+    if !probe_progress_allows(conn, worker, expected, uint(now))? {
         return Ok(false);
     }
     Ok(conn
@@ -216,13 +227,23 @@ impl Store {
         let now = int(now_ms)?;
         let (canary_id, worker_id) = (canary_id.to_owned(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, _| {
-            if let Some(expected) = &probe {
-                let current = DraftProgress::load(conn, &worker_id)?;
-                if current.blocked || current.cooldown_until_ms > now_ms || &current != expected {
+            if probe.is_some() {
+                if !probe_progress_allows(conn, &worker_id, probe.as_ref(), now_ms)? {
                     return Ok(false);
                 }
             } else {
                 claimant(conn, &worker_id)?;
+                // A generic canary can also use the draft capability. Check
+                // the stored job before permanently reserving that stock.
+                let draft: bool = conn
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM canaries c JOIN jobs j USING (job_id)
+                         WHERE c.canary_id = ?1 AND j.capability = ?2)",
+                    )?
+                    .query_row(params![canary_id, DRAFT_CAPABILITY], |r| r.get(0))?;
+                if draft && DraftProgress::load(conn, &worker_id)?.blocked {
+                    return Ok(false);
+                }
             }
             let changed = conn
                 .prepare_cached(&format!(

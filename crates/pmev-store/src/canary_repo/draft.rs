@@ -1,5 +1,5 @@
-//! Draft qualification is local to a worker and a center environment. These
-//! results never modify formal trust, authorize an account or create a receipt.
+//! Draft qualification is local to a worker and a center environment. A
+//! confirmed block applies to the member without changing formal trust.
 
 use super::settlement::{finish_report, Assessment};
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
 use pmev_contract::edge_v2::TrustState;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// Versioned independently of the optional extensions on schema 7. Install
 /// inside the first settlement (or migration) transaction only. A quarantine
@@ -66,6 +67,12 @@ const PROGRESS: &str =
             r.retest_positive_pending, r.retest_negative_pending, r.jobs_remaining, r.worker_id
      FROM draft_restrictions r LEFT JOIN draft_progress d USING(worker_id)";
 
+// Keep the sparse block index on the outside, including offline workers
+// whose positive evidence has been cleared or whose block predates blocked_by.
+const BLOCKED_MEMBERS: &str =
+    "SELECT owner.member_id FROM draft_restrictions b INDEXED BY idx_draft_blocked
+     CROSS JOIN workers owner ON owner.worker_id = b.worker_id WHERE b.blocked = 1";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftProgress {
     pub scope: String,
@@ -120,10 +127,7 @@ impl DraftProgress {
         })
     }
 
-    pub(super) fn load(conn: &Connection, worker: &str) -> Result<Self> {
-        if !has_progress(conn)? {
-            return Ok(Self::default());
-        }
+    fn load_raw(conn: &Connection, worker: &str) -> Result<Self> {
         Ok(conn
             .prepare_cached(&format!("{PROGRESS} WHERE r.worker_id = ?1"))?
             .query_row([worker], Self::from_row)
@@ -131,8 +135,50 @@ impl DraftProgress {
             .unwrap_or_default())
     }
 
-    /// Read recent workers in the caller's stats snapshot, including those
-    /// with restrictions but no remaining positive evidence.
+    // Only the worker's own evidence may be written back.
+    fn for_update(conn: &Connection, worker: &str) -> Result<Self> {
+        if !has_progress(conn)? {
+            ensure_draft_storage(conn)?;
+            return Ok(Self::default());
+        }
+        Self::load_raw(conn, worker)
+    }
+
+    pub(crate) fn member_blocked(conn: &Connection, member: &str) -> Result<bool> {
+        if !has_progress(conn)? {
+            return Ok(false);
+        }
+        Ok(conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS({BLOCKED_MEMBERS} AND owner.member_id = ?1 COLLATE NOCASE)"
+            ))?
+            .query_row([member], |row| row.get(0))?)
+    }
+
+    fn apply_block(&mut self) {
+        self.blocked = true;
+        self.ready = false;
+    }
+
+    pub(crate) fn load(conn: &Connection, worker: &str) -> Result<Self> {
+        if !has_progress(conn)? {
+            return Ok(Self::default());
+        }
+        let mut progress = Self::load_raw(conn, worker)?;
+        let blocked = conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS({BLOCKED_MEMBERS} AND owner.member_id COLLATE NOCASE =
+                    (SELECT member_id FROM workers WHERE worker_id = ?1))"
+            ))?
+            .query_row([worker], |row| row.get::<_, bool>(0))?;
+        if blocked {
+            progress.apply_block();
+        }
+        Ok(progress)
+    }
+
+    /// Add member blocks in one pass over the caller's stats snapshot,
+    /// including recent workers with no local assessment at all.
     pub(crate) fn load_recent(conn: &Connection, since: i64) -> Result<HashMap<String, Self>> {
         if !has_progress(conn)? {
             return Ok(HashMap::new());
@@ -141,7 +187,15 @@ impl DraftProgress {
             "{PROGRESS} JOIN workers w ON w.worker_id = r.worker_id WHERE w.last_seen_at_ms >= ?1"
         ))?;
         let rows = stmt.query_map([since], |row| Ok((row.get(14)?, Self::from_row(row)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut recent = rows.collect::<rusqlite::Result<HashMap<String, Self>>>()?;
+        let mut blocked = conn.prepare_cached(&format!(
+            "SELECT worker_id FROM workers WHERE last_seen_at_ms >= ?1
+             AND member_id COLLATE NOCASE IN ({BLOCKED_MEMBERS})"
+        ))?;
+        for worker in blocked.query_map([since], |row| row.get::<_, String>(0))? {
+            recent.entry(worker?).or_default().apply_block();
+        }
+        Ok(recent)
     }
 
     fn save(
@@ -151,9 +205,6 @@ impl DraftProgress {
         now: i64,
         canary_id: Option<&str>,
     ) -> Result<()> {
-        if !has_progress(conn)? {
-            ensure_draft_storage(conn)?;
-        }
         // Keep the original block and its evidence even if a stale judgement
         // or a new scope replaces the rest of the progress.
         let changed = conn
@@ -246,17 +297,39 @@ pub(crate) fn defer_probe(conn: &Connection, held: &Held, now: i64) -> Result<i6
     if !eligible {
         return Ok(0);
     }
-    let mut progress = DraftProgress::load(conn, &held.worker_id)?;
+    let mut progress = DraftProgress::for_update(conn, &held.worker_id)?;
     progress.defer(uint(now));
     progress.save(conn, &held.worker_id, now, None)?;
     int(progress.cooldown_until_ms)
 }
 
 impl Store {
-    /// Missing progress means that no draft evidence is available. Reads do
-    /// not install the extension on centers where probes have never run.
+    /// Return local evidence with the member's block applied. Reads do not
+    /// install the extension on centers where probes have never run.
     pub fn draft_progress(&self, worker_id: &str) -> Result<DraftProgress> {
         self.read(|conn| DraftProgress::load(conn, worker_id))
+    }
+
+    /// Refresh long-poll offers in a single snapshot before planning.
+    /// Claim and delivery still recheck the effective block independently.
+    pub fn draft_blocked_workers(&self, workers: &[&str]) -> Result<HashSet<String>> {
+        if workers.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.read(|conn| {
+            if !has_progress(conn)? {
+                return Ok(HashSet::new());
+            }
+            let ids = serde_json::to_string(workers)
+                .map_err(|_| StoreError::Invalid("invalid worker list"))?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT w.worker_id FROM json_each(?1) q
+                 CROSS JOIN workers w ON w.worker_id = q.value
+                 WHERE w.member_id COLLATE NOCASE IN ({BLOCKED_MEMBERS})"
+            ))?;
+            let rows = stmt.query_map([ids], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// Apply the center's judgement exactly once. The callback runs on the
@@ -267,21 +340,59 @@ impl Store {
     where
         F: FnOnce(&mut DraftProgress, &WorkerTrust) + Send + 'static,
     {
+        Ok(self
+            .settle_draft_probe_status(canary_id, now_ms, judge)?
+            .is_some())
+    }
+
+    /// Return the committed effective result so the judge can publish a
+    /// promotion only if it survived the member check in this transaction.
+    pub fn settle_draft_probe_status<F>(
+        &self,
+        canary_id: &str,
+        now_ms: u64,
+        judge: F,
+    ) -> Result<Option<DraftProgress>>
+    where
+        F: FnOnce(&mut DraftProgress, &WorkerTrust) + Send + 'static,
+    {
         let now = int(now_ms)?;
         let id = canary_id.to_owned();
         self.write(Durability::Full, move |conn, ctx| {
             let Some(held) = finish_report(conn, ctx, &id, now, Assessment::DraftProbe)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let worker = &held.worker_id;
             let trust = WorkerTrust::load(conn, worker)?;
             if trust.state == TrustState::Quarantined {
-                return Ok(false);
+                return Ok(None);
             }
-            let mut progress = DraftProgress::load(conn, worker)?;
+            // Match the owner used by all reads, even if an old lease
+            // contains an inconsistent cached member ID.
+            let owner: String = conn
+                .prepare_cached("SELECT member_id FROM workers WHERE worker_id=?1")?
+                .query_row([worker], |row| row.get(0))?;
+            let mut progress = DraftProgress::for_update(conn, worker)?;
+            let was_blocked = progress.blocked;
+            let member_blocked = was_blocked || DraftProgress::member_blocked(conn, &owner)?;
+            let ready_scope = progress.ready.then(|| progress.scope.clone());
             judge(&mut progress, &trust);
+            // A submitted sibling report can still supply evidence, but
+            // cannot create a new qualification after the member was blocked.
+            if progress.ready && ready_scope.as_ref() != Some(&progress.scope) && member_blocked {
+                progress.ready = false;
+            }
             progress.save(conn, worker, now, Some(&id))?;
-            Ok(true)
+            if progress.blocked && !was_blocked {
+                crate::job_repo::reclaim_blocked_drafts(conn, Some(&owner), now)?;
+            }
+            // The store owns the timestamp and may have kept an earlier
+            // local block instead of writing the callback's tentative state.
+            let mut saved = DraftProgress::load_raw(conn, worker)?;
+            if member_blocked {
+                saved.apply_block();
+            }
+            Ok(Some(saved))
         })
     }
 }

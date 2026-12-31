@@ -21,6 +21,7 @@
 //! - Leases are fenced by ID, epoch, attempt and worker. Epochs and lease numbers
 //!   never depend on the clock.
 
+mod blocked;
 mod claim;
 mod dispatch;
 mod enqueue;
@@ -56,6 +57,7 @@ pub use reports::{
     SubmitReply, Verdict, WorkerReport,
 };
 
+pub(crate) use blocked::reclaim_blocked_drafts;
 pub(crate) use claim::claimant;
 pub(crate) use enqueue::{insert_job, prepare_job};
 pub(crate) use held::Held;

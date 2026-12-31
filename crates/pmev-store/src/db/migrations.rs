@@ -314,6 +314,14 @@ fn ensure_resource_backoff(conn: &mut Connection, legacy: bool) -> Result<()> {
     if extensions.upgrade_draft {
         upgrade_draft_storage(&tx)?;
     }
+    // Older writers could leave drafts on a blocked member's other devices.
+    // The cleanup clamps this clock to the last activity of each affected job.
+    let now = tx.query_row(
+        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )?;
+    crate::job_repo::reclaim_blocked_drafts(&tx, None, now)?;
     tx.commit()?;
     Ok(())
 }
