@@ -14,6 +14,7 @@ use pmev_contract::edge_v2::{
     EdgeMessage, EdgeResult, LeaseRef, OomReport, SubmitResultRequest, SubmitResultResponse,
     EDGE_PROTOCOL_VERSION,
 };
+use pmev_contract::metrics::{CompileSample, COMPILE_HEADER};
 use pmev_contract::pm_v1::{sanitize_detail, FailureClass, LeanPayload, DRAFT_CAPABILITY};
 use pmev_store::{StoreError, Submission, SubmitReply, WorkerReport};
 use std::net::SocketAddr;
@@ -82,7 +83,8 @@ pub(super) async fn submit_result(
         }
         Checked::New(pending) => {
             let vault_hold = edge.receive_attachments(&caller, &request, upload).await?;
-            edge.commit_submission(*pending, vault_hold).await?
+            edge.commit_submission(*pending, vault_hold, &headers)
+                .await?
         }
     };
     submit_response(reply)
@@ -114,7 +116,26 @@ impl Edge {
         self: &Arc<Self>,
         pending: PendingSubmission,
         vault_hold: Option<VaultHold>,
+        headers: &HeaderMap,
     ) -> Result<SubmitReply, EdgeError> {
+        // Optional and untrusted. Do not feed this into scheduling, verdicts,
+        // worker scoring, replay identity or the signed receipt.
+        let metrics = headers
+            .get(COMPILE_HEADER)
+            .and_then(|v| CompileSample::from_header(v.as_bytes(), pending.message.elapsed_ms))
+            .map(|mut metrics| {
+                if !matches!(
+                    &pending.message.result,
+                    EdgeResult::OomExceededTier(_)
+                        | EdgeResult::InfraFault(pmev_contract::edge_v2::InfraFaultReport {
+                            failure_class: FailureClass::Timeout | FailureClass::ResourceLimit,
+                            ..
+                        })
+                ) {
+                    metrics.memory_signal = None;
+                }
+                metrics
+            });
         let shared = self.clone();
         let request_id = pending.lease.request_id.clone();
         let reply = blocking(&self.writes, move || {
@@ -189,10 +210,11 @@ impl Edge {
                     &submission.digest,
                 )
             } else {
-                shared.store.submit_with_center_confirmation(
+                shared.store.submit_with_metrics(
                     submission,
                     confirm_failure_at_center,
                     now_ms(),
+                    metrics,
                 )
             };
             match committed {

@@ -10,6 +10,7 @@ use crate::convert::{after, check, int, small, uint};
 use crate::db::{Durability, Store, WriterCtx};
 use crate::error::{Result, StoreError};
 use pmev_contract::edge_v2::{LeaseRef, SubmitDisposition};
+use pmev_contract::metrics::StatusMetrics;
 use pmev_contract::pm_v1::{is_valid_sha256_hex, FailureClass, Outcome};
 use pmev_contract::tier::MemoryTier;
 use rusqlite::{params, Connection};
@@ -133,6 +134,18 @@ impl Store {
         confirm_failure_at_center: bool,
         now_ms: u64,
     ) -> Result<SubmitReply> {
+        self.submit_with_metrics(submission, confirm_failure_at_center, now_ms, None)
+    }
+
+    /// Store the first accepted report's telemetry in the same transaction.
+    /// Replay ignores it, as do older readers of the tagged SubmitOutcome.
+    pub fn submit_with_metrics(
+        &self,
+        submission: Submission,
+        confirm_failure_at_center: bool,
+        now_ms: u64,
+        metrics: Option<StatusMetrics>,
+    ) -> Result<SubmitReply> {
         check_lease(&submission.lease, &submission.worker_id)?;
         check(
             is_valid_sha256_hex(&submission.digest),
@@ -172,8 +185,18 @@ impl Store {
                     )?;
                 }
             }
-            let reply = serde_json::to_string(&outcome)
-                .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
+            #[derive(serde::Serialize)]
+            struct StoredReply<'a> {
+                #[serde(flatten)]
+                outcome: &'a SubmitOutcome,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                metrics: Option<StatusMetrics>,
+            }
+            let reply = serde_json::to_string(&StoredReply {
+                outcome: &outcome,
+                metrics,
+            })
+            .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
             conn.prepare_cached(
                 "UPDATE job_leases SET submission_sha256 = ?2, submission_reply = ?3
                  WHERE lease_id = ?1",

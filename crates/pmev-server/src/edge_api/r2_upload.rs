@@ -280,7 +280,7 @@ pub(super) async fn complete(
     // Store rechecks lease ownership and expiry atomically after the network
     // round trip. Only that successful commit may wake central review.
     let reply = edge
-        .commit_submission(*submission, Some(vault_hold))
+        .commit_submission(*submission, Some(vault_hold), &headers)
         .await?;
     if !reply.replayed {
         edge.metrics.r2_uploads_staged.add(1);
