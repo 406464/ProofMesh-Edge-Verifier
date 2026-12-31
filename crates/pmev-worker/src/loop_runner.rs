@@ -88,6 +88,14 @@ impl Stop {
     }
 }
 
+/// 只跟踪本任务实际携带排队预约的续租。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedRenewal {
+    Idle,
+    InFlight,
+    TooLarge,
+}
+
 /// 一个任务的共享状态。
 #[derive(Debug)]
 pub struct JobControl {
@@ -95,6 +103,8 @@ pub struct JobControl {
     stop: Mutex<Option<Stop>>,
     phase: Mutex<ExecutionPhase>,
     deadline: Mutex<Instant>,
+    lease_invalidated: Arc<AtomicBool>,
+    queued_renewal: Mutex<QueuedRenewal>,
     started: AtomicBool,
     done: AtomicBool,
 }
@@ -258,7 +268,7 @@ pub struct Runner<'a, E> {
     /// 与预留、开工决策互斥。不能使用跨越长轮询的 claiming 锁。
     admission: Mutex<Admission>,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
-    leave_by: OnceLock<Instant>,
+    leave_by: Arc<OnceLock<Instant>>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
     claiming: Mutex<()>,
     running: Mutex<Running>,
@@ -352,7 +362,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             on_online: None,
             online: AtomicBool::new(false),
             admission: Mutex::default(),
-            leave_by: OnceLock::new(),
+            leave_by: Arc::new(OnceLock::new()),
             claiming: Mutex::new(()),
             running: Mutex::default(),
             prewarm_packs: Mutex::new(Vec::new()),

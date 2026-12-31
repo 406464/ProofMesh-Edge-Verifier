@@ -151,12 +151,7 @@ fn cancelled_sender_keeps_its_turn_until_http_returns_and_waiters_can_expire() {
             .unwrap_err();
         assert_eq!(error.to_string(), "upload aborted");
         assert!(Instant::now() >= until);
-        let report = KproofReport {
-            kproof_sha256: "a".repeat(64),
-            kproof_size_bytes: LARGE as u64,
-            encoding: BlobEncoding::Identity,
-            encoded_size_bytes: LARGE as u64,
-        };
+        let report = chunked_report();
         let blocked = JobControl::new(Instant::now() + PATIENCE);
         let checks = AtomicUsize::new(0);
         let abort = || {
@@ -187,6 +182,130 @@ fn cancelled_sender_keeps_its_turn_until_http_returns_and_waiters_can_expire() {
         assert_eq!(state.submissions[0].1.lease, job(1).lease.lease_ref());
         assert_eq!(state.submissions[1].1.lease, job(3).lease.lease_ref());
     });
+}
+
+fn chunked_report() -> KproofReport {
+    KproofReport {
+        kproof_sha256: "a".repeat(64),
+        kproof_size_bytes: LARGE as u64,
+        encoding: BlobEncoding::Identity,
+        encoded_size_bytes: LARGE as u64,
+    }
+}
+
+#[test]
+fn plain_renewal_413_still_loses_the_lease() {
+    let center = Center::new();
+    center.with(|s| s.jobs.push_back(job(1)));
+    let reason = Arc::new(OnceLock::new());
+    let stopped = Arc::clone(&reason);
+    let engine = FakeEngine::new(move |job, control| {
+        let result = until_cancelled(job, control);
+        stopped.set(control.stop_reason()).unwrap();
+        result
+    });
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("started", |s| !s.starts.is_empty());
+        center.with(|s| {
+            s.renews.clear();
+            s.refuse.insert(PATH_RENEW, EdgeErrorCode::PayloadTooLarge);
+        });
+        wait_until("plain renewal refused", PATIENCE, || reason.get().is_some());
+    });
+    assert_eq!(reason.get(), Some(&Some(Stop::LeaseLost)));
+    center.with(|s| {
+        assert_eq!(s.renews.len(), 1);
+        assert!(s.queued_reports.is_empty());
+        assert!(s.submitted_leases.is_empty());
+    });
+}
+
+/// A 只占队首，不占上传线程。B 确实入队后，模拟续租线程发布预约超限。
+fn queued_refusal_before_send(first: Option<Stop>, intervene: impl FnOnce(&JobControl)) -> Center {
+    use std::io::Seek as _;
+
+    let center = Center::new();
+    let engine = FakeEngine::new(|_, _| unreachable!());
+    let host = FakeHost::default();
+    let shutdown = AtomicBool::new(first == Some(Stop::Shutdown));
+    let settings = Settings {
+        shutdown_submit: PATIENCE,
+        ..quick()
+    };
+    let runner = Runner::new(
+        center.client(),
+        &engine,
+        &host,
+        profile(),
+        settings,
+        &shutdown,
+    );
+    let lease = upload_job(2).lease.lease_ref();
+    runner.client.start(&lease).unwrap();
+    let control = JobControl::new(Instant::now() + PATIENCE);
+    if let Some(reason) = first {
+        control.stop(reason);
+    }
+    assert!(!control.lease_over());
+
+    let report = chunked_report();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(report.encoded_size_bytes).unwrap();
+    let mut cursor = file.try_clone().unwrap();
+    let mut submission = Submission::from(EdgeResult::KproofUploaded(report.clone()));
+    submission.chunk_file = Some(file);
+    thread::scope(|scope| {
+        let front = runner
+            .client
+            .chunk_session(&job(1).lease.lease_ref(), &report, &|| false)
+            .unwrap();
+        let sender =
+            scope.spawn(|| runner.submit(&lease, &control, Instant::now(), submission, false));
+        wait_until("second session queued", PATIENCE, || {
+            runner.client.chunk_session_depth() == 2
+        });
+        // 提交线程看到 TooLarge 前，取消、失租或本地到期已经生效。
+        let mut renewal = lock(&control.queued_renewal);
+        *renewal = QueuedRenewal::TooLarge;
+        intervene(&control);
+        drop(renewal);
+        sender.join().unwrap();
+        assert_eq!(runner.client.chunk_session_depth(), 1);
+        drop(front);
+    });
+    assert_eq!(runner.client.chunk_session_depth(), 0);
+    assert_eq!(runner.client.upload_depth(), 0);
+    assert_eq!(cursor.stream_position().unwrap(), 0, "read the first chunk");
+    center.with(|s| assert!(s.chunk_leases.is_empty()));
+    center
+}
+
+#[test]
+fn queued_413_cannot_override_cancellation_lease_loss_or_local_expiry() {
+    for first in [None, Some(Stop::Shutdown), Some(Stop::LowBattery)] {
+        for loss in [Some(Stop::Cancelled), Some(Stop::LeaseLost), None] {
+            let center = queued_refusal_before_send(first, |control| {
+                if let Some(reason) = loss {
+                    control.stop(reason);
+                } else {
+                    *lock(&control.deadline) = Instant::now();
+                }
+                assert_eq!(control.stop_reason(), first.or(loss));
+                assert!(control.lease_over(), "{first:?} then {loss:?}");
+            });
+            center.with(|s| assert!(s.submitted_leases.is_empty(), "{first:?} then {loss:?}"));
+        }
+    }
+}
+
+#[test]
+fn queued_413_can_still_report_during_shutdown_with_a_live_lease() {
+    let center = queued_refusal_before_send(Some(Stop::Shutdown), |_| {});
+    center.with(|s| assert_eq!(s.submitted_leases, [job(2).lease.lease_ref()]));
+    assert!(matches!(
+        center.results().as_slice(),
+        [EdgeResult::InfraFault(fault)] if fault.failure_class == FailureClass::ResourceLimit
+    ));
 }
 
 #[test]

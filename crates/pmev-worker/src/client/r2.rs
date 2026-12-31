@@ -157,6 +157,7 @@ impl EncodedSubmission {
         Ok(Self {
             path,
             chunk_session: None,
+            queued_fault_guard: None,
             slot_lease: slot.map(|lease| lease.lease_id.clone()),
             content_type: "application/json".into(),
             total_len: body.len(),

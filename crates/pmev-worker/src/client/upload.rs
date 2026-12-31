@@ -153,6 +153,7 @@ impl EncodedSubmission {
         Self {
             path,
             chunk_session: None,
+            queued_fault_guard: None,
             slot_lease: (!blobs.is_empty()).then(|| lease.lease_id.clone()),
             content_type: format!("multipart/form-data; boundary={boundary}"),
             segments: Arc::new(segments),
@@ -167,22 +168,24 @@ struct SegmentedAbortable<'a> {
     seg_idx: usize,
     seg_off: usize,
     abort: &'a AtomicBool,
+    guard: Option<&'a QueuedFaultGuard>,
 }
 
 impl<'a> SegmentedAbortable<'a> {
-    fn new(segments: &'a [Vec<u8>], abort: &'a AtomicBool) -> Self {
+    fn new(encoded: &'a EncodedSubmission, abort: &'a AtomicBool) -> Self {
         Self {
-            segments,
+            segments: &encoded.segments,
             seg_idx: 0,
             seg_off: 0,
             abort,
+            guard: encoded.queued_fault_guard.as_ref(),
         }
     }
 }
 
 impl Read for SegmentedAbortable<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.abort.load(Ordering::SeqCst) {
+        if self.abort.load(Ordering::SeqCst) || self.guard.is_some_and(QueuedFaultGuard::ended) {
             return Err(std::io::Error::other("upload aborted"));
         }
         while self.seg_idx < self.segments.len() {
@@ -356,15 +359,32 @@ impl EdgeClient {
         if let (Some(lease), None) = (encoded.slot_lease.as_deref(), reserved.as_ref()) {
             *reserved = Some(Arc::new(self.uploads.enter(lease, None, abort)?));
         }
-        let turn = reserved.clone();
+        let send = self.upload_request(encoded, max_reply, reserved.clone());
+        Self::run_upload(abort, send)
+    }
+
+    fn upload_request(
+        &self,
+        encoded: &EncodedSubmission,
+        max_reply: usize,
+        turn: Option<Arc<UploadTurn>>,
+    ) -> impl FnOnce(&AtomicBool) -> Result<Reply, CallError> + Send + 'static {
         let sending = Duration::from_secs(encoded.total_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);
         let (client, encoded) = (self.clone(), encoded.clone());
-        Self::run_upload(abort, move |flag| {
+        move |flag| {
             // Cancellation can return to the caller before the socket closes.
             // Keep the turn in the actual network operation until it ends.
             let _turn = turn;
-            let _session = encoded.chunk_session;
-            let mut reader = SegmentedAbortable::new(&encoded.segments, flag);
+            let _session = &encoded.chunk_session;
+            // The lease can end in the pool between two abort polls.
+            if encoded
+                .queued_fault_guard
+                .as_ref()
+                .is_some_and(QueuedFaultGuard::ended)
+            {
+                return Err(CallError::transient("upload aborted"));
+            }
+            let mut reader = SegmentedAbortable::new(&encoded, flag);
             client.post_reader(
                 &client.data_agent,
                 encoded.path,
@@ -376,7 +396,7 @@ impl EdgeClient {
                 max_reply,
                 None,
             )
-        })
+        }
     }
 
     pub(super) fn run_upload<T: Send + 'static>(

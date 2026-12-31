@@ -9,8 +9,8 @@ use std::time::Instant;
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::FailureClass;
 
-use super::{infra_fault, JobControl, JobEngine, Runner, Submission, TICK};
-use crate::client::{CallError, ChunkSession, EncodedSubmission};
+use super::{infra_fault, JobControl, JobEngine, QueuedRenewal, Runner, Submission, TICK};
+use crate::client::{CallError, ChunkSession, EncodedSubmission, QueuedFaultGuard};
 
 const CERTIFICATE_TOO_LARGE: &str = "the center refused the certificate as too large";
 const UPLOAD_STOPPED: &str = "the worker shut down before the certificate was uploaded";
@@ -113,21 +113,44 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut chunks = ChunkedUpload::take(&mut submission);
         // Register once, before allocating the first chunk. Keep the same turn
         // over probes, repairs, and retries of the final (metadata-only) POST.
-        let session = if let Some(upload) = &chunks {
+        let mut session = None;
+        let mut queued_too_large = false;
+        if let Some(upload) = &chunks {
             control.set_phase(ExecutionPhase::ExportingKproof);
-            let halt = || control.lease_over() || self.stopping_upload();
-            match self.client.chunk_session(lease, &upload.report, &halt) {
-                Ok(session) => Some(session),
-                Err(_) if control.lease_over() => return,
-                Err(_) => {
-                    submission = infra_fault(FailureClass::Environment, UPLOAD_STOPPED);
-                    chunks = None;
-                    None
+            let halt = || {
+                control.lease_over()
+                    || self.stopping_upload()
+                    || control.queued_renewal() == QueuedRenewal::TooLarge
+            };
+            session = self.client.chunk_session(lease, &upload.report, &halt).ok();
+            // 到了队首或已经退队，续租不会再取到本单的预约头。
+            // 读首块或交故障之前，等已取头的那次续租发布结果。
+            queued_too_large = loop {
+                let renewal = control.queued_renewal();
+                if self.submission_over(control) {
+                    return;
                 }
+                match renewal {
+                    QueuedRenewal::Idle => break false,
+                    QueuedRenewal::TooLarge => break true,
+                    QueuedRenewal::InFlight => {
+                        if self.stopping_upload() {
+                            session = None;
+                        }
+                        thread::sleep(TICK);
+                    }
+                }
+            };
+            if queued_too_large || session.is_none() {
+                session = None;
+                chunks = None;
+                submission = if queued_too_large {
+                    infra_fault(FailureClass::ResourceLimit, CERTIFICATE_TOO_LARGE)
+                } else {
+                    infra_fault(FailureClass::Environment, UPLOAD_STOPPED)
+                };
             }
-        } else {
-            None
-        };
+        }
         loop {
             if let (Some(upload), Some(session)) = (&mut chunks, &session) {
                 match self.send_chunks(session, control, upload) {
@@ -170,6 +193,13 @@ impl<E: JobEngine> Runner<'_, E> {
                 }
             };
             encoded.chunk_session = session.clone();
+            if queued_too_large {
+                encoded.queued_fault_guard = Some(QueuedFaultGuard {
+                    deadline: control.deadline(),
+                    invalidated: Arc::clone(&control.lease_invalidated),
+                    leave_by: Arc::clone(&self.leave_by),
+                });
+            }
             let refused = self.submit_encoded(lease, control, &encoded);
             // 被拒说明这次提交没有记录，可以换成别的内容。
             let Some(code) = refused else { return };
@@ -209,11 +239,11 @@ impl<E: JobEngine> Runner<'_, E> {
         encoded: &EncodedSubmission,
     ) -> Option<EdgeErrorCode> {
         let mut backoff = self.backoff();
-        let give_up = || {
-            let now = Instant::now();
-            control.lease_over() || self.leave_by().is_some_and(|end| now >= end)
-        };
+        let give_up = || self.submission_over(control);
         loop {
+            if give_up() {
+                return None;
+            }
             match self.client.submit(encoded, &give_up) {
                 Ok(reply) => {
                     log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
@@ -239,6 +269,10 @@ impl<E: JobEngine> Runner<'_, E> {
                 }
             }
         }
+    }
+
+    fn submission_over(&self, control: &JobControl) -> bool {
+        control.lease_over() || self.leave_by().is_some_and(|end| Instant::now() >= end)
     }
 
     /// 收到退出信号后，最晚何时放弃提交。

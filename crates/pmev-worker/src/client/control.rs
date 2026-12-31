@@ -95,11 +95,30 @@ impl EdgeClient {
         Ok(reply.deadline(response.expires_at_ms))
     }
 
+    /// Capture exactly the header this renewal will send, even if the queue
+    /// or negotiated capability changes before the reply arrives.
+    pub(crate) fn queued_kproof_header(
+        &self,
+        lease: &LeaseRef,
+        phase: ExecutionPhase,
+    ) -> Option<String> {
+        if phase != ExecutionPhase::ExportingKproof
+            || !self.accepts_queued_kproof.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let report = self.queued_kproof(lease)?;
+        serde_json::to_string(&report)
+            .ok()
+            .filter(|value| value.len() <= MAX_QUEUED_KPROOF_BYTES)
+    }
+
     pub fn renew(
         &self,
         lease: &LeaseRef,
         phase: ExecutionPhase,
         psi_some_avg10: f64,
+        queued: Option<&str>,
     ) -> Result<Renewed, CallError> {
         let request = RenewRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
@@ -110,17 +129,6 @@ impl EdgeClient {
             rss_mb: 0,
             zram_used_mb: 0,
             psi_some_avg10,
-        };
-        // No extra request, no change to the renew body, and no hint for
-        // legacy centers, the active sender or jobs farther back in the queue.
-        let queued = if request.phase == ExecutionPhase::ExportingKproof
-            && self.accepts_queued_kproof.load(Ordering::Relaxed)
-        {
-            self.queued_kproof(lease)
-                .and_then(|report| serde_json::to_string(&report).ok())
-                .filter(|value| value.len() <= MAX_QUEUED_KPROOF_BYTES)
-        } else {
-            None
         };
         let body = encode(&request)?;
         let reply = self.post_reader(
@@ -135,7 +143,7 @@ impl EdgeClient {
             RENEW_TIMEOUT,
             RENEW_TIMEOUT,
             RenewResponse::MAX_BYTES,
-            queued.as_deref().map(|value| (HEADER_QUEUED_KPROOF, value)),
+            queued.map(|value| (HEADER_QUEUED_KPROOF, value)),
         )?;
         let response: RenewResponse = decode(&reply)?;
         Ok(Renewed {

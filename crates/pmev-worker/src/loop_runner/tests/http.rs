@@ -107,12 +107,12 @@ fn answer(
     body: &[u8],
     inner: &Mutex<Inner>,
 ) -> Result<Option<Vec<u8>>, EdgeErrorCode> {
-    if let Some(code) = lock(inner).refuse.get(path) {
-        return Err(*code);
-    }
-    let now = system_now_ms();
     let mut state = lock(inner);
-    let expires_at_ms = now + state.lease_ms;
+    let refusal = state.refuse.get(path).copied().map_or(Ok(()), Err);
+    if !matches!(path, PATH_KPROOF_CHUNK | PATH_SUBMIT_RESULT | PATH_RENEW) {
+        refusal?;
+    }
+    let expires_at_ms = system_now_ms() + state.lease_ms;
     let encoded = match path {
         PATH_HEARTBEAT => {
             let request = HeartbeatRequest::decode(body).unwrap();
@@ -203,7 +203,8 @@ fn answer(
             if !started && request.phase != ExecutionPhase::FetchingDeps {
                 return Err(EdgeErrorCode::NotStarted);
             }
-            if let Some(value) = header(headers, HEADER_QUEUED_KPROOF) {
+            let queued = header(headers, HEADER_QUEUED_KPROOF);
+            if let Some(value) = queued {
                 assert!(state.advertise_queued);
                 assert_eq!(request.phase, ExecutionPhase::ExportingKproof);
                 assert!(value.len() <= MAX_QUEUED_KPROOF_BYTES);
@@ -212,15 +213,30 @@ fn answer(
                     .push((request.lease.clone(), serde_json::from_str(value).unwrap()));
             }
             state.renews.push(request.phase);
+            refusal?;
             if let Some(probe) = &mut state.upload_probe {
                 if probe.busy {
                     *probe.renewed.entry(request.lease.lease_id).or_default() += 1;
                 }
             }
+            let cancel = state.cancel || (queued.is_some() && state.cancel_queued);
+            if queued.is_some() {
+                // 按收到请求时的状态答复，等待期间允许前一单交接。
+                let refusal = state.queued_refusal;
+                if let Some(release) = state.hold_queued_reply.take() {
+                    drop(state);
+                    wait_until("release queued renewal", PATIENCE, || {
+                        release.load(Ordering::SeqCst)
+                    });
+                }
+                if let Some(code) = refusal {
+                    return Err(code);
+                }
+            }
             RenewResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 expires_at_ms,
-                cancel: state.cancel,
+                cancel,
             }
             .encode()
         }
@@ -247,6 +263,8 @@ fn answer(
             let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
             let request = KproofChunkRequest::decode(&body[at..at + len]).unwrap();
+            state.chunk_leases.push(request.lease.clone());
+            refusal?;
             let id = request.lease.lease_id;
             assert!(state.started.contains(&id));
             if state.chunk_owner.as_ref().is_some_and(|owner| owner != &id) {
@@ -292,6 +310,8 @@ fn answer(
             let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
             let meta = SubmitResultRequest::decode(&body[at..at + len]).unwrap();
+            state.submitted_leases.push(meta.lease.clone());
+            refusal?;
             if !state.started.contains(&meta.lease.lease_id) {
                 return Err(EdgeErrorCode::NotStarted);
             }
@@ -300,6 +320,7 @@ fn answer(
                 EdgeResult::InfraFault(_) => SubmitDisposition::Requeued,
                 _ => SubmitDisposition::Accepted,
             };
+            let mut hold_reply = None;
             if let EdgeResult::KproofUploaded(report) = &meta.result {
                 let id = &meta.lease.lease_id;
                 if !report.is_chunked()
@@ -352,12 +373,19 @@ fn answer(
                         state = lock(inner);
                         state.chunk_finalizing = false;
                     }
+                    hold_reply = state.hold_chunk_reply.take();
                 }
             }
             if state.chunk_owner.as_ref() == Some(&meta.lease.lease_id) {
                 state.chunk_owner = None;
             }
             state.submissions.push((body.to_vec(), meta));
+            if let Some(release) = hold_reply {
+                drop(state);
+                wait_until("release chunk reply", PATIENCE, || {
+                    release.load(Ordering::SeqCst)
+                });
+            }
             SubmitResultResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 disposition,

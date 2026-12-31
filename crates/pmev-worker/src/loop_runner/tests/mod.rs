@@ -48,6 +48,8 @@ pub(crate) struct Inner {
     busy_submits: usize,
     submit_attempts: Vec<(String, Instant, Vec<u8>)>,
     pub declines: Vec<DeclineReason>,
+    /// 解码后即记录，包含拒绝和重试。
+    submitted_leases: Vec<LeaseRef>,
     /// 原始请求体与解出的元数据。
     pub submissions: Vec<(Vec<u8>, SubmitResultRequest)>,
     /// 断网：不答复就关闭连接，也不处理请求。
@@ -67,12 +69,19 @@ pub(crate) struct Inner {
     /// 收到的凭证块，以及每次分块请求带的序号。
     pub chunks: HashMap<String, HashMap<u32, Vec<u8>>>,
     pub chunk_requests: Vec<Option<u32>>,
+    /// 包括探测和发生冲突或被拒绝的请求。
+    chunk_leases: Vec<LeaseRef>,
     chunk_owner: Option<String>,
     chunk_conflicts: usize,
     advertise_queued: bool,
     queued_reports: Vec<(LeaseRef, KproofReport)>,
+    queued_refusal: Option<EdgeErrorCode>,
+    hold_queued_reply: Option<Arc<AtomicBool>>,
+    cancel_queued: bool,
     hold_first_chunk: Option<Arc<AtomicBool>>,
     hold_chunk_submit: Option<Arc<AtomicBool>>,
+    /// 分块提交已受理、通道已释放，只扣住回包。
+    hold_chunk_reply: Option<Arc<AtomicBool>>,
     chunk_finalizing: bool,
     /// 收下块却当作没收到。
     pub drop_chunks: bool,

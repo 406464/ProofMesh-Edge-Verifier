@@ -343,17 +343,20 @@ async fn one_member_cannot_take_all_upload_slots() {
     }
 }
 
-#[tokio::test]
-async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() {
-    // Keep the real 30 s cancellation threshold, but put the second lease
-    // inside it at start instead of waiting out the ten-minute run grace.
-    let rig = rig_with_store(
+// Start the second lease inside the real 30 s cancellation window.
+const QUEUED_TIMEOUT_SECS: u32 = 29;
+
+async fn queued_upload_rig() -> Rig {
+    rig_with_store(
         Arc::new(TempDir::new().unwrap()),
         EdgeHooks::default(),
         |_| {},
         |s| s.run_grace_ms = 0,
     )
-    .await;
+    .await
+}
+
+async fn start_queued_uploads(rig: &Rig) -> (Node<'_>, LeaseRef, LeaseRef) {
     let node = rig.node(1).await;
     let mut beat = heartbeat(&node.worker_id, true);
     beat.sandbox_slots_free = 2;
@@ -364,21 +367,62 @@ async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() 
         .send()
         .await
         .unwrap();
+    assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers()[HEADER_ACCEPT_QUEUED_KPROOF],
         ACCEPT_QUEUED_KPROOF_VALUE
     );
     rig.enqueue("first");
     let first = node.begin().await;
-    let seconds = u32::from(RENEW_INTERVAL_SECS) - 1;
     rig.enqueue_as(
         lean_payload("next", "lean4:l1", GOOD),
         JobSchedule {
-            timeout_secs: seconds,
+            timeout_secs: QUEUED_TIMEOUT_SECS,
             ..JobSchedule::default()
         },
     );
     let next = node.begin().await;
+    assert_eq!(rig.behind(&first), ("first".to_owned(), false));
+    assert_eq!(rig.behind(&next), ("next".to_owned(), false));
+    (node, first, next)
+}
+
+fn queued_upload_renewal(
+    node: &Node<'_>,
+    lease: &LeaseRef,
+    report: &KproofReport,
+) -> reqwest::RequestBuilder {
+    let mut request = renew_request(&node.worker_id, lease);
+    request.phase = ExecutionPhase::ExportingKproof;
+    node.post(PATH_RENEW)
+        .header("content-type", "application/json")
+        .header(HEADER_QUEUED_KPROOF, serde_json::to_string(report).unwrap())
+        .body(request.encode().unwrap())
+}
+
+fn queued_initial_expiry(rig: &Rig) -> u64 {
+    let job = rig.store.job("L1", "next").unwrap().unwrap();
+    job.first_started_at_ms.unwrap() + u64::from(QUEUED_TIMEOUT_SECS) * 1000
+}
+
+// latest_end would consume an unused credit by recording a zero extension.
+fn upload_extension_ms(rig: &Rig, lease: &LeaseRef) -> Option<i64> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let db = rig.dir.path().join("store/pmev.sqlite3");
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row(
+        "SELECT upload_extension_ms FROM job_leases WHERE lease_id = ?1",
+        [&lease.lease_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() {
+    let rig = queued_upload_rig().await;
+    let (node, first, next) = start_queued_uploads(&rig).await;
     let mut bytes = large_kproof();
     let a = report_of(&bytes);
     let mut b = a.clone();
@@ -386,14 +430,7 @@ async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() 
     b.kproof_sha256 = sha(&bytes);
     bytes[32] ^= 1;
 
-    let mut request = renew_request(&node.worker_id, &next);
-    request.phase = ExecutionPhase::ExportingKproof;
-    let renew = |report: &KproofReport| {
-        node.post(PATH_RENEW)
-            .header("content-type", "application/json")
-            .header(HEADER_QUEUED_KPROOF, serde_json::to_string(report).unwrap())
-            .body(request.encode().unwrap())
-    };
+    let renew = |report: &KproofReport| queued_upload_renewal(&node, &next, report);
     assert_eq!(chunk_directories(&rig), 0);
     assert_eq!(
         missing(&node.chunk(&first, &a, piece(&bytes, 0)).await),
@@ -411,14 +448,7 @@ async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() 
                 .cancel
         );
     }
-    let began = rig
-        .store
-        .job("L1", "next")
-        .unwrap()
-        .unwrap()
-        .first_started_at_ms
-        .unwrap();
-    let cap = began + u64::from(seconds) * 1000 + (bytes.len() as u64 * 1000).div_ceil(128 * 1024);
+    let cap = queued_initial_expiry(&rig) + (bytes.len() as u64 * 1000).div_ceil(128 * 1024);
     assert_eq!(latest_end(&rig, &node, &next), cap);
     assert_eq!(node.chunk(&next, &b, None).await.0, 503);
     for i in 1..3 {
@@ -448,6 +478,108 @@ async fn queued_certificate_gets_one_size_credit_without_a_second_upload_slot() 
 }
 
 #[tokio::test]
+async fn queued_413_needs_a_timely_resource_report_to_avoid_a_member_fault() {
+    let bytes = large_kproof();
+    let a = report_of(&bytes);
+    // Only metadata goes into the notice. This size is legal on the wire but
+    // above the listener's 64 MiB limit.
+    let b = KproofReport {
+        kproof_sha256: "cd".repeat(32),
+        kproof_size_bytes: 65 << 20,
+        encoded_size_bytes: 65 << 20,
+        encoding: BlobEncoding::Identity,
+    };
+    let detail = "the center refused the certificate as too large";
+    let fault = EdgeResult::InfraFault(InfraFaultReport {
+        failure_class: FailureClass::ResourceLimit,
+        detail: Some(detail.into()),
+    });
+
+    for timely in [false, true] {
+        let rig = queued_upload_rig().await;
+        let (node, first, next) = start_queued_uploads(&rig).await;
+        let history = |job: &str, lease: &LeaseRef| {
+            rig.store
+                .lease_history("L1", job)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.lease.lease_id == lease.lease_id)
+                .unwrap()
+        };
+        let check_faults = |expected: u32| {
+            let counts = rig.store.member_faults("member-1", 0).unwrap();
+            assert_eq!((counts.runs, counts.faults), (2, expected));
+            let status = rig.store.member_fault_status("member-1", 0, 1).unwrap();
+            assert_eq!(status.faults, (expected > 0).then_some(counts));
+            assert_eq!(status.unconfirmed_timeouts, 0);
+        };
+        let expiry = queued_initial_expiry(&rig);
+        let original = history("next", &next);
+        assert!(original.active);
+        assert_eq!(original.state, LeaseState::Started);
+        assert_eq!(original.lease.expires_at_ms, expiry);
+        let put = node.chunk(&first, &a, piece(&bytes, 0)).await;
+        assert_eq!(missing(&put), [1, 2]);
+        let uploading = history("first", &first);
+        assert!(uploading.active);
+        assert_eq!(uploading.state, LeaseState::Started);
+        assert!(expiry + 1 < uploading.lease.expires_at_ms);
+
+        let response = queued_upload_renewal(&node, &next, &b)
+            .send()
+            .await
+            .unwrap();
+        let answer = (
+            response.status().as_u16(),
+            response.bytes().await.unwrap().to_vec(),
+        );
+        refused(&answer, 413, "payload_too_large");
+        assert_eq!(history("next", &next), original);
+        assert!(now_ms() < expiry);
+        assert!(upload_extension_ms(&rig, &first).is_some_and(|ms| ms > 0));
+        assert_eq!(upload_extension_ms(&rig, &next), None);
+        assert_eq!(chunk_directories(&rig), 1);
+        let chunks = rig.dir.path().join("edge/chunks");
+        assert!(chunks.join(&first.lease_id).is_dir());
+        check_faults(0);
+
+        let check_result = || {
+            let record = history("next", &next);
+            assert!(!record.active);
+            assert_eq!(record.reported_outcome, Some(Outcome::InfraFault));
+            assert_eq!(record.kproof_sha256, None);
+            let (state, class, reason) = if timely {
+                (LeaseState::Faulted, FailureClass::ResourceLimit, detail)
+            } else {
+                (LeaseState::Expired, FailureClass::Timeout, "lease_expired")
+            };
+            assert_eq!(record.state, state);
+            assert_eq!(record.reported_failure_class, Some(class));
+            assert_eq!(record.reported_detail.as_deref(), Some(reason));
+            check_faults(u32::from(!timely));
+        };
+        if timely {
+            let answer = node.submit(&next, fault.clone(), &[]).await;
+            assert_eq!(answer.0, 200, "{:?}", code(&answer));
+            let reply = SubmitResultResponse::decode(&answer.1).unwrap();
+            assert_eq!(reply.disposition, SubmitDisposition::Requeued);
+            assert!(now_ms() < expiry);
+            check_result();
+        }
+        // Advance only the reaper. A second sweep must not charge another fault.
+        rig.store.reap_expired(expiry + 1, 10).unwrap();
+        check_result();
+        if !timely {
+            let late = node.submit(&next, fault.clone(), &[]).await;
+            refused(&late, 409, "stale_lease");
+        }
+        rig.store.reap_expired(expiry + 1, 10).unwrap();
+        check_result();
+        assert_eq!(history("first", &first), uploading);
+    }
+}
+
+#[tokio::test]
 async fn queued_notice_does_not_start_a_stall_window_for_a_healthy_lease() {
     let rig = rig().await;
     let node = rig.node(1).await;
@@ -466,16 +598,7 @@ async fn queued_notice_does_not_start_a_stall_window_for_a_healthy_lease() {
         encoding: BlobEncoding::Identity,
     };
     assert_eq!(node.chunk(&first, &report, None).await.0, 200);
-    let mut request = renew_request(&node.worker_id, &next);
-    request.phase = ExecutionPhase::ExportingKproof;
-    let response = node
-        .post(PATH_RENEW)
-        .header("content-type", "application/json")
-        .header(
-            HEADER_QUEUED_KPROOF,
-            serde_json::to_string(&report).unwrap(),
-        )
-        .body(request.encode().unwrap())
+    let response = queued_upload_renewal(&node, &next, &report)
         .send()
         .await
         .unwrap();
@@ -489,4 +612,55 @@ async fn queued_notice_does_not_start_a_stall_window_for_a_healthy_lease() {
         .first_started_at_ms
         .unwrap();
     assert_eq!(latest_end(&rig, &node, &next), started + longest_run(0));
+}
+
+#[tokio::test]
+async fn first_queued_notice_after_predecessor_commit_keeps_the_cancel() {
+    let mut bytes = large_kproof();
+    let a = report_of(&bytes);
+    bytes[32] ^= 1;
+    let b = report_of(&bytes);
+    bytes[32] ^= 1;
+    let rig = queued_upload_rig().await;
+    let (node, first, next) = start_queued_uploads(&rig).await;
+    let expires = queued_initial_expiry(&rig);
+    for i in 0..3 {
+        let put = node.chunk(&first, &a, piece(&bytes, i)).await;
+        assert_eq!(missing(&put).len(), 2 - i as usize);
+    }
+    assert_eq!(chunk_directories(&rig), 1);
+
+    // Model a worker that has yet to process the first acknowledgement.
+    // The HTTP client has already received it. Only its handling is deferred.
+    let ack = node
+        .submit(&first, EdgeResult::KproofUploaded(a), &[])
+        .await;
+    assert_eq!(rig.state("first"), InternalJobState::VerifyingCentral);
+    assert_eq!(chunk_directories(&rig), 0);
+
+    // This is the next lease's first notice. Its predecessor is already gone.
+    let response = queued_upload_renewal(&node, &next, &b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let reply = RenewResponse::decode(&response.bytes().await.unwrap()).unwrap();
+    assert!(reply.cancel);
+    assert_eq!(reply.expires_at_ms, expires);
+    let history = rig.store.lease_history("L1", "next").unwrap();
+    assert_eq!(history.len(), 1);
+    let record = &history[0];
+    assert_eq!(record.lease.lease_id, next.lease_id);
+    assert!(record.active);
+    assert_eq!(record.state, LeaseState::Started);
+    assert_eq!(record.lease.expires_at_ms, expires);
+    assert!(now_ms() < expires);
+    assert_eq!(upload_extension_ms(&rig, &next), None);
+    assert_eq!(chunk_directories(&rig), 0);
+
+    assert_eq!(ack.0, 200, "{:?}", code(&ack));
+    assert_eq!(
+        SubmitResultResponse::decode(&ack.1).unwrap().disposition,
+        SubmitDisposition::VerifyingCentral
+    );
 }

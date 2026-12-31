@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pmev_contract::edge_v2::*;
@@ -138,6 +138,23 @@ pub struct Renewed {
     pub cancel: bool,
 }
 
+/// 拒绝预约后不再续租，关机期限和撤销标记仍可在后台排队期间改变。
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedFaultGuard {
+    pub deadline: Instant,
+    pub invalidated: Arc<AtomicBool>,
+    pub leave_by: Arc<OnceLock<Instant>>,
+}
+
+impl QueuedFaultGuard {
+    fn ended(&self) -> bool {
+        let now = Instant::now();
+        now >= self.deadline
+            || self.invalidated.load(Ordering::SeqCst)
+            || self.leave_by.get().is_some_and(|end| now >= *end)
+    }
+}
+
 /// 编码好的提交（分段视图，避免组装期扁平重分配大缓冲，并以 64 KiB 流式发送）。
 /// 保留 `&[(&'static str, Vec<u8>)]` 签名以零侵入兼容 `loop_runner.rs`；重发时逐字节相同。
 #[derive(Debug, Clone)]
@@ -145,6 +162,7 @@ pub struct EncodedSubmission {
     path: &'static str,
     /// Also retained by in-flight progress probes and the final metadata POST.
     pub(crate) chunk_session: Option<Arc<ChunkSession>>,
+    pub(crate) queued_fault_guard: Option<QueuedFaultGuard>,
     /// Only requests that take the center's per-node UploadSlot need a turn.
     slot_lease: Option<String>,
     content_type: String,
