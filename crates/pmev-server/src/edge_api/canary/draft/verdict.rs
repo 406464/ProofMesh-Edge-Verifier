@@ -1,4 +1,5 @@
 use super::super::eligibility::{basic_checks_complete, draft_ready, retest_due, Retest};
+use super::super::judge::Disposition;
 use super::{now_ms, CanaryDesk, DraftProgress, OsRandom, Sample, StoreError};
 use pmev_contract::pm_v1::Outcome;
 use pmev_scheduler::stealth_canary::{CanaryJudgement, DispatchedCanary};
@@ -26,31 +27,49 @@ impl CanaryDesk {
         &self,
         report: ReportedCanary,
         fingerprint: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Disposition, StoreError> {
         let now = now_ms();
         let id = &report.canary_id;
-        let withdraw = || self.store.conclude_canary(id, now).map(drop);
+        let withdraw = || {
+            self.store.conclude_canary(id, now)?;
+            Ok(Disposition::Finished)
+        };
         // Disabling generation must not erase a submitted exam, particularly
         // a false pass. Its own job and attached checker identify the scope.
         if report.lane_id != "L1" {
             return withdraw();
         }
-        let current = super::scope(&report.environment_id, fingerprint);
         // Age limits when a lease can be issued. The worker may still be
         // running when stock expires, or the checker unavailable for days.
-        let Some(sample) = Sample::read_at(
+        let Some(sample) = Sample::read_issued(
             &report.record,
             id,
             &report.lease.request_id,
-            &current,
             report.lease_issued_at_ms,
         ) else {
             return withdraw();
         };
-        let verdict = if let Some(record) = sample.rejection {
+        let current = super::scope(&report.environment_id, fingerprint);
+        if let Some(record) = &sample.rejection {
             if record.task.request.environment_id != report.environment_id {
                 return withdraw();
             }
+        } else {
+            // Positive controls carry no embedded request. Verify the job's
+            // original payload both when deferring and when resuming it.
+            match self
+                .store
+                .load_payload(&report.lane_id, &report.lease.request_id)
+            {
+                Ok(payload) if sample.matches_basic(&payload, &report.environment_id) => {}
+                Ok(_) | Err(StoreError::Corrupt(_)) => return withdraw(),
+                Err(error) => return Err(error),
+            }
+        }
+        if sample.scope != current {
+            return Ok(Disposition::Deferred);
+        }
+        let verdict = if let Some(record) = sample.rejection {
             let Some(canary) = DispatchedCanary::resume(record, report.worker_id, report.member_id)
             else {
                 return withdraw();
@@ -75,37 +94,41 @@ impl CanaryDesk {
         // is not a new admission, and a second read could see a later verdict.
         let event = Arc::new(OnceLock::new());
         let result = event.clone();
-        let settled = self.store.settle_draft_probe(id, now, move |p, formal| {
-            if !p.blocked {
-                if p.scope != current {
-                    p.scope = current;
-                    restart_exam(p);
+        let settled = self
+            .store
+            .settle_draft_probe_status(id, now, move |p, formal| {
+                if !p.blocked {
+                    if p.scope != current {
+                        p.scope = current;
+                        restart_exam(p);
+                    }
+                    let renewal = retest_due(p, now);
+                    let was_ready = p.ready;
+                    assess(
+                        p,
+                        formal.custody_failed,
+                        formal.spot_audit_failed,
+                        verdict,
+                        now,
+                        next,
+                    );
+                    if p.blocked {
+                        let _ = result.set(Admission::Blocked);
+                    } else if !was_ready && p.ready && !renewal {
+                        let _ = result.set(Admission::Promoted);
+                    }
                 }
-                let renewal = retest_due(p, now);
-                let was_ready = p.ready;
-                assess(
-                    p,
-                    formal.custody_failed,
-                    formal.spot_audit_failed,
-                    verdict,
-                    now,
-                    next,
-                );
-                if p.blocked {
-                    let _ = result.set(Admission::Blocked);
-                } else if !was_ready && p.ready && !renewal {
-                    let _ = result.set(Admission::Promoted);
-                }
-            }
-        })?;
-        if settled {
+            })?;
+        if let Some(saved) = settled {
             match event.get() {
-                Some(Admission::Promoted) => self.metrics.draft_probes_promoted.add(1),
+                Some(Admission::Promoted) if saved.ready => {
+                    self.metrics.draft_probes_promoted.add(1)
+                }
                 Some(Admission::Blocked) => self.metrics.draft_probes_blocked.add(1),
-                None => {}
+                _ => {}
             }
         }
-        Ok(())
+        Ok(Disposition::Finished)
     }
 }
 

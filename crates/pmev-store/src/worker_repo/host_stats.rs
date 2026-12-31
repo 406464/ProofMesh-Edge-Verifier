@@ -103,12 +103,13 @@ impl Store {
             while let Some(r) = rows.next()? {
                 stats.workers.push(HostWorker {
                     record: worker_record(r)?,
+                    draft_blocked: false,
                     active_lease_count: uint(r.get("active_lease_count")?),
                     active_jobs: uint(r.get("active_jobs")?),
                 });
             }
             stats.capacity_workers =
-                capacity_workers(conn, lane_id, idle_lane, now, since, online)?;
+                capacity_workers(conn, lane_id, idle_lane, now, since, online, &mut stats.workers)?;
             stats.reservations = crate::admission::reservations(conn, now)?;
             Ok(stats)
         })
@@ -122,11 +123,19 @@ pub(crate) fn capacity_workers(
     now: i64,
     since: i64,
     online: i64,
+    details: &mut [HostWorker],
 ) -> Result<Vec<HostCapacityWorker>> {
     let mut workers = Vec::new();
     // Read evidence and penalties with the same snapshot as worker
     // trust and leases. Do not issue a separate query for each row.
-    let mut progress = crate::DraftProgress::load_recent(conn, online)?;
+    // Include offline siblings in the bounded detail view, newest first.
+    let progress_since = details.last().map_or(online, |w| online.min(w.record.last_seen_at_ms as i64));
+    let mut progress = crate::DraftProgress::load_recent(conn, progress_since)?;
+    for worker in details {
+        worker.draft_blocked = progress
+            .get(&worker.record.profile.worker_id)
+            .is_some_and(|p| p.blocked);
+    }
     let mut stmt = conn.prepare_cached(&format!(
         "WITH pool AS ({HOST_WORKER_LOAD})
                  SELECT w.worker_id, w.member_id, w.cpu_logical_cores, pool.active_lease_count,
@@ -198,4 +207,43 @@ pub(crate) fn capacity_workers(
         });
     }
     Ok(workers)
+}
+
+#[cfg(test)]
+mod member_block {
+    use crate::{canary_repo::ensure_draft_storage, db::Durability, Store};
+
+    #[test]
+    fn old_block_covers_offline_details_and_online_capacity_without_local_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        store
+            .write(Durability::Full, |conn, _| {
+                ensure_draft_storage(conn)?;
+                conn.execute_batch(
+                    "INSERT INTO workers(worker_id, member_id, memory_tier, total_ram_mb,
+                         sandbox_cap_ram_mb, zram_cap_mb, cpu_logical_cores, nat_type,
+                         uplink_kbps, isp_region_tag, last_seen_at_ms) VALUES
+                     ('old', 'Member', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 1),
+                     ('offline', 'MEMBER', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 20),
+                     ('other', 'other', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 31),
+                     ('online', 'member', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 32);
+                     INSERT INTO draft_restrictions VALUES ('old', 1, NULL, 1, 0, 0, 0, 0, 0, 0, 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = |limit| store.host_stats("L1", "L1", 40, 20, 30, limit).unwrap();
+        let mut stats = snapshot(3);
+        assert_eq!(stats.workers.len(), 3);
+        assert!(stats.workers[0].draft_blocked);
+        assert!(!stats.workers[1].draft_blocked);
+        assert_eq!(stats.workers[2].record.profile.worker_id, "offline");
+        assert!(stats.workers[2].draft_blocked);
+        assert_eq!(stats.capacity_workers.len(), 2);
+        assert!(stats.capacity_workers[0].draft_progress.blocked);
+        assert!(!stats.capacity_workers[1].draft_progress.blocked);
+        stats.workers.clear();
+        assert_eq!(snapshot(0), stats);
+    }
 }

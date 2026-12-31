@@ -2,6 +2,8 @@ use super::*;
 use futures_util::future::join_all;
 use std::sync::atomic::AtomicBool;
 
+mod member_block;
+
 const OTHER: &str = "leanprover/lean4:v4.35.0";
 
 fn expire(node: &Node<'_>) {

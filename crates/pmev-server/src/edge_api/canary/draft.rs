@@ -448,6 +448,16 @@ impl CanaryDesk {
     // can hold at most one L1 probe, independently of advertised CPU slots.
     pub(in crate::edge_api) fn try_probe(&self, probe: &Probe) -> Result<Attempt, StoreError> {
         let filter = &probe.filter;
+        let id = &filter.worker_id;
+        // A sibling's verdict retires this ticket even while the checker
+        // is absent. Stop requesting replacement samples for it as well.
+        let progress = self.store.draft_progress(id)?;
+        if progress.blocked {
+            if let Some(stock) = &self.draft {
+                stock.forget(probe);
+            }
+            return Ok(Attempt::Blocked);
+        }
         let Some(stock) = &self.draft else {
             return Ok(Attempt::Wait);
         };
@@ -458,14 +468,11 @@ impl CanaryDesk {
                 Attempt::Recheck
             });
         };
-        let id = &filter.worker_id;
         let now = now_ms();
         let worker = self.store.worker(id)?.ok_or(StoreError::UnknownWorker)?;
-        let progress = self.store.draft_progress(id)?;
         if worker.trust_state != TrustState::Probation
             || current != probe.scope
             || progress != probe.expected
-            || progress.blocked
             || progress.cooldown_until_ms > now
             || !worker
                 .profile
@@ -554,6 +561,7 @@ impl CanaryDesk {
 pub(in crate::edge_api) enum Attempt {
     Wait,
     OutOfStock,
+    Blocked,
     Recheck,
     Claimed(Box<ClaimedJob>),
 }

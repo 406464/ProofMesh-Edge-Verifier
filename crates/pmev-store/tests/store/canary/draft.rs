@@ -1,6 +1,7 @@
 use super::*;
 
 mod leases;
+mod member_block;
 mod queue;
 
 const SCOPE: &str = "lean436:environment-1";

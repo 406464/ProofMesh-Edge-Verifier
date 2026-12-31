@@ -30,6 +30,7 @@ pub(super) struct Admission {
     pub slots: u32,
     pub limits: Limits,
     capacity: Option<ReportedCapacity>,
+    central: bool,
     pending_probe: bool,
     restricted: bool,
     draft_pending: bool,
@@ -73,9 +74,6 @@ impl Admission {
             let draft_pending =
                 (check_pending || restricted) && store.has_pending_draft_probe(worker_id)?;
             let pending_probe = check_pending && draft_pending;
-            let progress = ((drafts || restricted) && !central)
-                .then(|| store.draft_progress(worker_id))
-                .transpose()?;
             let leases = store.active_leases(worker_id, now_ms())?;
             // A pending delivery already owns one lease. Count every OTHER
             // lease once against the latest heartbeat, including canaries.
@@ -98,6 +96,13 @@ impl Admission {
             let scope = ((drafts || restricted) && enrolled)
                 .then(|| reports.draft_scope())
                 .flatten();
+            // Read the effective member block last, including at handoff.
+            // Central machines skip probation but still need draft permission.
+            let progress = if drafts || restricted {
+                Some(store.draft_progress(worker_id)?)
+            } else {
+                None
+            };
             Ok(Self {
                 record,
                 progress,
@@ -107,6 +112,7 @@ impl Admission {
                 slots,
                 limits,
                 capacity,
+                central,
                 pending_probe,
                 restricted,
                 draft_pending,
@@ -209,12 +215,10 @@ impl Admission {
     /// A migrated draft must have an actual report.
     pub fn allows_draft(&self, edge: &Edge, lane: &EdgeLane) -> bool {
         let now = now_ms();
-        if self.pending_probe
-            || self
-                .progress
-                .as_ref()
-                .is_some_and(|p| p.blocked || p.cooldown_until_ms > now)
-        {
+        let Some(p) = self.progress.as_ref() else {
+            return false;
+        };
+        if p.blocked || self.pending_probe || (!self.central && p.cooldown_until_ms > now) {
             return false;
         }
         if !self.enrolled {

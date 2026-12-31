@@ -335,6 +335,7 @@ impl Store {
                     now,
                     since,
                     since,
+                    &mut [],
                 )?;
                 for worker in workers {
                     if worker.member_id.eq_ignore_ascii_case(&submitter)

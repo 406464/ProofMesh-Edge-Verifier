@@ -77,6 +77,8 @@ pub struct HostStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorker {
     pub record: WorkerRecord,
+    /// Effective member restriction, even for offline workers without an offer.
+    pub draft_blocked: bool,
     /// All active leases, including canary and DAG work that stays out of the
     /// public busy-slot total but still consumes a node slot.
     pub active_lease_count: u64,
