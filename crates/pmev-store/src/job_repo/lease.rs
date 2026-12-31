@@ -10,7 +10,7 @@ use crate::convert::{after, check, int, uint};
 use crate::db::{Durability, Store, WriterCtx};
 use crate::error::{Result, StoreError};
 use pmev_contract::edge_v2::LeaseRef;
-use pmev_contract::pm_v1::{format_lease_id, ExecutionLease, LeanPayload};
+use pmev_contract::pm_v1::{format_lease_id, ExecutionLease, LeanPayload, DRAFT_CAPABILITY};
 use rusqlite::{params, Connection, OptionalExtension};
 
 impl JobLease {
@@ -296,7 +296,13 @@ impl Store {
             }
             let bar = if by_center {
                 held.mark_given_back(conn)?;
-                Bar::Worker(retry_at)
+                // A zero-delay return must not strand an undelivered exam
+                // behind the release timestamp if the center clock moves back.
+                if retry_after_ms == Some(0) && held.canary && admission_probe(conn, &held)? {
+                    Bar::Nobody
+                } else {
+                    Bar::Worker(retry_at)
+                }
             } else if held.mark_hoarded(conn, false)? {
                 Bar::Both {
                     worker: retry_at,
@@ -314,6 +320,18 @@ impl Store {
             requeue(conn, &held, Charge::Keep, RequeueOrder::Preserve, now).map(drop)
         })
     }
+}
+
+// An audit or an ordinary job on the same lane keeps its retry rules.
+fn admission_probe(conn: &Connection, held: &Held) -> Result<bool> {
+    let kind = match (held.is_draft(), held.capability.as_str()) {
+        (true, DRAFT_CAPABILITY) => "draft_probe",
+        (false, "lean4:l1") => "formal_probe",
+        _ => return Ok(false),
+    };
+    Ok(conn
+        .prepare_cached("SELECT canary_kind = ?2 FROM jobs WHERE job_id = ?1")?
+        .query_row(params![held.job_id, kind], |row| row.get(0))?)
 }
 
 /// Give the center a lease of its own on a queued job, to sign a verdict no worker

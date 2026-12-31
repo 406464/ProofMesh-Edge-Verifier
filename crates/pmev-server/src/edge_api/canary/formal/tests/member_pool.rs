@@ -141,24 +141,3 @@ fn submitted_false_pass_survives_revocation_and_member_block_in_either_order() {
         assert!(desk.store.reported_canaries(2).unwrap().is_empty());
     }
 }
-
-fn draft_exam(desk: &CanaryDesk, worker: &str, negative: bool) -> JobLease {
-    let store = &desk.store;
-    let current = desk.capacity_reports.draft_scope().unwrap();
-    let test = (0..64)
-        .find_map(|_| sample::make_for(ENV, &mut Checker, negative, &current, false))
-        .unwrap();
-    let f = ClaimFilter {
-        worker_id: worker.into(),
-        capabilities: vec![DRAFT_CAPABILITY.into()],
-        request_id: Some(test.job.payload.request.request_id.clone()),
-        ..filter()
-    };
-    assert!(store.insert_canary(test, now_ms()).unwrap());
-    let progress = store.draft_progress(worker).unwrap();
-    store
-        .claim_draft_probe(f, &progress, now_ms())
-        .unwrap()
-        .unwrap()
-        .lease
-}

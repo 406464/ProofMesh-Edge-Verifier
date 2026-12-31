@@ -294,7 +294,9 @@ impl Dispatcher {
         if offer.claimed.job.schedule.canary_kind.is_some()
             && offer.claimed.job.request.capability == DRAFT_CAPABILITY
         {
-            queue.turns.served(&offer.claimed.lease.worker_id, now_ms());
+            queue
+                .turns
+                .served(&offer.claimed.lease.worker_id, rotation::turn_ms());
         }
         offer.keep();
         true
@@ -317,7 +319,9 @@ impl Dispatcher {
                 return None;
             }
             if let Some(probe) = &mut probe {
-                probe.negative = queue.turns.enter(&demand.worker_id, probe, now_ms());
+                probe.negative = queue
+                    .turns
+                    .enter(&demand.worker_id, probe, rotation::turn_ms());
             }
             queue.waiting.insert(
                 demand.worker_id.clone(),
@@ -386,6 +390,9 @@ impl Dispatcher {
     async fn pass(&self, everyone: bool, probing: bool) -> Vec<Arc<Demand>> {
         // Take one snapshot. A poll arriving during placement has neither
         // participated in business matching nor earned a probe this pass.
+        // All reads in this pass schedule queue turns. Lease and permission
+        // checks take their own wall time in the claim paths.
+        use rotation::turn_ms as now_ms;
         let mut open = HashMap::new();
         let mut batch = {
             let mut queue = self.lock();
@@ -472,7 +479,7 @@ impl Dispatcher {
             let worker_id = pick.worker_id.clone();
             let waiter = {
                 let mut queue = self.lock();
-                queue.defer_mixed(demand, now_ms());
+                queue.defer_mixed(demand, rotation::turn_ms());
                 queue.take(demand)
             };
             let Some(waiter) = waiter else {

@@ -131,6 +131,31 @@ fn qualify_draft(desk: &CanaryDesk) -> FormalPermit {
     qualify_device(desk, WORKER, MEMBER)
 }
 
+fn draft_exam(desk: &CanaryDesk, worker: &str, negative: bool) -> JobLease {
+    let store = &desk.store;
+    let current = desk.capacity_reports.draft_scope().unwrap();
+    let test = (0..64)
+        .find_map(|_| sample::make_for(ENV, &mut Checker, negative, &current, false))
+        .unwrap();
+    // Direct store claims bypass the dispatcher. Issue at the sample's first valid instant.
+    let issued_at = serde_json::from_str::<sample::Sample>(&test.record)
+        .unwrap()
+        .confirmed_ms;
+    let f = ClaimFilter {
+        worker_id: worker.into(),
+        capabilities: vec![DRAFT_CAPABILITY.into()],
+        request_id: Some(test.job.payload.request.request_id.clone()),
+        ..filter()
+    };
+    assert!(store.insert_canary(test, issued_at).unwrap());
+    let progress = store.draft_progress(worker).unwrap();
+    store
+        .claim_draft_probe(f, &progress, issued_at)
+        .unwrap()
+        .unwrap()
+        .lease
+}
+
 fn qualify_device(desk: &CanaryDesk, worker: &str, member: &str) -> FormalPermit {
     let store = &desk.store;
     let profile = WorkerProfile {
@@ -152,22 +177,7 @@ fn qualify_device(desk: &CanaryDesk, worker: &str, member: &str) -> FormalPermit
         .unwrap();
     let current = desk.capacity_reports.draft_scope().unwrap();
     for negative in [true, false].into_iter().cycle().take(8) {
-        let test = (0..64)
-            .find_map(|_| sample::make_for(ENV, &mut Checker, negative, &current, false))
-            .unwrap();
-        let f = ClaimFilter {
-            worker_id: worker.into(),
-            capabilities: vec![DRAFT_CAPABILITY.into()],
-            request_id: Some(test.job.payload.request.request_id.clone()),
-            ..filter()
-        };
-        assert!(store.insert_canary(test, now_ms()).unwrap());
-        let progress = store.draft_progress(worker).unwrap();
-        let lease = store
-            .claim_draft_probe(f, &progress, now_ms())
-            .unwrap()
-            .unwrap()
-            .lease;
+        let lease = draft_exam(desk, worker, negative);
         submit(
             store,
             &lease,
@@ -197,7 +207,10 @@ fn exam(desk: &CanaryDesk, p: &FormalPermit, negative: bool) -> JobLease {
     let test = (0..64)
         .find_map(|_| sample::make_for(ENV, &mut Checker, negative, &p.scope, true))
         .unwrap();
-    assert!(desk.store.insert_canary(test, now_ms()).unwrap());
+    let issued_at = serde_json::from_str::<sample::Sample>(&test.record)
+        .unwrap()
+        .confirmed_ms;
+    assert!(desk.store.insert_canary(test, issued_at).unwrap());
     assert!(desk
         .store
         .ready_canaries("L1", "lean4:l1", ENV, 1)
@@ -207,13 +220,40 @@ fn exam(desk: &CanaryDesk, p: &FormalPermit, negative: bool) -> JobLease {
         worker_id: p.worker_id.clone(),
         ..filter()
     };
-    let lease = desk.formal_probe(&f, p, 1).unwrap().unwrap().lease;
+    let lease = desk
+        .formal_probe_with_clock(&f, p, 1, || issued_at)
+        .unwrap()
+        .unwrap()
+        .lease;
+    assert_eq!(lease.acquired_at_ms, issued_at);
     assert!(desk
         .store
         .outstanding_canary(&p.worker_id, "L1", "lean4:l1", ENV)
         .unwrap()
         .is_none());
     lease
+}
+
+#[test]
+fn clock_rollback_before_formal_issue_replaces_the_unusable_exercise() {
+    let dir = tempfile::tempdir().unwrap();
+    let desk = open(&dir, Some(true));
+    let p = qualify_draft(&desk);
+    let test = sample::make_for(ENV, &mut Checker, false, &p.scope, true).unwrap();
+    let sample: Sample = serde_json::from_str(&test.record).unwrap();
+    assert!(desk.store.insert_canary(test, sample.confirmed_ms).unwrap());
+    let initial = desk.store.formal_progress(&p).unwrap();
+    assert!(desk
+        .formal_probe_with_clock(&filter(), &p, 1, || sample.confirmed_ms - 86_400_000)
+        .unwrap()
+        .is_none());
+    assert!(desk
+        .store
+        .lease_history("L1", &sample.request_id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(desk.store.formal_progress(&p).unwrap(), initial);
+    assert_ne!(exam(&desk, &p, false).request_id, sample.request_id);
 }
 
 #[test]

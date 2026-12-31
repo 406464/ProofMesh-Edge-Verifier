@@ -81,7 +81,7 @@ pub(in crate::edge_api) struct Probe {
     pub(in crate::edge_api) negative: bool,
     pub(in crate::edge_api) scope: String,
     pub(in crate::edge_api) expected: DraftProgress,
-    pub(in crate::edge_api) after_ms: u64,
+    pub(in crate::edge_api) delay_ms: u64,
 }
 
 /// Remove all business draft lanes while probing or blocked. A formal
@@ -137,7 +137,12 @@ pub(in crate::edge_api) fn gate_drafts(
         negative: wants_negative(p, current),
         scope: current.to_owned(),
         expected: p.clone(),
-        after_ms: p.updated_ms.saturating_add(1_000),
+        // Rotation enforces the remaining gap on its monotonic clock.
+        delay_ms: if p.updated_ms == 0 {
+            0
+        } else {
+            1_000u64.saturating_sub(now.saturating_sub(p.updated_ms))
+        },
     })
 }
 
@@ -423,7 +428,7 @@ impl CanaryDesk {
             }
             if self.capacity_reports.draft_scope().as_deref() == Some(current) {
                 self.store
-                    .withdraw_queued_probe(&stored.canary_id, now_ms())?;
+                    .withdraw_unused_canary(&stored.canary_id, now_ms())?;
             }
         }
         Ok(ready)
@@ -524,9 +529,6 @@ impl CanaryDesk {
             }
             held
         } else {
-            if now < progress.updated_ms.saturating_add(1_000) {
-                return Ok(Attempt::Wait);
-            }
             let negative = probe.negative;
             let candidate = self
                 .available_samples(env, &current, negative, 1)?
@@ -545,12 +547,35 @@ impl CanaryDesk {
         if self.capacity_reports.draft_scope().as_ref() != Some(&current) {
             return Ok(Attempt::Recheck);
         }
+        self.issue_draft_at(filter, &progress, stored, &current, now_ms())
+    }
+
+    fn issue_draft_at(
+        &self,
+        filter: &ClaimFilter,
+        progress: &DraftProgress,
+        stored: StoredCanary,
+        current: &str,
+        issued_at: u64,
+    ) -> Result<Attempt, StoreError> {
+        // Validate at the exact acquisition time the verdict will see.
+        if Sample::read_at(
+            &stored.record,
+            &stored.canary_id,
+            &stored.request_id,
+            current,
+            issued_at,
+        )
+        .is_none()
+        {
+            return Ok(Attempt::Wait);
+        }
         let named = ClaimFilter {
             capabilities: vec![DRAFT_CAPABILITY.into()],
             request_id: Some(stored.request_id),
             ..filter.clone()
         };
-        let Some(job) = self.store.claim_draft_probe(named, &progress, now_ms())? else {
+        let Some(job) = self.store.claim_draft_probe(named, progress, issued_at)? else {
             return Ok(Attempt::Wait);
         };
         self.metrics.draft_probes_assigned.add(1);

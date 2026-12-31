@@ -164,6 +164,16 @@ impl CanaryDesk {
         permit: &FormalPermit,
         slots: u32,
     ) -> Result<Option<ClaimedJob>, StoreError> {
+        self.formal_probe_with_clock(filter, permit, slots, now_ms)
+    }
+
+    fn formal_probe_with_clock(
+        &self,
+        filter: &ClaimFilter,
+        permit: &FormalPermit,
+        slots: u32,
+        issue_time: impl FnOnce() -> u64,
+    ) -> Result<Option<ClaimedJob>, StoreError> {
         if slots == 0
             || filter.trusted
             || filter.lane_id != "L1"
@@ -192,12 +202,14 @@ impl CanaryDesk {
             return Ok(None);
         };
         let payload = self.store.load_payload("L1", &sample.request_id)?;
+        // Reports revalidate the sample at the persisted lease issue time.
+        let issued_at = issue_time();
         if !Sample::decode(
             &sample.record,
             &sample.canary_id,
             &sample.request_id,
             &permit.scope,
-            now_ms(),
+            issued_at,
             true,
         )
         .is_some_and(|s| s.rejection.is_some() == negative && s.matches(&payload, env, "lean4:l1"))
@@ -217,7 +229,7 @@ impl CanaryDesk {
             slots,
             permit,
             FormalPurpose::Probe,
-            now_ms(),
+            issued_at,
         )
     }
 

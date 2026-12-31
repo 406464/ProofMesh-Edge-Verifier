@@ -282,7 +282,16 @@ fn an_empty_business_queue_allows_only_scoped_ordered_exercises() {
             .unwrap()
     };
     assert!(claim("neg").is_none());
+    // The center returned an undelivered exercise before a clock correction.
+    let first = claim("pos").unwrap().lease;
+    store
+        .give_back(&first.lease_ref(), "edge", 0, 2_003)
+        .unwrap();
+    assert!(!store.formal_live(&first.lease_ref(), &p, 3).unwrap());
+    assert!(store.claim(filter("edge", "pos"), 3).unwrap().is_none());
     let lease = claim("pos").unwrap().lease;
+    assert_eq!(lease.epoch, first.epoch + 1);
+    assert_eq!(lease.attempt, first.attempt);
     assert!(store.formal_live(&lease.lease_ref(), &p, 3).unwrap());
     report(&store, &lease);
     drop(store);
