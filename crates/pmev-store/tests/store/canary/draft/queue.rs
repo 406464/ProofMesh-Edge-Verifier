@@ -1,5 +1,7 @@
 use super::*;
 
+mod member_block;
+
 fn named_probe(id: &str, worker: &str) -> ClaimFilter {
     ClaimFilter {
         request_id: Some(format!("req-{id}")),

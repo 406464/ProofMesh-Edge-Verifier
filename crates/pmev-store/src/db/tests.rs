@@ -204,13 +204,60 @@ fn schema_seven_rejects_partial_extensions_and_unrecognized_objects() {
 }
 
 fn insert_draft_worker(db: &Connection, id: &str) {
+    insert_draft_worker_for(db, id, "m", 5);
+}
+
+fn insert_draft_worker_for(db: &Connection, id: &str, member: &str, seen: i64) {
     db.execute(
         "INSERT INTO workers(worker_id, member_id, memory_tier, total_ram_mb, sandbox_cap_ram_mb,
              zram_cap_mb, cpu_logical_cores, nat_type, uplink_kbps, isp_region_tag, last_seen_at_ms)
-         VALUES (?1, 'm', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 5)",
-        [id],
+         VALUES (?1, ?2, 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', ?3)",
+        rusqlite::params![id, member, seen],
     )
     .unwrap();
+}
+
+fn check_imported_member_block(store: &Store) {
+    // The source of the block is outside the active worker window.
+    let online = store
+        .read(|c| crate::DraftProgress::load_recent(c, 6))
+        .unwrap();
+    assert!(!online.contains_key("w"));
+    let inherited = crate::DraftProgress {
+        blocked: true,
+        ..crate::DraftProgress::default()
+    };
+    for worker in ["v", "fresh"] {
+        assert_eq!(store.draft_progress(worker).unwrap(), inherited);
+        assert_eq!(online[worker], inherited);
+    }
+    assert_eq!(
+        store.draft_progress("u").unwrap(),
+        crate::DraftProgress::default()
+    );
+    assert_eq!(online["u"], crate::DraftProgress::default());
+
+    // The archived block has no canary ID. Neither reading it nor
+    // reopening the database may create evidence on another device.
+    let raw: Vec<(String, bool, Option<String>, bool)> = store
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.worker_id, r.blocked, r.blocked_by, d.worker_id IS NOT NULL
+                 FROM draft_restrictions r LEFT JOIN draft_progress d USING (worker_id)
+                 ORDER BY r.worker_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        raw,
+        [
+            ("u".to_owned(), false, None, false),
+            ("v".to_owned(), false, None, false),
+            ("w".to_owned(), true, None, false),
+        ]
+    );
 }
 
 #[test]
@@ -224,10 +271,13 @@ fn prototype_restrictions_survive_upgrade_quarantine_rollback_and_restart() {
         };
         db.execute_batch(LEGACY_DRAFT).unwrap();
         insert_draft_worker(&db, "w");
-        insert_draft_worker(&db, "v");
+        insert_draft_worker_for(&db, "v", "M", 6);
+        insert_draft_worker_for(&db, "fresh", "m", 6);
+        insert_draft_worker_for(&db, "u", "other", 6);
         db.execute_batch(
             "INSERT INTO draft_progress VALUES ('w', 'old', 4, 1, 5, 2, 3, 0, 1, 2, 800);
-             INSERT INTO draft_progress VALUES ('v', 'old', 4, 0, 4, 0, 3, 1, 0, 0, 0);",
+             INSERT INTO draft_progress VALUES ('v', 'old', 4, 0, 4, 0, 3, 1, 0, 0, 0);
+             INSERT INTO draft_progress VALUES ('u', 'old', 4, 0, 4, 0, 3, 1, 0, 0, 0);",
         )
         .unwrap();
         drop(db);
@@ -244,11 +294,8 @@ fn prototype_restrictions_survive_upgrade_quarantine_rollback_and_restart() {
             ),
             (2, 800)
         );
-        assert_eq!(
-            store.draft_progress("v").unwrap(),
-            crate::DraftProgress::default()
-        );
         assert!(!restriction.ready);
+        check_imported_member_block(&store);
         drop(store);
         let db = Connection::open(dir.path().join(DB_FILE)).unwrap();
         let old_ready: bool = db
@@ -287,10 +334,11 @@ fn prototype_restrictions_survive_upgrade_quarantine_rollback_and_restart() {
                 .read(|c| crate::DraftProgress::load_recent(c, 5))
                 .unwrap();
             assert_eq!(recent["w"], p);
-            let stale = store
-                .read(|c| crate::DraftProgress::load_recent(c, 6))
-                .unwrap();
-            assert!(stale.is_empty());
+            check_imported_member_block(&store);
+            assert!(store
+                .read(|c| crate::DraftProgress::load_recent(c, 7))
+                .unwrap()
+                .is_empty());
             assert!(store.draft_progress("w").unwrap().blocked);
             store.integrity_check().unwrap();
         }
