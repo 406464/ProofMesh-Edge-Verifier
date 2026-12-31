@@ -296,15 +296,10 @@ impl LeanEngine {
             if outcome.certificate.is_none()
                 && should_poison_pch_and_retry(&outcome.compile, run.memory_bytes())
             {
-                let key = snap.key();
                 if let Some(cache) = &self.pch_cache {
-                    cache.poison(&key);
+                    cache.poison(&snap, &outcome.compile);
                 }
                 drop(snap);
-                log!(
-                    "PCH formal compile failed abnormally ({:?}); poisoned snapshot and retrying cold",
-                    outcome.compile.termination
-                );
                 if run.remaining() >= MIN_PID_RETRY_TIME {
                     fresh_dir(&prepared.workspace.scratch_dir()).map_err(|error| {
                         run.sandbox_fault(&SandboxError::io("reset scratch")(error))
@@ -320,11 +315,19 @@ impl LeanEngine {
                         extra_read_only: &[],
                         extra_env: &[],
                     };
+                    log!(
+                        "PCH formal compile failed abnormally ({:?}), retrying cold",
+                        outcome.compile.termination
+                    );
                     let retry = exporter
                         .export(&cold_request, &*self.sandbox, run.control)
                         .map_err(|error| run.sandbox_fault(&error))?;
                     return Ok((retry.compile, retry.certificate));
                 }
+                log!(
+                    "PCH formal compile failed abnormally ({:?}), too little time for cold retry",
+                    outcome.compile.termination
+                );
                 return Ok((outcome.compile, outcome.certificate));
             }
             drop(snap);
