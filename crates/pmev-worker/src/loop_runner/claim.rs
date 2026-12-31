@@ -1,7 +1,7 @@
 //! 领单准入、长轮询和停机时的退租。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, MutexGuard};
+use std::sync::{mpsc, Arc, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,39 @@ use crate::self_updater::{ActivityGate, TaskGuard};
 const SPLIT_CLAIM_WAIT_SECS: u8 = 2;
 /// 关停时只等一个短窗口，涵盖迟到响应和退租。更晚的租约由中心到期回收。
 const CLAIM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 快速退租只试一次。收不到确认时，不能推断中心是否已经收回租约。
+pub(super) fn warn_return(lease: &LeaseRef, error: &CallError) {
+    match error {
+        CallError::Edge(code) => log!("{}: assignment return refused: {code:?}", lease.lease_id),
+        _ => log!("{}: assignment return was not confirmed", lease.lease_id),
+    }
+}
+
+/// 只记录这一次领单线程观察到的结果。未收到响应时不能推断中心有无租约。
+#[derive(Default)]
+struct ClaimShutdown {
+    abort: AtomicBool,
+    late_assignment: AtomicBool,
+    return_confirmed: OnceLock<bool>,
+}
+
+impl ClaimShutdown {
+    fn warning(&self, timed_out: bool) -> Option<&'static str> {
+        if !self.late_assignment.load(Ordering::SeqCst) {
+            return timed_out.then_some(
+                "shutdown timed out waiting for the claim thread; no assignment observed yet for this request",
+            );
+        }
+        match self.return_confirmed.get() {
+            Some(true) => None,
+            None if timed_out => {
+                Some("shutdown timed out waiting for a late assignment to be returned")
+            }
+            _ => Some("shutdown: late assignment return was not confirmed"),
+        }
+    }
+}
 
 impl<E: JobEngine> Runner<'_, E> {
     /// 守卫只跨越本地决策，不跨越宿主机探测、网络请求或执行。
@@ -149,7 +182,9 @@ impl<E: JobEngine> Runner<'_, E> {
                     if let Err(reason) = self.may_claim() {
                         drop(permit);
                         let lease = assigned.assignment.lease.lease_ref();
-                        let _ = self.client.decline_promptly(&lease, reason);
+                        if let Err(error) = self.client.decline_promptly(&lease, reason) {
+                            warn_return(&lease, &error);
+                        }
                         drop(guard);
                         permit = lock(&self.claiming);
                         continue;
@@ -209,15 +244,17 @@ impl<E: JobEngine> Runner<'_, E> {
     ) -> Option<(Result<Option<Assigned>, CallError>, Option<TaskGuard>)> {
         let (sender, receiver) = mpsc::sync_channel(0);
         let client = Arc::clone(&self.client);
-        let abort = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&abort);
+        let shutdown = Arc::<ClaimShutdown>::default();
+        let progress = Arc::clone(&shutdown);
         let handle = thread::spawn(move || {
-            let claimed = client.claim(&request, memory_class, &cancel);
+            let claimed = client.claim(&request, memory_class, &progress.abort);
             if let Err(mpsc::SendError((Ok(Some(assigned)), _guard))) =
                 sender.send((claimed, guard))
             {
+                progress.late_assignment.store(true, Ordering::SeqCst);
                 let lease = assigned.assignment.lease.lease_ref();
-                let _ = client.decline_promptly(&lease, DeclineReason::ShuttingDown);
+                let returned = client.decline_promptly(&lease, DeclineReason::ShuttingDown);
+                let _ = progress.return_confirmed.set(returned.is_ok());
             }
         });
         loop {
@@ -225,26 +262,56 @@ impl<E: JobEngine> Runner<'_, E> {
                 Ok(answer) => return Some(answer),
                 Err(mpsc::RecvTimeoutError::Timeout) if !self.stopping() => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    abort.store(true, Ordering::SeqCst);
+                    shutdown.abort.store(true, Ordering::SeqCst);
                     drop(receiver);
                     let until = Instant::now() + CLAIM_SHUTDOWN_TIMEOUT;
-                    while !handle.is_finished() {
+                    let timed_out = loop {
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                            break false;
+                        }
                         let left = until.saturating_duration_since(Instant::now());
                         if left.is_zero() {
-                            log!(
-                                "claim cleanup timed out; leaving any outstanding lease to expire"
-                            );
-                            return None;
+                            break true;
                         }
                         thread::sleep(left.min(TICK));
+                    };
+                    if let Some(message) = shutdown.warning(timed_out) {
+                        log!("{message}");
                     }
-                    let _ = handle.join();
                     return None;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let error = CallError::Protocol("claim thread failed".into());
                     return Some((Err(error), None));
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn shutdown_warnings_distinguish_poll_and_late_assignment_return() {
+    for confirmed in [false, true] {
+        let state = ClaimShutdown::default();
+        assert!(state.warning(false).is_none());
+        assert!(state
+            .warning(true)
+            .unwrap()
+            .contains("no assignment observed yet"));
+        state.late_assignment.store(true, Ordering::SeqCst);
+        assert!(state.warning(true).unwrap().contains("to be returned"));
+        assert!(state
+            .warning(false)
+            .unwrap()
+            .contains("return was not confirmed"));
+        state.return_confirmed.set(confirmed).unwrap();
+        for timed_out in [false, true] {
+            let warning = state.warning(timed_out);
+            if confirmed {
+                assert!(warning.is_none());
+            } else {
+                assert!(warning.unwrap().contains("return was not confirmed"));
             }
         }
     }

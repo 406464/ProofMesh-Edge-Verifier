@@ -287,6 +287,10 @@ impl<E: JobEngine> Runner<'_, E> {
                     self.submit(lease, control, Instant::now(), fault, false);
                     return;
                 }
+                Err(error) if prompt => {
+                    super::claim::warn_return(lease, &error);
+                    return;
+                }
                 _ => return,
             }
         }
