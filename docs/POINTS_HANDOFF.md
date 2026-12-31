@@ -52,6 +52,26 @@ python3 deploy/scripts/points_handoff.py "$CASE/sealed.sqlite3" "$CASE/window.js
 
 待付设备同样需要通过余额核对。新成员可以同时没有流水和余额记录。已有流水却缺余额、余额与历史流水不符，或空流水项带有扣池标记时，整窗暂停。请使用与核账脚本同版的 SQL 重新导出，旧版导出的空值无法证明余额一致。
 
+## 只读定位未付缺口
+
+只看 `confirmed` 和 `remaining` 无法判断缺口后面是否还有已付设备。加 `--inspect` 可在整窗核账通过后查看 `inspection`。此选项与 `--stage` 互斥，不生成副本。遇到 `HOLD` 时不输出部分结果。
+
+```bash
+python3 deploy/scripts/points_handoff.py "$CASE/sealed.sqlite3" "$CASE/window.json" --inspect
+```
+
+行号从 **1** 开始，与本次导出 `rows` 和 `roster` 的数组顺序一致。请在受限目录按行号查原流水。摘要不含成员、设备、流水标识或金额，仍应随快照保管。
+
+| 字段 | 含义 |
+| --- | --- |
+| `cursor_row`、`resume_row` | 原游标位置，以及仅确认连续已付部分后预计续发的位置。后者为 `null` 表示本窗没有剩余项。 |
+| `credited_rows` | 已核对原付款的全部行。即使 PMEV 直发曾收到重复拒绝，也归入已付。 |
+| `rejected_rows` | 没有付款，且 PMEV 已取得健康门槛或零金额等终态拒绝。 |
+| `awaiting_decision_rows` | 没有付款，也没有 PMEV 直发裁决。包含可能被拒绝的设备，不能据此认定应发积分。 |
+| `credited_after_gap_rows` | 已付行中位于首个待裁决项之后的部分，不能随本次连续已付部分一起确认。 |
+
+例如 a1 与 b 已付，a2 与 c 尚待直发裁决，`confirmed=1`、`remaining=3`。此时 `credited_rows=[1,3]`、`awaiting_decision_rows=[2,4]`、`credited_after_gap_rows=[3]`。仍从第 2 行 a2 继续。若 b 再报重复，按下节重新取证。
+
 ## 演练与恢复
 
 复核无误后，用同一对快照生成新副本。目录必须不存在，程序不写原库、不向 Points 提交任何请求。命令未成功退出时禁止使用输出目录，即使留下了中间文件。

@@ -66,6 +66,8 @@
 
 [#108 交接核账](POINTS_HANDOFF.md)提供只读导出和离线副本演练。单元测试使用本仓建表 SQL 和合成积分证据，覆盖连续已付、未付缺口、二次恢复、跨窗、撤回和错额。没有改变直发服务的线上裁决、重试或告警逻辑。
 
+只读 `--inspect` 按导出行号区分已付、已拒绝和待直发裁决的设备，单列缺口后的已付项。本地 Windows 上 `python -B deploy/scripts/test_points_handoff.py -v` 15 项通过。使用临时 SQLite 和合成 Points 导出，未连接真实账本、执行 PostgreSQL 导出或重跑 Rust 工作区。
+
 ## PR #56 中心复核派单修正（2026-12-30）
 
 远端 Linux、Rust 1.100.1 上，`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers` 通过。按要求以 8 个测试线程、12 个构建任务运行 worker、scheduler、store、server 四个包，913 项通过，0 项失败，30 项默认忽略。本轮未在本地构建，未重跑全工作区。
