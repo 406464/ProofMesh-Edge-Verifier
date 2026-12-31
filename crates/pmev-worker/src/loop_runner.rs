@@ -94,6 +94,7 @@ pub struct JobControl {
     cancel: Arc<AtomicBool>,
     stop: Mutex<Option<Stop>>,
     phase: Mutex<ExecutionPhase>,
+    pub(crate) compile: OnceLock<pmev_contract::metrics::CompileSample>,
     deadline: Mutex<Instant>,
     started: AtomicBool,
     done: AtomicBool,

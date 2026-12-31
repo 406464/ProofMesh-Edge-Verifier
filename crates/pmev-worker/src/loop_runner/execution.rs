@@ -19,6 +19,7 @@ impl JobControl {
             cancel: Arc::new(AtomicBool::new(false)),
             stop: Mutex::new(None),
             phase: Mutex::new(ExecutionPhase::FetchingDeps),
+            compile: Default::default(),
             deadline: Mutex::new(deadline),
             started: AtomicBool::new(false),
             done: AtomicBool::new(false),
