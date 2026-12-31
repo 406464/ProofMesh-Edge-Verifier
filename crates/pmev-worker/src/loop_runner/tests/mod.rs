@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 mod capacity_refresh;
 mod http;
+#[cfg(windows)]
+pub(crate) mod order_math;
+#[cfg(windows)]
+mod orders;
 mod r2;
 
 use http::{header, read_request, serve};

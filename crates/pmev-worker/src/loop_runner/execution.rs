@@ -137,6 +137,10 @@ impl<E: JobEngine> Runner<'_, E> {
         let prepared = self.prepare(job, control)?;
         self.start(lease, control)?;
         let submission = catch_unwind(AssertUnwindSafe(|| {
+            // 开工请求在途时条件也可能改变。已计次的租约只能报故障。
+            if self.recheck_sandbox().is_err() {
+                return infra_fault(FailureClass::Environment, "sandbox recheck failed");
+            }
             self.engine.execute(prepared, job, control)
         }))
         .unwrap_or_else(|_| infra_fault(FailureClass::Environment, "internal worker error"));
@@ -216,6 +220,7 @@ impl<E: JobEngine> Runner<'_, E> {
             if self.host_hold_before_start() {
                 return Err(DeclineReason::HostBusy);
             }
+            self.recheck_sandbox()?;
             {
                 let _admission = self.admission_guard()?;
                 if !control.begin_start() {
