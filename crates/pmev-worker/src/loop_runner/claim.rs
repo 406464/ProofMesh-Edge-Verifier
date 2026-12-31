@@ -58,6 +58,9 @@ impl<E: JobEngine> Runner<'_, E> {
         if self.stopping() || state.updater_paused || state.draining || state.quarantined {
             return Err(DeclineReason::ShuttingDown);
         }
+        if state.sandbox_unavailable {
+            return Err(DeclineReason::UnsupportedEnvironment);
+        }
         if state.heartbeat_failed || state.trust_root_outdated {
             return Err(DeclineReason::DependencyUnavailable);
         }
@@ -66,6 +69,22 @@ impl<E: JobEngine> Runner<'_, E> {
 
     pub(super) fn check_admission(&self) -> Result<(), DeclineReason> {
         self.admission_guard().map(drop)
+    }
+
+    /// 探测可能调用系统接口，不能放进准入锁、槽位锁或高频轮询。
+    pub(super) fn recheck_sandbox(&self) -> Result<(), DeclineReason> {
+        let ready = self.engine.ready_for_claim();
+        let mut state = lock(&self.admission);
+        if state.sandbox_unavailable {
+            return Err(DeclineReason::UnsupportedEnvironment);
+        }
+        if ready {
+            return Ok(());
+        }
+        state.sandbox_unavailable = true;
+        drop(state);
+        log!("沙箱保护复查失败，已停止接新单。请查明原因后手动重新启动矿机。");
+        Err(DeclineReason::UnsupportedEnvironment)
     }
 
     fn may_claim(&self) -> Result<(), DeclineReason> {
@@ -131,6 +150,10 @@ impl<E: JobEngine> Runner<'_, E> {
                 self.pause(self.settings.hold_poll.min(Duration::from_millis(200)));
                 continue;
             }
+            if self.recheck_sandbox().is_err() {
+                self.pause(self.settings.hold_poll);
+                continue;
+            }
             // 换版与任务互斥：先占住守卫再领单。
             let guard = match self.gate.as_ref().map(ActivityGate::begin_task) {
                 None => None,
@@ -179,7 +202,7 @@ impl<E: JobEngine> Runner<'_, E> {
             match claimed {
                 Ok(Some(assigned)) => {
                     // 响应可能跨过暂停或排空。拒单在领单锁外进行，且不占用槽位。
-                    if let Err(reason) = self.may_claim() {
+                    if let Err(reason) = self.may_claim().and_then(|()| self.recheck_sandbox()) {
                         drop(permit);
                         let lease = assigned.assignment.lease.lease_ref();
                         if let Err(error) = self.client.decline_promptly(&lease, reason) {

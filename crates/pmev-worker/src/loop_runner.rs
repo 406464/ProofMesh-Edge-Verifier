@@ -166,6 +166,11 @@ pub trait JobEngine: Sync {
     /// 已就绪的工作区。丢弃它就会清理磁盘。
     type Prepared;
 
+    /// 复查本次启动的沙箱条件。返回 false 后本进程不再接单。
+    fn ready_for_claim(&self) -> bool {
+        true
+    }
+
     /// 本机现在确实能执行的能力。为空时不领单。
     fn capabilities(&self) -> BTreeSet<String>;
     /// 已装好并在沙箱里跑通过的工具链，中心只派用得上它们的任务。
@@ -259,6 +264,8 @@ struct Admission {
     quarantined: bool,
     heartbeat_failed: bool,
     trust_root_outdated: bool,
+    /// 进程内单向关闭，心跳成功或解除暂停都不能恢复。
+    sandbox_unavailable: bool,
 }
 
 pub struct Runner<'a, E> {
