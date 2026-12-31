@@ -377,7 +377,19 @@ async fn a_chunk_finishing_after_expiry_cannot_revive_the_lease() {
             Err(pmev_store::StoreError::StaleLease(_))
         ));
     }
-    tokio::time::sleep(Duration::from_millis((end + 20).saturating_sub(now_ms()))).await;
+    // A backward wall-clock step can leave the lease valid after a monotonic sleep.
+    let after_expiry = end + 20;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let remaining = after_expiry.saturating_sub(now_ms());
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(remaining)).await;
+        }
+    })
+    .await
+    .expect("wall clock did not reach the lease expiry");
     assert!(now_ms() >= end);
     stream.write_all(&body[65536..]).await.unwrap();
     let mut response = String::new();
