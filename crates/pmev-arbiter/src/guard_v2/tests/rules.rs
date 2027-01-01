@@ -97,6 +97,7 @@ fn comments_are_not_code_and_remain_in_the_compiler_input() {
 fn import_hints_and_guard_agree_with_inline_comments() {
     let source = format!("import Mathlib -- native import 100%\n{GOAL} := trivial -- import Lean\n");
     let input = GuardInput {
+        capability: "lean4:l1",
         source: &source,
         signatures: &[GOAL.into()],
         allowed_imports: &BTreeSet::new(),
@@ -283,9 +284,10 @@ fn source_and_signature_limits_are_exact() {
     );
 
     let source = format!("{GOAL} := trivial\n");
-    let huge = format!("theorem goal : {}", "x".repeat(MAX_SIGNATURE_BYTES));
+    let huge = "x".repeat(64 * 1024 + 1);
+    let wide = "x".repeat(16 * 1024 + 1);
     let many = vec![GOAL; MAX_SIGNATURES + 1];
-    for signatures in [&[][..], &[huge.as_str()], &many] {
+    for signatures in [&[][..], &[huge.as_str()], &[GOAL, wide.as_str()], &many] {
         refused(
             check(&source, signatures, &[], None),
             Environment,
