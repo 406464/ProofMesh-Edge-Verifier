@@ -671,6 +671,40 @@ function ConvertTo-OrderedMap {
     return $map
 }
 
+function Read-ExistingWorkerConfig {
+    param([string]$Path)
+    if (Test-IsReparsePoint -LiteralPath $Path) {
+        Fail '原配置文件是链接。请核对实际文件位置。'
+    }
+    $parsed = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($null -eq $parsed -or $parsed -isnot [System.Management.Automation.PSCustomObject]) {
+        Fail '无法读取原配置内容。请检查 JSON 格式。'
+    }
+    return ConvertTo-OrderedMap -InputObject $parsed
+}
+
+function Assert-LeanSelection {
+    param([string]$Name, [System.Collections.IDictionary]$Config)
+    # Match is_valid_lean_toolchain and MAX_CLAIM_TOOLCHAINS in pmev-contract.
+    $format = '\Aleanprover/lean4:v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-rc[0-9]{1,6})?\z'
+    if ($Name -cnotmatch $format) {
+        Fail 'Lean 工具链名称格式不符。请按 leanprover/lean4:vX.Y.Z 或带 -rcN 后缀的格式填写，注意大小写。'
+    }
+    if ($null -eq $Config -or $null -eq $Config['toolchains']) { return }
+    $entries = $Config['toolchains']
+    if ($entries -isnot [System.Collections.IDictionary]) {
+        Fail '原配置的 toolchains 需要是工具链名称到目录的映射。'
+    }
+    foreach ($key in $entries.psbase.Keys) {
+        if ($key -cnotmatch $format) {
+            Fail '原配置含格式错误的 Lean 工具链名称。请核对大小写和版本号。'
+        }
+    }
+    if ($entries.psbase.Count -gt 8 -or ($entries.psbase.Count -eq 8 -and -not $entries.Contains($Name))) {
+        Fail '最多可配置 8 套 Lean 工具链。请先核对原配置，或使用相同版本名更新目录。'
+    }
+}
+
 function Write-WorkerReport {
     param([switch]$Failed)
     if ($report['ModeConflict']) {
@@ -719,16 +753,34 @@ function Write-WorkerReport {
 
     Write-Host '后台是否运行、中心授权和接单能力均待确认。'
     Write-Host '新配置默认关闭 P2P，旧配置请自行核对。开启共享会向其他节点公开本机的公网 IP。'
-    if ($report.Startup -in @('task', 'logon')) {
+    $startup = $report['Startup']
+    if ($startup -in @('task', 'logon')) {
         Write-Host '若曾设置自启动，请核对计划任务和登录启动项，避免重复启动。'
     }
     Write-Host '先查看本次安装的程序支持哪些命令。'
     Write-Host '  & "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" help'
-    Write-Host '仅在 help 列出 diagnose 时才使用它做离线体检。benchmark 会实际运行数学工具。'
+    Write-Host '仅在 help 列出 diagnose 时才使用它做离线体检。'
     # Only an explicit check and a known isolation state permit the next steps.
     if (-not [object]::Equals($true, $report['JobChecked']) -or
         $report['IsolationPending'] -isnot [bool]) { return }
-    if ($report['OrderCheck'] -and $report.Startup -ne 'manual') { return }
+    if ($report['OrderCheck'] -and $startup -ne 'manual') { return }
+    if ($report['LeanMissing'] -isnot [bool]) { return }
+
+    # An empty OrderCheck records the default nine-item check. A consented
+    # install can also pass all nine, but is only valid for manual startup.
+    if ([object]::Equals($true, $report['ProgramWritten']) -and
+        [object]::Equals($true, $report['LeanConfigured']) -and
+        -not $report.LeanMissing -and -not $report.IsolationPending -and
+        $startup -is [string] -and $startup -cin @('manual', 'task', 'logon') -and
+        ([object]::Equals('', $report['OrderCheck']) -or
+            ($startup -ceq 'manual' -and [object]::Equals('full', $report['OrderCheck'])))) {
+        Write-Host '登记和启动前可先离线试算（可选）。仅在 help 列出 benchmark 时手动执行。安装程序不会自动试算。'
+        Write-Host '请用运行矿机的同一普通账号，在同一桌面打开 PowerShell。核对计划任务和登录启动项，确认没有实例在运行。'
+        Write-Host '试算会运行 Lean、写入缓存，并授予沙箱对 Lean 目录的读取和执行权限。权限会保留，请确认配置中的每个 Lean 目录都是可信的专用副本。'
+        Write-Host '  & "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" benchmark'
+        Write-Host '试算不接单。请核对目标版本的耗时和峰值内存。若试算失败或缺少该版本的结果，不要继续登记或启动。'
+        Write-Host '试算失败不会撤销自启动。若已设置，请在下次登录前核对并暂停矿机的自动启动。'
+    }
     if ($report.LeanMissing -or $report.IsolationPending) { return }
     Write-Host '仅在尚未提供令牌且需要本地登记时，用同一程序的 enroll 交互输入。不要把令牌写进命令行。'
     Write-Host '请用私密终端，输入时可能显示令牌。常规 Windows 控制台中，粘贴后回车，再按 Ctrl+Z 和回车结束输入。'
@@ -736,10 +788,10 @@ function Write-WorkerReport {
         Write-Host '默认启动仍需九项保护。请先确认配置、隔离条件和中心授权已就绪，且没有实例在运行。'
         Write-Host '如自愿接受缺少输入法保护的风险，请另行手动启动。每次都须重新同意，选择只对本次进程有效。'
         Write-Host '  & "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" start --accept-ime-risk'
-    } elseif ($report.Startup -eq 'task') {
+    } elseif ($startup -eq 'task') {
         Write-Host '确认配置、隔离条件和授权已就绪，且没有实例在运行后，如需立即启动，可执行'
         Write-Host '  Start-ScheduledTask -TaskName "pmev-worker"'
-    } elseif ($report.Startup -eq 'manual') {
+    } elseif ($startup -eq 'manual') {
         Write-Host '确认配置、隔离条件和授权已就绪，且没有实例在运行后，如需手动启动，可执行'
         Write-Host '  & "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" start'
     }
@@ -874,8 +926,13 @@ if (-not [string]::IsNullOrWhiteSpace($TrustRootBaseUrl)) {
 $resolvedLeanDir = ''
 if (-not [string]::IsNullOrWhiteSpace($LeanDir)) {
     $report.Failure = '无法检查 Lean 目录。请核对目录和访问权限。'
-    if ($Toolchain -notmatch '^leanprover/lean4:v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-rc[0-9]{1,6})?$') {
-        Fail 'Lean 工具链名称格式不符。请按 leanprover/lean4:vX.Y.Z 或带 -rcN 后缀的格式填写。'
+    # Check before replacing the program. Recheck the current map at the write.
+    if ($existingConfig) {
+        $report.Failure = '无法核对原有 Lean 配置。请检查配置文件的 JSON 格式和权限。'
+        Assert-LeanSelection -Name $Toolchain -Config (Read-ExistingWorkerConfig -Path $configPath)
+        $report.Failure = '无法检查 Lean 目录。请核对目录和访问权限。'
+    } else {
+        Assert-LeanSelection -Name $Toolchain
     }
     if (-not (Test-Path -LiteralPath $LeanDir -PathType Container)) {
         Fail '找不到指定的 Lean 目录。请核对 -LeanDir。'
@@ -966,19 +1023,12 @@ if ($report.CleanupFailed) {
 if ($updateConfig) {
     $report.Failure = '处理配置时中断。请检查原配置的 JSON 格式及配置目录权限。'
     if ($existingConfig) {
-        if (Test-IsReparsePoint -LiteralPath $configPath) {
-            Fail '原配置文件是链接。请核对实际文件位置。'
-        }
-        $existingRaw = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
-        $existingParsed = $existingRaw | ConvertFrom-Json
-        if ($null -eq $existingParsed) {
-            Fail '无法读取原配置内容。请检查 JSON 格式。'
-        }
-        $configObj = ConvertTo-OrderedMap -InputObject $existingParsed
+        $configObj = Read-ExistingWorkerConfig -Path $configPath
         if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
             $configObj['server_url'] = $ServerUrl
         }
         if (-not [string]::IsNullOrWhiteSpace($resolvedLeanDir)) {
+            Assert-LeanSelection -Name $Toolchain -Config $configObj
             if (-not $configObj.Contains('toolchains') -or $null -eq $configObj['toolchains']) {
                 $configObj['toolchains'] = [ordered]@{}
             }
@@ -1017,6 +1067,7 @@ if ($updateConfig) {
     $json = $configObj | ConvertTo-Json -Depth 10
     Write-Utf8NoBomAtomic -Path $configPath -Content ($json + "`n") -UserSid $userSid
     if (-not [string]::IsNullOrWhiteSpace($resolvedLeanDir)) {
+        $report['LeanConfigured'] = $true
         $report.Done += '已指定 Lean 目录，尚未核对实际版本或试运行。'
     } elseif (-not $existingConfig) {
         $report.LeanMissing = $true
