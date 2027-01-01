@@ -7,6 +7,8 @@
 
 mod judge;
 mod lane_store;
+#[cfg(test)]
+mod shutdown;
 mod stock;
 
 pub(crate) use judge::{trust_record, write_back};
@@ -259,29 +261,52 @@ impl CanaryDesk {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Round {
+    Stock,
+    Judge,
+}
+
 async fn repeat(
     desk: Arc<CanaryDesk>,
-    round: fn(&CanaryDesk),
+    round: Round,
     interval: Duration,
     poke: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let gate = BlockingGate::new(1, Duration::from_secs(5));
     loop {
-        let worker = desk.clone();
-        let work = gate.run(move || {
-            round(&worker);
-            Ok(())
-        });
-        // A kernel run may be long. What it was for is not worth waiting at shutdown.
-        let done: Result<(), ApiError> = tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            done = work => done,
-        };
-        if done.is_err() {
-            tracing::error!("a canary task failed");
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return;
+        }
+        // With no checker, wait for attach to wake stock without queuing a
+        // blocking task that would hold the Store. Judging still withdraws damaged records.
+        let ready = matches!(round, Round::Judge) || !lock(&desk.entries).is_empty();
+        if ready {
+            let worker = desk.clone();
+            let work = gate.run(move || {
+                match round {
+                    Round::Stock => worker.restock_all(),
+                    Round::Judge => worker.judge_all(),
+                }
+                Ok(())
+            });
+            let done: Result<(), ApiError> = match round {
+                // Finish local settlement and release the Store before returning.
+                Round::Judge => work.await,
+                // Stock may be running a long kernel check.
+                Round::Stock => tokio::select! {
+                    biased;
+                    () = stopped(&mut shutdown) => return,
+                    done = work => done,
+                },
+            };
+            if done.is_err() {
+                tracing::error!("a canary task failed");
+            }
         }
         tokio::select! {
+            biased;
             () = stopped(&mut shutdown) => return,
             () = poke.notified() => {}
             () = tokio::time::sleep(interval) => {}
@@ -291,17 +316,10 @@ async fn repeat(
 
 pub async fn run_stock(desk: Arc<CanaryDesk>, shutdown: watch::Receiver<bool>) {
     let poke = desk.stock_poke.clone();
-    repeat(
-        desk,
-        CanaryDesk::restock_all,
-        STOCK_INTERVAL,
-        poke,
-        shutdown,
-    )
-    .await;
+    repeat(desk, Round::Stock, STOCK_INTERVAL, poke, shutdown).await;
 }
 
 /// Judges now and again whenever `poke` fires.
 pub async fn run_judge(desk: Arc<CanaryDesk>, poke: Arc<Notify>, shutdown: watch::Receiver<bool>) {
-    repeat(desk, CanaryDesk::judge_all, JUDGE_INTERVAL, poke, shutdown).await;
+    repeat(desk, Round::Judge, JUDGE_INTERVAL, poke, shutdown).await;
 }
