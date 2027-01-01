@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use pmev_sandbox::limits::{ExecSpec, MIB};
-use pmev_sandbox::outcome::{ExecReport, SandboxError};
+use pmev_sandbox::outcome::{ExecReport, SandboxError, Termination};
 
 use super::{fresh_dir, sandbox_limits, simplified, Toolchain, PROBE_TIMEOUT};
 use crate::host::{base_environment, SandboxRunner};
@@ -25,6 +25,18 @@ fn scratch_error(error: std::io::Error) -> String {
         "未能准备 Lean 检查目录。".into()
     } else {
         format!("probe directory: {error}")
+    }
+}
+
+fn windows_execution_error(stage: &'static str, termination: Termination) -> String {
+    // Windows 退出码以 i32 保存。按原始位型识别 STATUS_DLL_INIT_FAILED，无法据此确定原因。
+    match termination {
+        Termination::Exited(code) if code as u32 == 0xC000_0142 => concat!(
+            "沙箱中的 Lean 初始化失败（0xC0000142）。",
+            "请在同一账号已登录的 Windows 桌面会话中复核。"
+        )
+        .into(),
+        _ => format!("Lean {stage}未通过（{termination:?}）。"),
     }
 }
 
@@ -69,8 +81,10 @@ impl Toolchain {
         let stdout = String::from_utf8_lossy(&report.stdout.bytes);
         if report.success() && stdout.starts_with(&format!("Lean (version {},", self.version)) {
             Ok(())
+        } else if cfg!(windows) && report.success() {
+            Err("Lean 版本不符，请核对工具链版本。".into())
         } else if cfg!(windows) {
-            Err(format!("Lean 版本检查未通过（{:?}）。", report.termination))
+            Err(windows_execution_error("版本检查", report.termination))
         } else {
             Err(format!(
                 "unexpected answer to --version ({:?}): {}",
@@ -106,6 +120,8 @@ impl Toolchain {
             .map_err(check_error)?;
         if report.success() {
             Ok(report)
+        } else if cfg!(windows) {
+            Err(windows_execution_error("内置试算", report.termination))
         } else {
             Err(format!("the test program failed: {:?}", report.termination))
         }

@@ -12,7 +12,7 @@ $tokens = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw '无法解析 Windows 安装脚本' }
 foreach ($name in 'Write-WorkerReport', 'Fail', 'Assert-WorkerFileTarget', 'Set-WorkerStartup',
-        'Assert-StagedWorker', 'Read-StagedCheckResult') {
+        'Assert-StagedWorker', 'Read-StagedCheckResult', 'Assert-LeanSelection', 'ConvertTo-OrderedMap') {
     $definitions = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name
     })
@@ -20,8 +20,36 @@ foreach ($name in 'Write-WorkerReport', 'Fail', 'Assert-WorkerFileTarget', 'Set-
     . ([scriptblock]::Create($definitions[0].Extent.Text))
 }
 
+function Test-LeanSelection {
+    $report = @{ Failure = '' }
+    $name = 'leanprover/lean4:v4.36.0'
+    Assert-LeanSelection -Name $name
+    Assert-LeanSelection -Name ($name + '-rc2') -Config @{}
+    $config = ConvertTo-OrderedMap -InputObject ('{"toolchains":{}}' | ConvertFrom-Json)
+    foreach ($n in 0..7) { $config.toolchains["leanprover/lean4:v4.36.$n"] = 'D:\example' }
+    $prior = $config | ConvertTo-Json -Compress
+    Assert-LeanSelection -Name $name -Config $config
+    foreach ($bad in @('leanprover/lean4:V4.36.0', 'Leanprover/lean4:v4.36.0', ($name + "-RC1"),
+                        ($name + [char]10), 'leanprover/lean4:v4.36.1234567', 'leanprover/lean4:v4.36.8')) {
+        $report.Failure = ''
+        $expected = if ($bad -ceq 'leanprover/lean4:v4.36.8') { '最多可配置 8 套' } else { '名称格式不符' }
+        try {
+            Assert-LeanSelection -Name $bad -Config $config
+            throw '误接受无效的工具链输入'
+        } catch {
+            if (-not $report.Failure.Contains($expected)) { throw }
+        }
+        if (($config | ConvertTo-Json -Compress) -cne $prior) { throw '预检更改了原有配置' }
+    }
+    $config.toolchains.Remove($name)
+    Assert-LeanSelection -Name 'leanprover/lean4:v4.36.8' -Config $config
+}
+Test-LeanSelection
+Write-Output 'PASS Windows toolchain names and update limit'
+
 function Test-Report {
-    param([string]$Case, [string[]]$Required, [string[]]$Excluded)
+    param([string]$Case, [string[]]$Required, [string[]]$Excluded,
+          [hashtable]$Fields = @{}, [switch]$ExpectBenchmark)
     $Purge = $Case -eq 'purge'
     $Uninstall = $Case -eq 'uninstall'
     $beforeMove = $Case -in @('location', 'preflight', 'cleanup')
@@ -48,18 +76,40 @@ function Test-Report {
     } elseif ($Case -eq 'move') {
         $report.Failure = '替换程序中断。'
     } elseif ($report.ProgramWritten) { $report.Done = @('程序已写入。') }
+    foreach ($key in $Fields.Keys) { $report[$key] = $Fields[$key] }
     $text = (Write-WorkerReport -Failed:$failed 6>&1) -join [Environment]::NewLine
+    if ($ExpectBenchmark) {
+        $Required += @('可选', '离线试算', '不会自动试算', '同一普通账号', '同一桌面', '没有实例在运行',
+            '缓存', '读取和执行权限', '权限会保留', '不接单', '目标版本', '耗时', '峰值内存', '不会撤销自启动')
+        $commands = @($text -split '\r?\n' | Where-Object { $_ -match '\.exe"\s+benchmark\b' })
+        if ($commands.Count -ne 1 -or $commands[0].Trim() -cne $benchmark) {
+            throw "$Case 应只给出一次完整的普通 benchmark 命令"
+        }
+        $steps = @($help, 'help 列出 benchmark', $benchmark, '不要继续登记或启动', 'enroll')
+        if ($report.Startup -eq 'manual') { $steps += '.exe" start' }
+        if ($report.Startup -eq 'task') { $steps += 'Start-ScheduledTask' }
+        $previous = -1
+        foreach ($step in $steps) {
+            $index = $text.IndexOf($step, [StringComparison]::Ordinal)
+            if ($index -le $previous) { throw "$Case 提示缺失或顺序错误 $step" }
+            $previous = $index
+        }
+    } else {
+        $Excluded += 'benchmark'
+    }
+    if ($Case -ne 'legacy') { $Excluded += '--accept-ime-risk' }
     foreach ($word in $Required) {
         if (-not $text.Contains($word)) { throw "$Case 缺少提示 $word" }
     }
-    foreach ($word in $Excluded + '--accept-ime-risk') {
+    foreach ($word in $Excluded) {
         if ($text.Contains($word)) { throw "$Case 不应提示 $word" }
     }
 }
 
 $help = '& "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" help'
+$benchmark = '& "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" benchmark'
 $noStart = @('Start-ScheduledTask', '.exe" start')
-$noRun = $noStart + @('diagnose', 'enroll', 'login', 'progress')
+$noRun = $noStart + @('diagnose', 'enroll', 'login', 'progress', 'benchmark')
 Test-Report 'task' @($help, '列出 diagnose', 'Start-ScheduledTask', '中心授权', '待确认', '私密终端', 'Ctrl+Z') @('.exe" start')
 Test-Report 'logon' @($help, '避免重复启动') $noStart
 Test-Report 'manual' @($help, '.exe" start') @('Start-ScheduledTask')
@@ -76,6 +126,40 @@ Test-Report 'partial' @('安装未完成', '程序已写入', '配置步骤中�
 Test-Report 'uninstall' @('普通卸载', '保留', '中心授权', '待确认') ($noRun + '彻底清理')
 Test-Report 'purge' @('彻底清理', '整个安装目录', '中心授权', '待确认') ($noRun + '普通卸载')
 Write-Output 'PASS 13 Windows report cases'
+
+# 只模拟本次已写入 Lean 的报告。九项预检有默认和显式手动两条路径。
+$strict = @{ LeanConfigured = $true; OrderCheck = '' }
+Test-Report 'manual' @() @('Start-ScheduledTask') -Fields $strict -ExpectBenchmark
+Test-Report 'task' @() @('.exe" start') -Fields $strict -ExpectBenchmark
+Test-Report 'logon' @('避免重复启动') $noStart -Fields $strict -ExpectBenchmark
+Test-Report 'manual' @() @('Start-ScheduledTask') -Fields @{ LeanConfigured = $true; OrderCheck = 'full' } -ExpectBenchmark
+
+# 每次只改变一个前提，防止其他未满足的条件掩盖错误提示。
+Test-Report 'partial' @('安装未完成') $noRun -Fields $strict
+Test-Report 'retained' @($help, '已保留原配置') @() -Fields @{ OrderCheck = ''; Done = @('已保留原配置，内容未核查。') }
+Test-Report 'missing order' @($help) @() -Fields @{ LeanConfigured = $true }
+Test-Report 'unknown manual order' @($help) @() -Fields @{ LeanConfigured = $true; OrderCheck = 'unknown'; Startup = 'manual' }
+Test-Report 'startup list' @($help) @() -Fields @{ LeanConfigured = $true; OrderCheck = ''; Startup = @('task') }
+Test-Report 'legacy' @('.exe" start --accept-ime-risk') @('Start-ScheduledTask') -Fields @{
+    LeanConfigured = $true; OrderCheck = 'legacy'; Startup = 'manual'
+}
+$invalidFields = [ordered]@{
+    LeanConfigured = @($false, $null, 1, 'true')
+    LeanMissing = @($true, $null, 0, 'false')
+    ProgramWritten = @($false, $null, 1, 'true')
+    JobChecked = @($false, $null, 1, 'true')
+    IsolationPending = @($true, $null, 0, 'false')
+    Startup = @('', $null, 'skipped', 'unknown', 'TASK')
+    OrderCheck = @($null, $false, 'unknown', 'full', 'legacy')
+}
+foreach ($key in $invalidFields.Keys) {
+    foreach ($value in $invalidFields[$key]) {
+        $fields = $strict.Clone()
+        $fields[$key] = $value
+        Test-Report "invalid $key ($value)" @($help) @() -Fields $fields
+    }
+}
+Write-Output 'PASS Windows optional benchmark guidance'
 
 function Test-Startup {
     param([string]$Program, [string]$Config, [bool]$Requested, [string]$ExpectedFailure = '',
