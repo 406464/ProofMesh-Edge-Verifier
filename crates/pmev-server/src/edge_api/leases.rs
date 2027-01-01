@@ -28,6 +28,7 @@ pub(super) async fn start(
     let request: StartRequest = edge
         .receive(&caller, body, |m: &StartRequest| &m.worker_id)
         .await?;
+    edge.authorize_lease(&caller, &request.lease).await?;
     let shared = edge.clone();
     let expires_at_ms = blocking(&edge.writes, move || {
         let lease = shared.resolve(&request.lease)?;
@@ -84,10 +85,11 @@ pub(super) async fn renew(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, EdgeError> {
-    let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    let caller = edge.admit(peer, &headers, Duration::ZERO).await?;
     let request: RenewRequest = edge
         .receive(&caller, body, |m: &RenewRequest| &m.worker_id)
         .await?;
+    edge.authorize_lease(&caller, &request.lease).await?;
     let shared = edge.clone();
     let queued = queued_report(&headers, &request, caller.identity.trusted)?
         .map(|report| (report, caller.identity.member_id.to_ascii_lowercase()));

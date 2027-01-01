@@ -273,6 +273,7 @@ async fn a_slow_upload_lives_as_long_as_new_chunks_arrive() {
     let report = report_of(&plain);
     let began = Instant::now();
     let indices = [0, 1, 2, 3, 4, 5];
+    assert_eq!(report.chunk_count(), indices.len() as u32);
     let mut progress = checked_chunk(&node, &lease, &report, None, &indices, None).await;
     let started = latest_end(&rig, &node, &lease) - longest_run(plain.len());
     assert!((before..=after).contains(&started), "{started}");

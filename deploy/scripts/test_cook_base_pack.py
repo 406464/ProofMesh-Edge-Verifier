@@ -121,6 +121,58 @@ class ReserveLibCliTest(unittest.TestCase):
         self.assertEqual(cook_mock.call_args.kwargs["reserve_libs"], [Path("."), self.dir])
 
 
+class CodecCliTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        self.argv = ["cook_base_pack.py", "--lib", folder.name, "--out", folder.name,
+                     "--relocator", "pmev-relocate"]
+
+    def test_invalid_codec_options_fail_before_relocation(self):
+        for options in (["--codec", "s4"], ["--codec", "unknown"],
+                        ["--packer", "pack", "--epoch", "0", "--codec", "s11"],
+                        ["--packer", "pack", "--epoch", "1", "--codec", "s4", "--codec", "off"]):
+            with (self.subTest(options=options), patch.object(sys, "argv", self.argv + options),
+                  patch.object(sys, "stderr", io.StringIO()), patch("cook_base_pack.cook") as cook_mock):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                cook_mock.assert_not_called()
+
+    def test_default_v1_and_explicit_grouped_packer_arguments(self):
+        cases = [
+            ([], 0, [], 19),
+            (["--codec", "off", "--level", "3"], 0, [], 3),
+            (["--codec", "s4"], 7, ["--codec", "s4"], 4),
+            (["--codec", "s11"], 8, ["--codec", "s11"], 4),
+            (["--codec", "s11", "--level", "9"], 9, ["--codec", "s11"], 9),
+        ]
+        for options, epoch, flags, level in cases:
+            argv = [*self.argv, "--packer", "pack", "--epoch", str(epoch), *options]
+            with (self.subTest(options=options), patch.object(sys, "argv", argv),
+                  patch.object(sys, "stdout", io.StringIO()),
+                  patch("cook_base_pack.cook", return_value={"files": [], "lean_version": "4.36.0"}),
+                  patch("cook_base_pack.discover", return_value=([], ("4.36.0", "test"))),
+                  patch("cook_base_pack.subprocess.run") as run):
+                run.return_value.returncode = 0
+                self.assertEqual(main(), 0)
+                self.assertEqual(run.call_args.args[0], [
+                    "pack", "build", *flags, str(self.dir / "packs.partial"),
+                    f"base-e{epoch}", "leanprover/lean4:v4.36.0", str(epoch), str(level),
+                    str(176 << 20), "4",
+                ])
+                (self.dir / "packs.draft").rmdir()
+
+    def test_rejected_grouped_build_does_not_leave_a_release(self):
+        with (patch("cook_base_pack.discover", return_value=([], ("4.36.0", "test"))),
+              patch("cook_base_pack.subprocess.run") as run):
+            run.return_value = subprocess.CompletedProcess([], 1, stderr=b"unsupported codec")
+            with self.assertRaisesRegex(CookError, "unsupported codec"):
+                pack(self.dir, Path("pack"), [], epoch=1, codec="s11")
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+
 @unittest.skipUnless(LEAN_HOME and RELOCATE, "set PMEV_LEAN_HOME and PMEV_RELOCATE")
 class CookTest(unittest.TestCase):
     def setUp(self):
@@ -273,6 +325,7 @@ class CookTest(unittest.TestCase):
         rows = [line.split("\t") for line in (packs / "packs.tsv").read_text().splitlines()]
         self.assertEqual([row[0] for row in rows], ["base-e7-0000", "base-e7-0001", "base-e7-0002"])
         tables = [(packs / f"{row[0]}.ltoc").read_bytes() for row in rows]
+        self.assertTrue(all(toc.startswith(b"PMLTOC\x00\x01") for toc in tables))
         order = [next(m for m in b"ALZ" if bytes((1, 0, m)) in table) for table in tables]
         self.assertEqual(bytes(order), b"ZAL")
 
@@ -300,6 +353,33 @@ class CookTest(unittest.TestCase):
             self.assertNotEqual(unpack(f"bad{suffix}", 2, public).returncode, 0, suffix)
             self.assertFalse((self.dir / f"bad{suffix}" / "A.olean").exists(), suffix)
             target.write_bytes(good)
+
+    @unittest.skipUnless(PACK, "set PMEV_PACK")
+    def test_explicit_grouped_packs_preserve_official_lean_artifacts(self):
+        self.compile("A", MODULE + "".join(f"public def A.n{i} := {i}\n" for i in range(80)))
+        self.compile("L", LEGACY)
+        seeds, public = [], []
+        for i in range(2):
+            seed = self.dir / f"test-seed{i}"
+            seed.write_bytes(os.urandom(32).hex().encode())
+            seeds.append(seed)
+            public.append(subprocess.check_output([PACK, "public", seed], text=True).strip())
+        for codec in ("s4", "s11"):
+            with self.subTest(codec=codec):
+                cooked = self.cook(codec)
+                packs = pack(cooked, Path(PACK), seeds, epoch=1, codec=codec)
+                toc = (packs / "base-e1-0000.ltoc").read_bytes()
+                self.assertTrue(toc.startswith(b"PMLTOC\x00\x02"))
+                restored = self.dir / f"unpacked-{codec}"
+                subprocess.run([PACK, "unpack", packs, restored, "2", *public],
+                               capture_output=True, check=True)
+                lib = cooked / "lib/lean"
+                self.assertTrue((restored / "A.olean.private").is_file())
+                self.assertEqual(sorted(p.name for p in restored.iterdir()), sorted(p.name for p in lib.iterdir()))
+                for src in lib.iterdir():
+                    self.assertEqual((restored / src.name).read_bytes(), src.read_bytes(), src.name)
+                self.assertEqual(self.use(restored), self.use(self.lib))
+                self.check_modules(restored, "A", "L")
 
     @unittest.skipUnless(PACK, "set PMEV_PACK")
     def test_drafts_become_usable_only_after_enough_separate_signatures(self):

@@ -102,6 +102,11 @@ async fn rig_with_store(
         extension_packs: vec![],
     };
     let mut edge = EdgeConfig {
+        formal_compute: false,
+        formal_reviewer_worker: None,
+        formal_callback: None,
+        draft_probation: false,
+        draft_probation_percent: 100,
         r2: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         environments: BTreeMap::from([(ENVIRONMENT.to_owned(), environment)]),
