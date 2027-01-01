@@ -81,6 +81,50 @@ fn forbidden_tokens_are_named_with_their_line() {
 }
 
 #[test]
+fn numeral_boundaries_are_checked_in_formal_and_draft_code() {
+    for allow_sorry in [false, true] {
+        let check_line = |line: &str| {
+            let source = format!("{line}\n{GOAL} := trivial\n");
+            guard(&GuardInput {
+                capability: if allow_sorry { "lean4:l1-draft" } else { "lean4:l1" },
+                source: &source,
+                signatures: &[GOAL.into()],
+                allowed_imports: &BTreeSet::new(),
+                target_module: None,
+                allow_sorry,
+            })
+        };
+        for literal in [
+            "0x1", "0X_A__B", "0o7", "0O1_0", "0b101", "0B_1", "1_000", "1.0", "1e2",
+            "1.e3", "1.25E+1_0", "1_0e-2",
+        ] {
+            for gap in ["", " ", "/- nested /- 0x1unsafe -/ -/"] {
+                let line = format!("def x := {literal}{gap}unsafe def foo := 2");
+                refused(check_line(&line), ProofRejected, "line 1: \"unsafe\"", &line);
+            }
+        }
+        for line in [
+            "def x1unsafe := 0x1",
+            "def h0x1unsafe := 0X_A__B -- 0x1unsafe",
+            "def value1e2unsafe : Float := 1.0e+2",
+            "def hex := 0xdead_beef",
+            "def proj (x : Nat × Nat) := x.1.succ",
+            "def proj (x : Nat × Nat) := x.1.e2unsafe",
+            "def α1_foo := 1",
+            "def a'1_foo := 1",
+            "def a!1_foo := 1",
+            "def a?1_foo := 1",
+        ] {
+            assert!(check_line(line).is_ok(), "{line}: {:?}", check_line(line));
+        }
+        for literal in ["0x", "0o_8", "0b__", "1_", "1e", "2.5e+_3", "1.e-"] {
+            let line = format!("def x := {literal}");
+            refused(check_line(&line), ProofRejected, "incomplete numeral", &line);
+        }
+    }
+}
+
+#[test]
 fn comments_are_not_code_and_remain_in_the_compiler_input() {
     let comment = "-- Uses proven native-GMP buildBlocks (0%, 100%)";
     let source = format!(

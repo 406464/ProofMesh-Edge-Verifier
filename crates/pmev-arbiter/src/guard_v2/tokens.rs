@@ -98,6 +98,48 @@ fn take_prefix(text: &str, matches: fn(char) -> bool) -> &str {
     &text[..text.find(|c| !matches(c)).unwrap_or(text.len())]
 }
 
+// Match Lean 4.36 Parser.Basic.numberFnAux on the masked code. The first
+// non-digit after a numeral can start a new name even without whitespace.
+fn numeral_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let digits = |start: usize, radix| {
+        let mut end = start;
+        while let Some(&b) = bytes.get(end) {
+            if b != b'_' && !char::from(b).is_digit(radix) {
+                break;
+            }
+            end += 1;
+        }
+        // Lean permits multiple separators, but a digit must follow them.
+        (end > start && bytes[end - 1] != b'_').then_some(end)
+    };
+    match bytes {
+        [b'0', b'b' | b'B', ..] => return digits(2, 2),
+        [b'0', b'o' | b'O', ..] => return digits(2, 8),
+        [b'0', b'x' | b'X', ..] => return digits(2, 16),
+        _ => {}
+    }
+    let mut end = digits(0, 10)?;
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1) != Some(&b'.') {
+        end += 1;
+        if bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end = digits(end, 10)?;
+        }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let mut exp = end + 1;
+        if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+            exp += 1;
+        }
+        // An exponent must start with a decimal digit, not a separator.
+        if !bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        end = digits(exp, 10)?;
+    }
+    Some(end)
+}
+
 /// Match identifier components separately on each side of a dot. Keep ASCII
 /// boundaries conservative around Unicode notation. A leading numeral does
 /// not start an identifier.
@@ -134,6 +176,28 @@ fn forbidden_token(line: &str) -> Option<&str> {
             continue;
         }
         let rest = &line[i..];
+        if c.is_ascii_digit() {
+            let left = &line[..i];
+            // fieldIdxFn consumes only decimal digits: in p.1.e2foo the
+            // second dot starts another field, not a decimal exponent.
+            let field = c != '0' && left.ends_with('.') && !left.ends_with("..");
+            let digits = || take_prefix(rest, |c| c.is_ascii_digit()).len();
+            let len = if field {
+                digits()
+            } else if let Some(len) = numeral_len(rest) {
+                len
+            } else if left.ends_with(|c: char| {
+                matches!(c, '\'' | '!' | '?') || (!c.is_ascii() && c.is_alphanumeric())
+            }) {
+                // A digit in e.g. α1_name may be part of a Lean identifier.
+                // Keep scanning the next ASCII component conservatively.
+                digits()
+            } else {
+                return Some("incomplete numeral");
+            };
+            word_end = i + len;
+            continue;
+        }
         if let Some(token) = SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
             return Some(token);
         }

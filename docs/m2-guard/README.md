@@ -9,6 +9,8 @@
 迟到的 `import` 和 `@[simp]` 时，注释替换为空格并保留换行，提交给 Lean 的源码仍保留原注释。
 因此 `-- native 100%` 与 `alternative` 可以使用，正文中的 `native_decide`、`decide +native`、
 `ofReduce*`、字符串、`include_str` 等仍受限。按 ASCII 标识符分段，点号后另起一个名称。
+数字起头时先按 Lean 4.36 的进制、分隔符和科学计数法读取数值，再检查其后的名称。
+例如 `0x1unsafe` 中的 `unsafe` 是独立关键字，`x1unsafe` 则是普通标识符。
 草稿仅允许独立的 `sorry` 占位符。控制字符、不可见字符和保留名检查仍覆盖注释。
 以上变更限于 `guard_v2`，不改变 Mode-M DAG 入口的独立扫描。
 对照旧执行器时，注释和合法名称引起的判定差异须单独核对。
