@@ -8,17 +8,18 @@ use pmev_contract::edge_v2::KproofReport;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 impl Chunks {
     /// Start or continue the upload of a lease and return what is missing. Announcing
     /// another certificate starts over. The caller has checked the lease; `alive` tells
-    /// whether another one can still finish its upload.
+    /// whether another lease is still pending, independent of the wall clock.
     pub fn begin(
         &self,
         lease_id: &str,
         sender: Sender,
         kproof: &KproofReport,
-        now_ms: u64,
+        clock: impl Fn() -> Instant,
         alive: impl Fn(&str) -> bool,
     ) -> Result<Vec<u32>, EdgeError> {
         let wanted = Announced {
@@ -31,6 +32,8 @@ impl Chunks {
             queued,
             progress,
         } = &mut *state;
+        // Neither a repeat nor a replacement gets to restart an expired upload.
+        self.ensure_live(progress.get(lease_id), clock())?;
         if held.get(lease_id) == Some(&wanted) {
             return Ok(self.missing(lease_id, kproof));
         }
@@ -38,10 +41,17 @@ impl Chunks {
             return Err(EdgeError::INVALID);
         }
         progress.retain(|id, _| id == lease_id || alive(id));
-        self.drop_dead(held, |id| id != lease_id && alive(id));
+        self.drop_dead(held, |id| id == lease_id || alive(id));
         self.drop_dead(queued, |id| id == lease_id || alive(id));
+        // Cleanup may have waited on the store. Check again before deleting
+        // the old certificate or promoting a reservation.
+        let now = clock();
+        self.ensure_live(progress.get(lease_id), now)?;
         if held.contains_key(lease_id) {
-            return Err(EdgeError::busy(5));
+            self.remove(held, lease_id).map_err(|error| {
+                tracing::warn!(kind = ?error.kind(), "cannot remove an upload");
+                EdgeError::busy(5)
+            })?;
         }
         if held
             .values()
@@ -69,10 +79,9 @@ impl Chunks {
             self.persist(lease_id, &wanted, ANNOUNCED)?;
         }
         held.insert(lease_id.to_owned(), wanted);
-        progress.entry(lease_id.to_owned()).or_insert(Progress {
-            most: 0,
-            at_ms: now_ms,
-        });
+        progress
+            .entry(lease_id.to_owned())
+            .or_insert(Progress { most: 0, at: now });
         Ok(self.missing(lease_id, kproof))
     }
 
@@ -83,7 +92,7 @@ impl Chunks {
         lease_id: &str,
         sender: Sender,
         kproof: &KproofReport,
-        now_ms: u64,
+        clock: impl FnOnce() -> Instant,
         alive: impl Fn(&str) -> Result<bool, EdgeError>,
     ) -> Result<bool, EdgeError> {
         let wanted = Announced {
@@ -96,10 +105,13 @@ impl Chunks {
             queued,
             progress,
         } = &mut *state;
-        if let Some(old) = queued.get(lease_id) {
-            return Ok(old == &wanted);
+        // An existing reservation can be retried after its predecessor leaves.
+        if let Some(own) = progress.get(lease_id) {
+            self.ensure_live(Some(own), clock())?;
+            return Ok(queued.get(lease_id) == Some(&wanted));
         }
-        if progress.contains_key(lease_id)
+        if held.contains_key(lease_id)
+            || queued.contains_key(lease_id)
             || queued
                 .values()
                 .any(|a| a.sender.worker_id == wanted.sender.worker_id)
@@ -107,29 +119,28 @@ impl Chunks {
         {
             return Ok(false);
         }
-        let mut has_predecessor = false;
-        for (id, entry) in held.iter() {
-            if entry.sender == wanted.sender && alive(id)? {
-                has_predecessor = true;
-                break;
-            }
-        }
-        if !has_predecessor {
+        let Some((id, _)) = held.iter().find(|(_, a)| a.sender == wanted.sender) else {
+            return Ok(false);
+        };
+        if !alive(id)? {
             return Ok(false);
         }
-        // Waiting for the lock or checking the predecessor can outlast this lease.
+        // The requesting lease may have expired while we waited for the lock
+        // or looked up its predecessor. Check it before reserving any space.
         if !alive(lease_id)? {
             return Err(EdgeError::STALE);
         }
+        // Either lookup can consume the predecessor's remaining stall window.
+        let now = clock();
+        let Some(active) = progress.get(id) else {
+            return Ok(false);
+        };
+        if self.ensure_live(Some(active), now).is_err() {
+            return Ok(false);
+        }
         self.persist(lease_id, &wanted, QUEUED)?;
         queued.insert(lease_id.to_owned(), wanted);
-        progress.insert(
-            lease_id.to_owned(),
-            Progress {
-                most: 0,
-                at_ms: now_ms,
-            },
-        );
+        progress.insert(lease_id.to_owned(), Progress { most: 0, at: now });
         Ok(true)
     }
 
@@ -172,27 +183,29 @@ impl Chunks {
         kproof: &KproofReport,
         index: u32,
         part: StoredPart,
-        now_ms: u64,
+        clock: impl FnOnce() -> Instant,
     ) -> Result<Vec<u32>, EdgeError> {
         let mut state = self.lock();
+        let now = clock();
+        let State { held, progress, .. } = &mut *state;
+        let Some(progress) = progress.get_mut(lease_id) else {
+            return Err(EdgeError::busy(1));
+        };
+        self.ensure_live(Some(progress), now)?;
         // Replaced or given up while the chunk was on its way.
-        if state.held.get(lease_id).map(|a| &a.kproof) != Some(kproof) {
+        if held.get(lease_id).map(|a| &a.kproof) != Some(kproof) {
             return Err(EdgeError::busy(1));
         }
         if let Err(failed) = part.file.persist(self.path(lease_id, index)) {
-            drop(state);
-            self.excuse(lease_id, now_ms);
+            // Excuse the same upload we just checked, without releasing its lock.
+            progress.advance(now);
             return Err(disk(failed.error));
         }
         let missing = self.missing(lease_id, kproof);
         let received = kproof.chunk_count() as usize - missing.len();
-        if let Some(progress) = state.progress.get_mut(lease_id) {
-            if received > progress.most {
-                *progress = Progress {
-                    most: received,
-                    at_ms: now_ms,
-                };
-            }
+        if received > progress.most {
+            progress.most = received;
+            progress.advance(now);
         }
         Ok(missing)
     }
@@ -205,8 +218,19 @@ impl Chunks {
         kproof: &KproofReport,
         staging: &Path,
     ) -> Result<StoredPart, EdgeError> {
+        self.assemble_with_clock(lease_id, kproof, staging, Instant::now)
+    }
+
+    pub(super) fn assemble_with_clock(
+        &self,
+        lease_id: &str,
+        kproof: &KproofReport,
+        staging: &Path,
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<StoredPart, EdgeError> {
         let files = {
             let state = self.lock();
+            self.ensure_live(state.progress.get(lease_id), clock())?;
             if state.held.get(lease_id).map(|a| &a.kproof) != Some(kproof)
                 || !self.missing(lease_id, kproof).is_empty()
             {
@@ -219,7 +243,11 @@ impl Chunks {
         };
         upload::join(files, PartSpec::kproof(kproof), staging).map_err(|error| {
             if error == UploadError::Invalid {
-                self.drop_dead(&mut self.lock().held, |id| id != lease_id);
+                // A different certificate may have been announced during the join.
+                let mut state = self.lock();
+                if state.held.get(lease_id).map(|a| &a.kproof) == Some(kproof) {
+                    self.drop_dead(&mut state.held, |id| id != lease_id);
+                }
             }
             error.into()
         })

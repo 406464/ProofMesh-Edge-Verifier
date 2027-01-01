@@ -1,12 +1,15 @@
 """Offline #108 replay with the PMEV schema and synthetic Points export rows."""
 
+import io
 import json
 import re
 import sqlite3
+import sys
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import points_handoff
 
@@ -98,11 +101,11 @@ class HandoffTest(unittest.TestCase):
                                (start, worker, member, (1 << 60) - 1, (1 << (slots - 60)) - 1,
                                 faults, weight))
 
-    def check(self, data, stage=None):
+    def check(self, data, stage=None, *, inspect=False):
         self.evidence.write_text(json.dumps(data), encoding="utf-8")
         before = self.snapshot.read_bytes()
         try:
-            return points_handoff.run(self.snapshot, self.evidence, stage)
+            return points_handoff.run(self.snapshot, self.evidence, stage, inspect=inspect)
         finally:
             self.assertEqual(self.snapshot.read_bytes(), before)
 
@@ -123,6 +126,10 @@ class HandoffTest(unittest.TestCase):
     def test_last_paid_worker_closes_only_the_confirmed_window(self):
         with closing(sqlite3.connect(self.snapshot)) as db, db:
             db.execute("DELETE FROM uptime_workers WHERE worker_id='c' AND start_ms=?", (START,))
+        inspection = self.check(export(workers=WORKERS[:3]), inspect=True)["inspection"]
+        self.assertIsNone(inspection["resume_row"])
+        self.assertEqual(inspection["awaiting_decision_rows"], [])
+        self.assertEqual(inspection["credited_after_gap_rows"], [])
         report = self.check(export(workers=WORKERS[:3]), self.stage)
         self.assertEqual((report["confirmed"], report["remaining"]), (3, 0))
         cursor, workers = read_state(self.stage / "pmev.sqlite3")
@@ -133,6 +140,62 @@ class HandoffTest(unittest.TestCase):
         report = self.check(export(paid=("a1", "b")), self.stage)
         self.assertEqual((report["confirmed"], report["remaining"]), (1, 3))
         self.assertEqual(read_state(self.stage / "pmev.sqlite3")[0], (START, "a2"))
+
+    def test_inspect_distinguishes_credits_beyond_a_gap_without_exposing_identifiers(self):
+        summary = dict(start_ms=START, confirmed=1, remaining=3, staged=False)
+        for paid, credited, pending, later in (
+                (("a1",), [1], [2, 3, 4], []),
+                (("a1", "b"), [1, 3], [2, 4], [3])):
+            with self.subTest(paid=paid):
+                self.assertEqual(self.check(export(paid)), summary)
+                before = self.snapshot.read_bytes(), self.evidence.read_bytes()
+                args = ["handoff", str(self.snapshot), str(self.evidence), "--inspect"]
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(sys, "argv", args), redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(points_handoff.main(), 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(json.loads(out.getvalue()), dict(summary, inspection=dict(
+                    cursor_row=1, resume_row=2, credited_rows=credited, rejected_rows=[],
+                    awaiting_decision_rows=pending, credited_after_gap_rows=later)))
+                self.assertEqual((self.snapshot.read_bytes(), self.evidence.read_bytes()), before)
+                self.assertFalse(self.stage.exists())
+
+    def test_inspect_separates_completed_rejections_from_pending_decisions(self):
+        # Put the unhealthy worker before b, already rejected when b reports a duplicate.
+        workers = WORKERS[:2] + [("a3", *WORKERS[3][1:]), WORKERS[2]]
+        with closing(sqlite3.connect(self.snapshot)) as db, db:
+            db.execute("UPDATE uptime_workers SET worker_id='a3' WHERE worker_id='c'")
+            db.execute("UPDATE uptime_cursor SET next_worker='b'")
+        data = export(workers=workers)
+        for i, code in ((2, "REJECTED_ENV_FAULT_IN_WINDOW"), (3, points_handoff.DUPLICATE)):
+            worker, member = workers[i][:2]
+            request = claim(worker, member, direct=True)
+            response = dict(data["rows"][0]["attempt"], user_id=member, decision_code=code,
+                            idempotency_key=request["idempotency_key"])
+            data["rows"][i].update(direct=request, direct_roster=True, attempt=response)
+        self.assertEqual(self.check(data, inspect=True)["inspection"], dict(
+            cursor_row=4, resume_row=None, credited_rows=[1, 2, 4], rejected_rows=[3],
+            awaiting_decision_rows=[], credited_after_gap_rows=[]))
+
+    def test_inspect_never_stages_or_reports_partial_results(self):
+        with self.assertRaisesRegex(points_handoff.Hold, "read-only"):
+            self.check(export(), self.stage, inspect=True)
+        args = ["handoff", str(self.snapshot), str(self.evidence), "--inspect"]
+        both = args + ["--stage", str(self.stage)]
+        with patch.object(sys, "argv", both), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                points_handoff.main()
+            self.assertEqual(error.exception.code, 2)
+        self.assertFalse(self.stage.exists())
+        data = export()
+        data["rows"][-1]["balanced"] = False
+        self.evidence.write_text(json.dumps(data), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", args), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(points_handoff.main(), 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(),
+                         "HOLD: unverified pending worker. Do not use any staged copy.\n")
 
     def test_recheck_at_next_conflict_after_earlier_recovery(self):
         # Recovery acknowledged a1. Direct delivery now pays a2, then stalls at b.
@@ -224,11 +287,6 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(self.stage.exists())
 
     def test_cli_explains_hold_without_revealing_ledger(self):
-        import io
-        import sys
-        from contextlib import redirect_stderr
-        from unittest.mock import patch
-
         data = export()
         data["rows"][1]["debited"] = False
         self.evidence.write_text(json.dumps(data), encoding="utf-8")

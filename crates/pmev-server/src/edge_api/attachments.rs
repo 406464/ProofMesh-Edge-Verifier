@@ -1,6 +1,7 @@
 //! Chunk uploads, upload slots and certificate storage.
 
 use super::chunks::Sender;
+use super::leases::upload_pending;
 use super::upload::{PartSpec, StoredPart, Upload};
 use super::vault::VaultHold;
 use super::{
@@ -13,12 +14,13 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use pmev_contract::edge_v2::{
     EdgeMessage, EdgeResult, KproofChunkRequest, KproofChunkResponse, KproofReport, LeaseRef,
-    SubmitResultRequest, EDGE_PROTOCOL_VERSION,
+    SubmitResultRequest, EDGE_PROTOCOL_VERSION, PART_CHUNK,
 };
 use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES};
 use pmev_store::StoreError;
 use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError};
+use std::time::Instant;
 use tokio::time::timeout;
 
 /// A member with many nodes must not take all of them.
@@ -91,11 +93,18 @@ pub(super) async fn kproof_chunk(
                 .await?;
             let shared = edge.clone();
             missing = blocking(&edge.writes, move || {
-                let (kproof, now) = (&request.kproof, now_ms());
-                let missing = shared
-                    .chunks
-                    .put(&lease.lease_id, kproof, chunk.index, part, now)?;
-                shared.extend(&lease, &request.worker_id, now)?;
+                // The lease may have ended while the body was in flight.
+                if !may_upload(&shared.store, &lease.lease_id)? {
+                    return Err(EdgeError::STALE);
+                }
+                let missing = shared.chunks.put(
+                    &lease.lease_id,
+                    &request.kproof,
+                    chunk.index,
+                    part,
+                    Instant::now,
+                )?;
+                shared.extend(&lease, &request.worker_id)?;
                 Ok(missing)
             })
             .await?;
@@ -123,18 +132,20 @@ impl Edge {
         blocking(&self.writes, move || {
             let lease = edge.resolve(&request.lease)?;
             edge.check_chunk_lease(&lease, &request.worker_id, &request.kproof)?;
-            let (worker_id, now) = (&request.worker_id, now_ms());
+            let worker_id = &request.worker_id;
             let sender = Sender {
                 worker_id: worker_id.clone(),
                 member_id: member,
             };
-            let missing =
-                edge.chunks
-                    .begin(&lease.lease_id, sender, &request.kproof, now, |id| {
-                        may_upload(&edge.store, id).unwrap_or(true)
-                    })?;
-            edge.credit_upload(&lease, worker_id, &request.kproof, now)?;
-            edge.extend(&lease, worker_id, now)?;
+            let missing = edge.chunks.begin(
+                &lease.lease_id,
+                sender,
+                &request.kproof,
+                Instant::now,
+                |id| upload_pending(&edge.store, id).unwrap_or(true),
+            )?;
+            edge.credit_upload(&lease, worker_id, &request.kproof)?;
+            edge.extend(&lease, worker_id)?;
             Ok((request, lease, missing))
         })
         .await
@@ -201,11 +212,12 @@ impl Edge {
             Some(_) => timeout(SLOT_WAIT, self.uploads.acquire()).await.ok(),
             None => None,
         };
-        if permit.is_none() {
+        if !matches!(permit, Some(Ok(_))) {
             upload.discard().await;
-            if slot.is_some() {
-                // The node could not help it, so it is no stall.
-                self.chunks.excuse(&lease.lease_id, now_ms());
+            // Only a center slot timeout excuses a chunk. The sender cannot
+            // retry before the drain. Never restart an already stalled upload.
+            if slot.is_some() && permit.is_none() && spec.name == PART_CHUNK {
+                self.chunks.excuse(&lease.lease_id, Instant::now);
             }
             return Err(EdgeError::busy(5));
         }
@@ -242,7 +254,6 @@ impl Edge {
         lease: &LeaseRef,
         worker_id: &str,
         report: &KproofReport,
-        now: u64,
     ) -> Result<(), EdgeError> {
         // The store counts the first size only, including after a restart.
         let more_ms = report
@@ -250,7 +261,7 @@ impl Edge {
             .saturating_mul(1000)
             .div_ceil(UPLOAD_BYTES_PER_SEC);
         self.store
-            .extend_for_upload(lease, worker_id, more_ms, now)?;
+            .extend_for_upload(lease, worker_id, more_ms, now_ms())?;
         Ok(())
     }
 
@@ -266,15 +277,13 @@ impl Edge {
             worker_id: worker_id.to_owned(),
             member_id: member,
         };
-        let now = now_ms();
         if self
             .chunks
-            .reserve_next(&lease.lease_id, sender, report, now, |id| {
+            .reserve_next(&lease.lease_id, sender, report, Instant::now, |id| {
                 may_upload(&self.store, id).map_err(EdgeError::from)
             })?
         {
-            // Waiting for the chunk lock or the store can outlast the lease.
-            self.credit_upload(lease, worker_id, report, now_ms())?;
+            self.credit_upload(lease, worker_id, report)?;
             return Ok(true);
         }
         Ok(false)

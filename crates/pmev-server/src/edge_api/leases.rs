@@ -12,7 +12,7 @@ use pmev_contract::edge_v2::{
     LeaseRef, RenewRequest, RenewResponse, StartRequest, StartResponse, EDGE_PROTOCOL_VERSION,
     HEADER_QUEUED_KPROOF, MAX_QUEUED_KPROOF_BYTES, RENEW_INTERVAL_SECS,
 };
-use pmev_store::{LeaseLookup, LeaseState, Store, StoreError};
+use pmev_store::{LeaseLookup, Store, StoreError};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -96,12 +96,12 @@ pub(super) async fn renew(
         // Never start the stall clock early: a healthy run may still have
         // more time than a full upload stall window. Try the one size credit
         // only when the ordinary renewal would otherwise ask the node to stop.
-        let ordinary = shared.extend(&lease, &request.worker_id, now_ms())?;
+        let ordinary = shared.extend(&lease, &request.worker_id)?;
         let (true, Some((report, member))) = (ordinary.1, queued) else {
             return Ok(ordinary);
         };
         if shared.reserve_queued_upload(&lease, &request.worker_id, member, &report)? {
-            return shared.extend(&lease, &request.worker_id, now_ms());
+            return shared.extend(&lease, &request.worker_id);
         }
         Ok(ordinary)
     })
@@ -142,17 +142,16 @@ pub(super) async fn decline(
     Ok(no_content())
 }
 
+/// Keep progress until the store ends the upload. A wall-clock jump can be temporary.
+pub(super) fn upload_pending(store: &Store, lease_id: &str) -> Result<bool, StoreError> {
+    Ok(store.pending_upload_expiry(lease_id)?.is_some())
+}
+
 /// Only a started lease that still runs may bring a certificate.
 pub(super) fn may_upload(store: &Store, lease_id: &str) -> Result<bool, StoreError> {
-    let Some(LeaseLookup { lane_id, lease, .. }) = store.find_lease(lease_id)? else {
-        return Ok(false);
-    };
-    let history = store.lease_history(&lane_id, &lease.request_id)?;
-    Ok(history.iter().any(|record| {
-        record.lease.lease_id == lease_id
-            && record.state == LeaseState::Started
-            && record.lease.expires_at_ms > now_ms()
-    }))
+    Ok(store
+        .pending_upload_expiry(lease_id)?
+        .is_some_and(|expires| expires > now_ms()))
 }
 
 impl Edge {
@@ -186,13 +185,14 @@ impl Edge {
         &self,
         lease: &LeaseRef,
         worker_id: &str,
-        now: u64,
     ) -> Result<(u64, bool), EdgeError> {
-        let left = self.chunks.time_left_ms(&lease.lease_id, now);
+        let left = self.chunks.remaining_ms(&lease.lease_id);
         let ttl = left.map_or(RUN_TTL_MS, |left| left.min(RUN_TTL_MS));
         if ttl == 0 {
             return Err(EdgeError::STALE);
         }
+        // Waiting for the chunk lock may have crossed the absolute lease deadline.
+        let now = now_ms();
         let expires = self.store.renew(lease, worker_id, ttl, now)?;
         self.extensions.renew(&lease.lease_id, expires);
         // The store caps the total time. Close to the cap, another renewal is no use.

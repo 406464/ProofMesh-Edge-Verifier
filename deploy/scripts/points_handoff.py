@@ -185,7 +185,24 @@ def reject_constant(_):
     raise Hold("non-finite JSON")
 
 
-def run(snapshot, evidence, stage=None):
+def inspect_rows(rows, index, end):
+    """Return one-based positions in the verified export, never identifiers or scores."""
+    credited, rejected, pending = [], [], []
+    for number, row in enumerate(rows, 1):
+        # A duplicate rejection can coexist with the original credit.
+        if row["ledger_id"] is not None:
+            credited.append(number)
+        elif row["attempt"] is not None:
+            rejected.append(number)
+        else:
+            pending.append(number)
+    return dict(cursor_row=index + 1, resume_row=end + 1 if end < len(rows) else None,
+                credited_rows=credited, rejected_rows=rejected, awaiting_decision_rows=pending,
+                credited_after_gap_rows=[number for number in credited if number > end])
+
+
+def run(snapshot, evidence, stage=None, *, inspect=False):
+    check(not inspect or stage is None, "inspection is read-only")
     path = snapshot.resolve(strict=True)
     check(not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-journal", "-shm")),
           "need a standalone offline snapshot")
@@ -199,18 +216,24 @@ def run(snapshot, evidence, stage=None):
         end = reconcile(start, index, roster, report)
         if stage is not None:
             stage_copy(db, stage, start, index, roster, end)
-    return dict(start_ms=start, confirmed=end - index, remaining=len(roster) - end,
-                staged=stage is not None)
+    result = dict(start_ms=start, confirmed=end - index, remaining=len(roster) - end,
+                  staged=stage is not None)
+    if inspect:
+        result["inspection"] = inspect_rows(report["rows"], index, end)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("evidence", type=Path)
-    parser.add_argument("--stage", type=Path, help="new directory for a separate rehearsal copy")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage", type=Path, help="new directory for a separate rehearsal copy")
+    mode.add_argument("--inspect", action="store_true",
+                      help="show verified credit and decision status by export row (read-only)")
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.snapshot, args.evidence, args.stage)))
+        print(json.dumps(run(args.snapshot, args.evidence, args.stage, inspect=args.inspect)))
     except Hold as error:
         print(f"HOLD: {error}. Do not use any staged copy.", file=sys.stderr)
         return 2
