@@ -192,9 +192,14 @@ impl Rig {
             while let Some(task) = self.tasks.join_next().await {
                 task.unwrap();
             }
+            // The canary loops can exit on shutdown while a blocking round
+            // still owns the desk and its Store. Drain it before the first reopen.
+            while Arc::get_mut(&mut self.canaries).is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         })
         .await
-        .expect("edge listener or background task did not stop");
+        .expect("edge listener, background task or canary round did not stop");
     }
 
     fn enqueue(&self, id: &str) {
