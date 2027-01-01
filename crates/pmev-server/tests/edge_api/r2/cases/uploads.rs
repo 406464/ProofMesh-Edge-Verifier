@@ -142,11 +142,8 @@ async fn put_and_completion_expire_before_the_lease_and_can_be_renewed() {
         put(&rig, &first, &bytes, &request.encoded_sha256).await,
         403
     );
-    refused(
-        &complete(&node, &completion(&request, &first)).await,
-        409,
-        "incomplete_upload",
-    );
+    let mut expired = completion(&request, &first);
+    refused(&complete(&node, &expired).await, 409, "incomplete_upload");
     assert_eq!(bucket.reads(), 0);
     assert_eq!(bell.0.load(Ordering::SeqCst), 0);
     assert_eq!(node.renew(&lease).await.0, 200);
@@ -157,10 +154,39 @@ async fn put_and_completion_expire_before_the_lease_and_can_be_renewed() {
         put(&rig, &renewed, &bytes, &request.encoded_sha256).await,
         200
     );
-    assert_eq!(
-        complete(&node, &completion(&request, &renewed)).await.0,
-        200
-    );
+    let with_metrics = async |done: &KproofUploadCompleteRequest, wall_ms: u64| {
+        let sample = json!({
+            "wall_ms": wall_ms, "peak_bytes": 95 << 20, "limit_bytes": 100 << 20,
+            "stop": "memory_limit"
+        });
+        let reply = node
+            .post(PATH_KPROOF_UPLOAD_COMPLETE)
+            .header("content-type", "application/json")
+            .header(pmev_contract::metrics::COMPILE_HEADER, sample.to_string())
+            .body(done.encode().unwrap())
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status().as_u16();
+        let body = reply.bytes().await.unwrap();
+        public_text(std::str::from_utf8(&body).unwrap());
+        (status, body.to_vec())
+    };
+    let accepted = with_metrics(&completion(&request, &renewed), 82).await;
+    assert_eq!(accepted.0, 200);
+    assert_eq!(bell.0.load(Ordering::SeqCst), 1);
+    let view = || rig.store.job_status("L1", "expires").unwrap().unwrap().view;
+    let initial = view().metrics.unwrap();
+    assert_eq!(initial.compile_ms, Some(82));
+    assert_eq!(initial.memory_signal, None);
+
+    // The expired ticket and advisory header are outside the submission digest.
+    assert_eq!(with_metrics(&expired, 91).await, accepted);
+    assert_eq!(complete(&node, &expired).await, accepted);
+    expired.submit.elapsed_ms += 1;
+    refused(&complete(&node, &expired).await, 409, "stale_lease");
+    assert_eq!(view().metrics, Some(initial));
+    assert_eq!(bucket.reads(), 1);
     assert_eq!(bell.0.load(Ordering::SeqCst), 1);
 }
 
