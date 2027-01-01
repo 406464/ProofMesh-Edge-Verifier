@@ -35,7 +35,16 @@ pub(crate) fn claimant(conn: &Connection, worker_id: &str) -> Result<Claimant> {
     })
 }
 
-const RESOURCE_GATE: &str = include_str!("../resource_backoff.sql");
+fn resource_gate() -> &'static str {
+    static GATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            include_str!("../resource_backoff.sql"),
+            scope = include_str!("../resource_scope.sql"),
+            key = include_str!("../resource_key.sql")
+        )
+    });
+    &GATE
+}
 
 /// Query for the eligible jobs of one capability and tier, in dispatch
 /// order. That is one ordered range of `idx_jobs_dispatch`, or a single job when
@@ -69,6 +78,7 @@ fn probe_sql() -> String {
 }
 
 fn scoped_sql(index: &str, scope: &str) -> String {
+    let gate = resource_gate();
     format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
@@ -84,7 +94,7 @@ fn scoped_sql(index: &str, scope: &str) -> String {
            AND (:trusted OR NOT j.trusted_only AND NOT j.center_only
                 AND j.authoritative_attempts < j.max_attempts)
            AND j.environment_id IN (SELECT value FROM json_each(:environments))
-           AND {RESOURCE_GATE}
+           AND {gate}
            AND NOT EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = j.job_id AND (
                 (l.worker_id = :worker AND l.retry_at_ms > :now)
                 OR (l.member_id = :member COLLATE NOCASE AND (
