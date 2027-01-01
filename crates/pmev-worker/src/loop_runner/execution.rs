@@ -10,7 +10,10 @@ use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::FailureClass;
 use pmev_sandbox::limits::MIB;
 
-use super::{infra_fault, lock, Done, Hold, JobControl, JobEngine, Pending, Runner, Stop, TICK};
+use super::{
+    infra_fault, lock, Done, Hold, JobControl, JobEngine, Pending, QueuedRenewal, Runner, Stop,
+    TICK,
+};
 use crate::client::{Assigned, CallError};
 
 impl JobControl {
@@ -21,6 +24,8 @@ impl JobControl {
             phase: Mutex::new(ExecutionPhase::FetchingDeps),
             compile: Default::default(),
             deadline: Mutex::new(deadline),
+            lease_invalidated: Arc::new(AtomicBool::new(false)),
+            queued_renewal: Mutex::new(QueuedRenewal::Idle),
             started: AtomicBool::new(false),
             done: AtomicBool::new(false),
         }
@@ -37,6 +42,10 @@ impl JobControl {
 
     /// 保留首因，同时记住随后可能到达的取消或失租。
     pub fn stop(&self, reason: Stop) {
+        if matches!(reason, Stop::LeaseLost | Stop::Cancelled) {
+            // 后台上传不取 stop 锁，先通知它租约已失效。
+            self.lease_invalidated.store(true, Ordering::SeqCst);
+        }
         lock(&self.stop).record(reason);
         self.cancel.store(true, Ordering::SeqCst);
     }
@@ -79,12 +88,20 @@ impl JobControl {
         *lock(&self.phase)
     }
 
-    fn deadline(&self) -> Instant {
+    pub(super) fn queued_renewal(&self) -> QueuedRenewal {
+        *lock(&self.queued_renewal)
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
         *lock(&self.deadline)
     }
 
     pub(super) fn lease_over(&self) -> bool {
-        Instant::now() >= self.deadline() || lock(&self.stop).terminal.is_some()
+        self.expired() || self.lease_invalidated.load(Ordering::SeqCst)
+    }
+
+    fn expired(&self) -> bool {
+        *lock(&self.deadline) <= Instant::now()
     }
 
     // A local stop still needs a decline. Only a terminal signal or expiry
@@ -103,6 +120,14 @@ impl JobControl {
 
     fn set_deadline(&self, deadline: Instant) {
         *lock(&self.deadline) = deadline;
+    }
+
+    fn renew_deadline(&self, deadline: Instant) {
+        // 在同一把锁下检查旧期限和更新，迟到的成功回包不能复活已过期的任务。
+        let mut current = lock(&self.deadline);
+        if *current > Instant::now() && !self.lease_invalidated.load(Ordering::SeqCst) {
+            *current = deadline;
+        }
     }
 }
 
@@ -326,12 +351,13 @@ impl<E: JobEngine> Runner<'_, E> {
     fn watch(&self, control: &JobControl) {
         let mut next_host_check = Instant::now() + self.settings.hold_poll;
         while !control.done.load(Ordering::SeqCst) {
-            if Instant::now() >= control.deadline() {
+            if control.expired() {
                 control.stop(Stop::LeaseLost);
             }
             if self.stopping() {
                 control.stop(Stop::Shutdown);
-            } else if lock(&self.admission).quarantined && control.started.load(Ordering::SeqCst) {
+            }
+            if lock(&self.admission).quarantined && control.started.load(Ordering::SeqCst) {
                 // 中心隔离时撤销存量租约，普通 drain 不影响已开工的任务。
                 control.stop(Stop::LeaseLost);
             }
@@ -352,28 +378,41 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut backoff = self.backoff();
         let mut last = Instant::now();
         let mut retry_at: Option<Instant> = None;
-        while !control.done.load(Ordering::SeqCst) {
+        while !control.done.load(Ordering::SeqCst)
+            && !control.lease_invalidated.load(Ordering::SeqCst)
+        {
             let now = Instant::now();
             // 租约比默认间隔短时，剩余时间过三分之一就续。
             let left = control.deadline().saturating_duration_since(last);
             let due = retry_at.unwrap_or(last + self.settings.renew_interval.min(left / 3));
+            // 开工回包可能仍在刷新初始租期，由 watch 确认失租后再退出。
             if now < due || now >= control.deadline() {
                 thread::sleep(TICK);
                 continue;
             }
-            match self
-                .client
-                .renew(lease, control.phase(), self.host.memory_pressure())
-            {
+            let pressure = self.host.memory_pressure();
+            let phase = control.phase();
+            // 晋升后的提交线程也检查这把锁，不能在快照和标记之间开始读首块。
+            let queued = {
+                let mut state = lock(&control.queued_renewal);
+                let header = self.client.queued_kproof_header(lease, phase);
+                if header.is_some() {
+                    *state = QueuedRenewal::InFlight;
+                }
+                header
+            };
+            match self.client.renew(lease, phase, pressure, queued.as_deref()) {
+                Ok(renewed) if renewed.cancel => control.stop(Stop::Cancelled),
                 Ok(renewed) => {
                     backoff.reset();
                     retry_at = None;
                     last = Instant::now();
-                    control.set_deadline(renewed.deadline);
-                    if renewed.cancel {
-                        control.stop(Stop::Cancelled);
-                        return;
-                    }
+                    control.renew_deadline(renewed.deadline);
+                }
+                Err(CallError::Edge(EdgeErrorCode::PayloadTooLarge)) if queued.is_some() => {
+                    // 不续期，交给原提交线程按剩余租期上报。
+                    *lock(&control.queued_renewal) = QueuedRenewal::TooLarge;
+                    return;
                 }
                 Err(error) if error.is_transient() => {
                     let wait = backoff.after(&error).min(Duration::from_secs(10));
@@ -386,9 +425,36 @@ impl<E: JobEngine> Runner<'_, E> {
                         control.stop(Stop::LeaseLost);
                         log!("{}: renew refused: {error}", lease.lease_id);
                     }
-                    return;
                 }
             }
+            // 先发布取消、失租或新期限，再允许首块发送。临时错误不等退避。
+            if control.expired() {
+                control.stop(Stop::LeaseLost);
+            }
+            if queued.is_some() {
+                *lock(&control.queued_renewal) = QueuedRenewal::Idle;
+            }
         }
+    }
+}
+
+#[test]
+fn late_renewal_cannot_revive_an_expired_or_invalidated_lease() {
+    let now = Instant::now();
+    let initial = now + Duration::from_secs(60);
+    let renewed = initial + Duration::from_secs(60);
+    let expired = JobControl::new(now);
+    expired.renew_deadline(renewed);
+    assert_eq!(expired.deadline(), now);
+
+    for terminal in [Stop::Cancelled, Stop::LeaseLost] {
+        let control = JobControl::new(initial);
+        control.stop(Stop::LowBattery);
+        control.renew_deadline(renewed);
+        assert_eq!(control.deadline(), renewed);
+        control.stop(terminal);
+        control.renew_deadline(renewed + Duration::from_secs(60));
+        assert_eq!(control.deadline(), renewed);
+        assert!(control.lease_over());
     }
 }
