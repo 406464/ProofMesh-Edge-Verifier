@@ -150,7 +150,7 @@ fn answer(
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 drain: state.drain,
                 next_heartbeat_secs: state.heartbeat_secs,
-                need_profile: false,
+                need_profile: state.need_profile,
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
                 prewarm_packs: state.prewarm_packs.clone(),
