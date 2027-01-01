@@ -180,16 +180,22 @@ fn upload_stop_order_keeps_the_first_reason_and_the_terminal_decision() {
             for [first, second] in [[local, end], [end, local]] {
                 let deadline = Instant::now() + PATIENCE;
                 let control = JobControl::new(deadline);
-                assert!(!control.lease_over());
+                let invalidated = Arc::clone(&control.lease_invalidated);
+                let check = |terminal: Option<Stop>| {
+                    assert_eq!(lock(&control.stop).terminal, terminal);
+                    assert_eq!(invalidated.load(Ordering::SeqCst), terminal.is_some());
+                    assert_eq!(control.lease_over(), terminal.is_some());
+                };
+                check(None);
                 control.stop(first);
                 assert!(control.cancelled());
                 assert_eq!(control.stop_reason(), Some(first));
-                assert_eq!(control.lease_over(), first == end);
-                control.stop(second);
-                assert!(control.lease_over(), "{first:?} then {second:?}");
-                control.stop(local);
-                assert!(control.lease_over());
-                assert_eq!(control.stop_reason(), Some(first));
+                check((first == end).then_some(end));
+                for reason in [second, local, Stop::Cancelled, Stop::LeaseLost] {
+                    control.stop(reason);
+                    check(Some(end));
+                    assert_eq!(control.stop_reason(), Some(first));
+                }
                 assert!(Instant::now() < deadline);
             }
         }

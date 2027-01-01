@@ -10,10 +10,10 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::Response;
 use pmev_contract::edge_v2::{
     CapacityReport, HeartbeatRequest, HeartbeatResponse, PackRef, TrustState,
-    ACCEPT_CAPACITY_REPORT_VALUE, ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION,
-    HEADER_ACCEPT_CAPACITY_REPORT, HEADER_ACCEPT_KPROOF_ENCODING, HEADER_CAPACITY_REPORT,
-    HEARTBEAT_INTERVAL_SECS, LEGACY_MAX_PREWARM_PACKS, MAX_CAPACITY_REPORT_BYTES,
-    MAX_PREWARM_PACKS,
+    ACCEPT_CAPACITY_REPORT_VALUE, ACCEPT_KPROOF_ENCODINGS_VALUE, ACCEPT_QUEUED_KPROOF_VALUE,
+    EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_CAPACITY_REPORT, HEADER_ACCEPT_KPROOF_ENCODING,
+    HEADER_ACCEPT_QUEUED_KPROOF, HEADER_CAPACITY_REPORT, HEARTBEAT_INTERVAL_SECS,
+    LEGACY_MAX_PREWARM_PACKS, MAX_CAPACITY_REPORT_BYTES, MAX_PREWARM_PACKS,
 };
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_store::{StoreError, WorkerProfile};
@@ -312,6 +312,10 @@ pub(super) async fn heartbeat(
     response.headers_mut().insert(
         header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
         HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static(HEADER_ACCEPT_QUEUED_KPROOF),
+        HeaderValue::from_static(ACCEPT_QUEUED_KPROOF_VALUE),
     );
     response.headers_mut().insert(
         header::HeaderName::from_static(HEADER_ACCEPT_CAPACITY_REPORT),

@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const ANNOUNCED: &str = "announced.json";
+const QUEUED: &str = "queued.json";
 
 /// Unfinished uploads of one member, who may have many nodes.
 const MAX_MEMBER_UPLOADS: usize = 4;
@@ -55,6 +56,9 @@ impl Progress {
 #[derive(Debug, Default)]
 struct State {
     held: HashMap<String, Announced>,
+    /// Counts against the member and disk budgets, but cannot receive or
+    /// assemble any data until the active upload has released its turn.
+    queued: HashMap<String, Announced>,
     /// Outlives a failed upload: its lease is not worth more time for a second one.
     progress: HashMap<String, Progress>,
 }
@@ -79,12 +83,17 @@ impl Chunks {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let announced = fs::read(entry.path().join(ANNOUNCED))
+            let (name, entries) = if entry.path().join(ANNOUNCED).try_exists()? {
+                (ANNOUNCED, &mut state.held)
+            } else {
+                (QUEUED, &mut state.queued)
+            };
+            let announced = fs::read(entry.path().join(name))
                 .ok()
                 .and_then(|text| serde_json::from_slice(&text).ok());
             match (entry.file_name().into_string(), announced) {
                 (Ok(lease_id), Some(announced)) => {
-                    state.held.insert(lease_id, announced);
+                    entries.insert(lease_id, announced);
                 }
                 _ => fs::remove_dir_all(entry.path())?,
             }
@@ -95,8 +104,12 @@ impl Chunks {
             stall,
             state: Mutex::default(),
         };
-        for (lease_id, Announced { kproof, .. }) in &state.held {
-            let most = chunks.received(lease_id, kproof);
+        for (lease_id, Announced { kproof, .. }) in state.held.iter().chain(&state.queued) {
+            let most = if state.queued.contains_key(lease_id) {
+                0
+            } else {
+                chunks.received(lease_id, kproof)
+            };
             let progress = Progress { most, at: now };
             state.progress.insert(lease_id.clone(), progress);
         }
@@ -189,7 +202,8 @@ impl Chunks {
     pub fn sweep(&self, alive: impl Fn(&str) -> bool) {
         let mut state = self.lock();
         state.progress.retain(|id, _| alive(id));
-        self.drop_dead(&mut state.held, alive);
+        self.drop_dead(&mut state.held, &alive);
+        self.drop_dead(&mut state.queued, alive);
     }
 
     fn drop_dead(&self, held: &mut HashMap<String, Announced>, alive: impl Fn(&str) -> bool) {

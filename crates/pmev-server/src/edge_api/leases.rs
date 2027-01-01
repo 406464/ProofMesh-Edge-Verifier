@@ -8,8 +8,9 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use pmev_contract::edge_v2::{
-    DeclineReason, DeclineRequest, LeaseRef, RenewRequest, RenewResponse, StartRequest,
-    StartResponse, EDGE_PROTOCOL_VERSION, RENEW_INTERVAL_SECS,
+    DeclineReason, DeclineRequest, EdgeMessage, ExecutionPhase, KproofChunkRequest, KproofReport,
+    LeaseRef, RenewRequest, RenewResponse, StartRequest, StartResponse, EDGE_PROTOCOL_VERSION,
+    HEADER_QUEUED_KPROOF, MAX_QUEUED_KPROOF_BYTES, RENEW_INTERVAL_SECS,
 };
 use pmev_store::{LeaseLookup, Store, StoreError};
 use std::net::SocketAddr;
@@ -44,6 +45,40 @@ pub(super) async fn start(
     })
 }
 
+/// A notice is metadata only. Reuse chunk validation, including the size,
+/// digest, encoding, protocol bounds and the >16 MiB cutover.
+fn queued_report(
+    headers: &HeaderMap,
+    request: &RenewRequest,
+    trusted: bool,
+) -> Result<Option<KproofReport>, EdgeError> {
+    let values = headers.get_all(HEADER_QUEUED_KPROOF);
+    let mut values = values.iter();
+    let Some(raw) = values.next() else {
+        return Ok(None);
+    };
+    if !trusted {
+        // Optional credit is available to trusted uploaders only. Retain the
+        // usual renewal policy for every other worker.
+        return Ok(None);
+    }
+    if request.phase != ExecutionPhase::ExportingKproof
+        || values.next().is_some()
+        || raw.as_bytes().len() > MAX_QUEUED_KPROOF_BYTES
+    {
+        return Err(EdgeError::INVALID);
+    }
+    let notice = KproofChunkRequest {
+        protocol_version: request.protocol_version,
+        worker_id: request.worker_id.clone(),
+        lease: request.lease.clone(),
+        kproof: serde_json::from_slice(raw.as_bytes()).map_err(|_| EdgeError::INVALID)?,
+        chunk: None,
+    };
+    notice.validate().map_err(|_| EdgeError::INVALID)?;
+    Ok(Some(notice.kproof))
+}
+
 pub(super) async fn renew(
     State(edge): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -56,9 +91,21 @@ pub(super) async fn renew(
         .await?;
     edge.authorize_lease(&caller, &request.lease).await?;
     let shared = edge.clone();
+    let queued = queued_report(&headers, &request, caller.identity.trusted)?
+        .map(|report| (report, caller.identity.member_id.to_ascii_lowercase()));
     let (expires_at_ms, cancel) = blocking(&edge.writes, move || {
         let lease = shared.resolve(&request.lease)?;
-        shared.extend(&lease, &request.worker_id)
+        // Never start the stall clock early: a healthy run may still have
+        // more time than a full upload stall window. Try the one size credit
+        // only when the ordinary renewal would otherwise ask the node to stop.
+        let ordinary = shared.extend(&lease, &request.worker_id)?;
+        let (true, Some((report, member))) = (ordinary.1, queued) else {
+            return Ok(ordinary);
+        };
+        if shared.reserve_queued_upload(&lease, &request.worker_id, member, &report)? {
+            return shared.extend(&lease, &request.worker_id);
+        }
+        Ok(ordinary)
     })
     .await?;
     message(&RenewResponse {
