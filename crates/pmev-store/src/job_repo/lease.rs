@@ -67,15 +67,14 @@ impl Store {
                 {
                     continue;
                 }
+                // Changing reviewers is not a worker fault. The configured
+                // reviewer and lease epoch fence the old assignment; a
+                // permanent retry bar would also prevent switching back.
                 release_lease(
                     conn,
                     &held,
                     LeaseState::Revoked,
-                    if held.center_only {
-                        Bar::Worker(NEVER)
-                    } else {
-                        Bar::Nobody
-                    },
+                    Bar::Nobody,
                     &Reported::default(),
                     now,
                 )?;

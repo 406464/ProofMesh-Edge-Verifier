@@ -745,7 +745,7 @@ fn stalled_and_stopped_orders_fall_back_only_after_the_reservation() {
 
 #[test]
 fn changed_reviewer_recovers_only_unfrozen_center_holds() {
-    let (_dir, store) = open();
+    let (dir, store) = open();
     let mut replacement = store.worker("center").unwrap().unwrap().profile;
     replacement.worker_id = "replacement".into();
     store.register_worker(replacement, 1).unwrap();
@@ -775,6 +775,10 @@ fn changed_reviewer_recovers_only_unfrozen_center_holds() {
     }
     assert_eq!(store.reconcile_reviewer("center", 8).unwrap(), 0);
     assert_eq!(store.reconcile_reviewer("replacement", 9).unwrap(), 1);
+    assert!(store
+        .recover_pilot(filter("center", "old"), 1, "replacement", false, 9)
+        .unwrap()
+        .is_none());
     let pending = store.pending_verifications(None, 10).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].lease.request_id, "locked");
@@ -798,4 +802,22 @@ fn changed_reviewer_recovers_only_unfrozen_center_holds() {
         .lease;
     assert_eq!(next.attempt, 1);
     assert_eq!(next.epoch, 3);
+
+    // A temporary replacement must not strand the order on failback.
+    drop(store);
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    assert_eq!(store.reconcile_reviewer("center", 12).unwrap(), 1);
+    assert_eq!(store.reconcile_reviewer("center", 12).unwrap(), 0);
+    assert!(matches!(
+        store.start(&next.lease_ref(), "replacement", 60_000, 13),
+        Err(StoreError::StaleLease(_))
+    ));
+    assert!(store.claim(filter("center", "old"), 13).unwrap().is_none());
+    let restored = store
+        .recover_pilot(filter("center", "old"), 1, "center", false, 13)
+        .unwrap()
+        .expect("the configured reviewer can reclaim this order")
+        .lease;
+    assert_eq!(restored.attempt, 1);
+    assert_eq!(restored.epoch, 4);
 }
