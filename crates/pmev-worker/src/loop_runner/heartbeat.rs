@@ -68,12 +68,22 @@ impl<E: JobEngine> Runner<'_, E> {
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
                     self.apply_heartbeat_admission(&reply);
-                    // 心跳线程独占协商状态。先处理排空和信任根，再按本次确实发出的
-                    // 容量报告解锁；中心撤销协商则恢复旧路径。
-                    if !self.client.accepts_capacity_report()
+                    // 首次成功才得知中心支持容量时，先挡住首领，再发布上线。
+                    // 失败后的零报告可能掩盖满槽或宿主繁忙，解除失败状态后再核实。
+                    let accepts = self.client.accepts_capacity_report();
+                    let positive = capacity.capacity_reason == "ok" && capacity.available_slots > 0;
+                    let startup = !confirmed
+                        && accepts
+                        && self.check_admission().is_ok()
+                        && ((!negotiated && positive)
+                            || (capacity.capacity_reason == "heartbeat_failed"
+                                && self.capacity_report().available_slots > 0));
+                    if startup {
+                        lock(&self.running).awaiting_capacity = true;
+                    } else if !accepts
                         || (negotiated
-                            && capacity.capacity_reason == "ok"
-                            && capacity.available_slots > 0
+                            && positive
+                            && !reply.need_profile
                             && self.check_admission().is_ok())
                     {
                         lock(&self.running).awaiting_capacity = false;
@@ -102,14 +112,13 @@ impl<E: JobEngine> Runner<'_, E> {
                     custody = reply
                         .custody_challenge
                         .map(|challenge| answer_custody(&challenge, self.engine.store()));
-                    // 质询有时限，尽快答复；但不连续提前，否则一答一问会变成空转。
-                    if custody.is_some() && !answered_early {
-                        answered_early = true;
+                    // 首次补报与质询共用下一跳，不占还槽刷新额度。质询不能连续提前。
+                    answered_early = custody.is_some() && !answered_early;
+                    if startup || answered_early {
                         TICK
                     } else {
-                        answered_early = false;
                         let wait = Duration::from_secs(reply.next_heartbeat_secs.into());
-                        if busy && self.client.accepts_capacity_report() {
+                        if busy && accepts {
                             refresh =
                                 self.wait_for_capacity(wait, refresh_after, capacity.active_slots);
                             continue;

@@ -296,7 +296,7 @@ pub struct Runner<'a, E> {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Running {
-    /// 经协商的满槽心跳发出前置位。只挡下一次领单，不挡已领租约。
+    /// 协商容量后，首次上线待补报或满槽心跳发出前置位。只挡下一次领单，不挡已领租约。
     awaiting_capacity: bool,
     /// 与在途数一起采样，心跳无需等待长轮询持有的领单锁。
     partial_claims: u8,

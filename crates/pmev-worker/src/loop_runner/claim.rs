@@ -127,6 +127,11 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut permit = lock(&self.claiming);
         let mut whole = false;
         while !self.stopping() {
+            // 心跳先设置容量门控再发布上线。上线前只查标志，上线后再取槽位快照。
+            if !self.online.load(Ordering::SeqCst) {
+                self.pause(TICK);
+                continue;
+            }
             // 暂停补位，等已有槽位归还预留。这里只持有领单许可，执行和清理不需要它。
             let running = *lock(&self.running);
             if running.awaiting_capacity {

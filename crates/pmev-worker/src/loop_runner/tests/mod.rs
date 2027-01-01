@@ -16,6 +16,7 @@ pub(crate) mod order_math;
 #[cfg(windows)]
 mod orders;
 mod r2;
+mod startup;
 
 use http::{header, read_request, serve};
 
@@ -34,6 +35,7 @@ pub(crate) struct Inner {
     match_offers: Option<NodeProfile>,
     pub heartbeats: Vec<HeartbeatRequest>,
     advertise_capacity: bool,
+    need_profile: bool,
     heartbeat_secs: u16,
     hold_heartbeat: Option<Arc<AtomicBool>>,
     reports: Vec<Option<CapacityReport>>,
