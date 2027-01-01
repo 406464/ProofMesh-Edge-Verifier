@@ -22,6 +22,8 @@
 //! 2. The reserved name `proofMeshExecutorExpectedType` is refused anywhere in the
 //!    source, comments included. The old guard searched only the masked text.
 //! 3. Axiom audits refuse diagnostics above [`MAX_DIAGNOSTIC_BYTES`].
+//! 4. Token checks operate on agreed, comment-masked code. Denied identifier
+//!    families are anchored to a name component, not arbitrary substrings.
 //!
 //! Known false rejections are kept for parity: theorem names containing `'` or
 //! starting with `_`, and signatures using `Type _`.
@@ -197,23 +199,25 @@ pub fn guard(input: &GuardInput<'_>) -> Result<GuardedSource, GuardRejection> {
         Some(masked) if header.errors.0.is_empty() => masked,
         _ => return Err(GuardRejection::proof(&header.errors.0.join("\n"))),
     };
-    if source.contains("@[simp]") {
+    // Never rely on a comment hiding a token unless both lexers agree. Keep
+    // the original source for assembly and the reserved-name check below.
+    if mask_comments_like_lean(source).as_ref() != Some(&masked) {
+        return Err(GuardRejection::proof(
+            "comment delimiters are ambiguous: put spaces around \"--\", \"/-\" and \"-/\"",
+        ));
+    }
+    if masked.contains("@[simp]") {
         return Err(GuardRejection::environment(
             "global simp normalization requires the legacy executor",
         ));
     }
     let issues = if input.allow_sorry {
-        strict_lean_tokens(&mask_placeholders(source))
+        strict_lean_tokens(&mask_placeholders(&masked))
     } else {
-        strict_lean_tokens(source)
+        strict_lean_tokens(&masked)
     };
     if !issues.is_empty() {
         return Err(GuardRejection::proof(&issues.join("\n")));
-    }
-    if mask_comments_like_lean(source).as_ref() != Some(&masked) {
-        return Err(GuardRejection::proof(
-            "comment delimiters are ambiguous: put spaces around \"--\", \"/-\" and \"-/\"",
-        ));
     }
     let visible = masked.replace("\r\n", "\n");
     let (names, types) = match_frozen_signatures(&visible, input.signatures)?;
