@@ -66,7 +66,7 @@ impl Store {
     ) -> Result<Option<ClaimedJob>> {
         let now = int(now_ms)?;
         let expires_at = after(now_ms, filter.start_ttl_ms)?;
-        let policy = self.inner.resources;
+        let policy = self.resource_policy();
         let durability = if probe.is_some() {
             Durability::Full
         } else {
@@ -165,7 +165,7 @@ impl Store {
         let now = int(now_ms)?;
         let initial_expires = after(now_ms, filter.start_ttl_ms)?;
         let run_expires = after(now_ms, lease_ttl_ms)?;
-        let policy = self.inner.resources;
+        let policy = self.resource_policy();
         self.write(Durability::Normal, move |conn, ctx| {
             let who = claimant(conn, &filter.worker_id)?;
             let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1, None)?.pop()
