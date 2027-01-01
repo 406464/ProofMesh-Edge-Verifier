@@ -56,12 +56,19 @@ pub(crate) fn release_lease(
     reported: &Reported<'_>,
     now: i64,
 ) -> Result<()> {
-    let (worker_retry_at, member_retry_at) = match bar {
+    crate::formal_repo::ensure_unfrozen(conn, held)?;
+    let (mut worker_retry_at, member_retry_at) = match bar {
         Bar::Nobody => (0, 0),
         Bar::Worker(at) => (at, 0),
         Bar::Member(at) => (0, at),
         Bar::Both { worker, member } => (worker, member),
     };
+    if held.canary
+        && held.is_draft()
+        && (state == LeaseState::Declined || reported.outcome == Some(Outcome::InfraFault))
+    {
+        worker_retry_at = worker_retry_at.max(crate::canary_repo::defer_probe(conn, held, now)?);
+    }
     conn.prepare_cached(
         "UPDATE job_leases SET lease_state = ?2, released_at_ms = ?3, retry_at_ms = ?4,
                 reported_outcome = ?5, reported_failure_class = ?6, reported_detail = ?7,
@@ -209,6 +216,7 @@ pub(super) fn hand_to_center(
     kproof: Option<(&str, i64)>,
     now: i64,
 ) -> Result<()> {
+    crate::formal_repo::ensure_unfrozen(conn, held)?;
     conn.prepare_cached(
         "UPDATE job_leases SET lease_state = 'submitted', expires_at_ms = ?2, reported_outcome = ?3,
                 reported_failure_class = ?4, reported_detail = ?5, kproof_sha256 = ?6,

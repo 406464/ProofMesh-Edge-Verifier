@@ -118,7 +118,19 @@ fn honest_proofs_pass_and_the_frozen_prefix_compiles_alone() {
     );
     for (source, signatures) in [
         ("theorem goal : True := by trivial", &["theorem goal : True"][..]),
+        (
+            "def x1unsafe : Nat := 0xA__B\ndef h0x1unsafe : Float := 1.0e+2\n\
+             def α1_foo := 1\ndef a'1_foo := 1\ndef Nat.e2unsafe (n : Nat) := n\n\
+             def proj (x : Nat × Nat) := x.1.e2unsafe\ntheorem goal : True := trivial\n",
+            &["theorem goal : True"],
+        ),
         ("/- a /- nested -/ comment -/\r\ntheorem goal : True := trivial -- end\r\n", &["theorem goal : True"]),
+        (
+            "-- Uses proven native-GMP buildBlocks (100%)\n\
+             def alternative : Nat := 0 /- notation /- variable -/ System -/\n\
+             theorem goal : True := trivial -- import @[simp] initialize\n",
+            &["theorem goal : True"],
+        ),
         (
             "import Lib.Helper\n\ntheorem goal : 2 + 2 = 4 := helper\n",
             &["theorem goal : 2 + 2 = 4"],

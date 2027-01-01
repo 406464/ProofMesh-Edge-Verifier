@@ -51,7 +51,6 @@ fn resource_gate() -> &'static str {
 /// `named`. The planner prefers other indexes on its own, so the index is forced;
 /// being partial, it also needs its WHERE terms repeated.
 pub(super) fn candidate_sql(named: bool) -> String {
-    let gate = resource_gate();
     let (index, scope) = if named {
         (
             "",
@@ -64,10 +63,34 @@ pub(super) fn candidate_sql(named: bool) -> String {
             "j.canary_kind IS NULL AND :request IS NULL",
         )
     };
+    scoped_sql(index, scope)
+}
+
+/// Only this mode allows the writer to take an unassigned probe. A normal
+/// named claim always requires a previous reservation.
+fn probe_sql(formal: bool) -> String {
+    let kind = if formal {
+        "formal_probe"
+    } else {
+        "draft_probe"
+    };
+    scoped_sql(
+        "",
+        &format!(
+            "j.request_id = :request AND j.canary_kind = '{kind}' AND EXISTS
+             (SELECT 1 FROM canaries c WHERE c.job_id = j.job_id
+               AND (c.worker_id IS NULL OR c.worker_id = :worker))"
+        ),
+    )
+}
+
+fn scoped_sql(index: &str, scope: &str) -> String {
+    let gate = resource_gate();
     format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
-                j.authoritative_attempts, j.last_epoch, j.queue_at_ms
+                j.authoritative_attempts, j.last_epoch, j.queue_at_ms,
+                j.canary_kind IS 'draft_probe'
          FROM jobs j {index}
          WHERE {scope} AND j.state = 'queued' AND j.lane_id = :lane
            AND j.capability = :capability AND j.min_memory_tier = :tier
